@@ -64,10 +64,25 @@ function MappingsTable() {
                 <Icon name="folder" size={16} className={styles.mappingIcon} />
                 {tx("<Project>")} {project.root}
               </td>
-              <td><Select<VcsChoice> aria-label={tx("VCS")} value={choice} onChange={setProjectVcs} options={[
-                { value: "auto", label: "Auto" }, { value: "git", label: "Git" },
-                { value: "perforce", label: "Perforce" }, { value: "none", label: "None" },
-              ]} />{choice === "auto" && <span role="status"> {provider === "ambiguous" ? "Git + Perforce: please select one" : provider}</span>}</td>
+              <td>
+                <Select<VcsChoice>
+                  aria-label={tx("VCS")}
+                  value={choice}
+                  onChange={setProjectVcs}
+                  options={[
+                    { value: "auto", label: "Auto" },
+                    { value: "git", label: "Git" },
+                    { value: "perforce", label: "Perforce" },
+                    { value: "none", label: "None" },
+                  ]}
+                />
+                {choice === "auto" && (
+                  <span role="status">
+                    {" "}
+                    {provider === "ambiguous" ? "Git + Perforce: please select one" : provider}
+                  </span>
+                )}
+              </td>
             </tr>
           )}
         </tbody>

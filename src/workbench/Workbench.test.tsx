@@ -381,14 +381,32 @@ describe("tool window split areas", () => {
       return <button onClick={() => setPage((n) => n + 1)}>Book page {page}</button>;
     };
     const disposers = [
-      registerToolWindow({ id: "database", title: "Database", icon: "db", anchor: "right", requiresProject: false, component: () => <div>Database panel</div> }),
-      registerToolWindow({ id: "wreader", title: "W-Reader", icon: "book", anchor: "right", secondary: true, requiresProject: false, component: Reader }),
+      registerToolWindow({
+        id: "database",
+        title: "Database",
+        icon: "db",
+        anchor: "right",
+        requiresProject: false,
+        component: () => <div>Database panel</div>,
+      }),
+      registerToolWindow({
+        id: "wreader",
+        title: "W-Reader",
+        icon: "book",
+        anchor: "right",
+        secondary: true,
+        requiresProject: false,
+        component: Reader,
+      }),
     ];
     loadToolWindowLayout("/right-unpin");
     const editorClick = vi.fn();
     const { container, unmount } = render(<ToolWindowLayout editor={<button onClick={editorClick}>Editor</button>} />);
     try {
-      act(() => { showToolWindow("database"); showToolWindow("wreader"); });
+      act(() => {
+        showToolWindow("database");
+        showToolWindow("wreader");
+      });
       expect(screen.getByText("Database panel")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "Book page 1" }));
       expect(screen.getByRole("button", { name: "Book page 2" })).toBeVisible();

@@ -293,7 +293,7 @@ export function activate(): () => void {
       component: lazyComponent(() => import("./GitMergeDiff").then((m) => m.GitMergeDiff)),
       title: (input) => (input.data as { path: string }).path,
       icon: () => "diff",
-       restorable: true,
+      restorable: true,
     }),
     activateDiffViewer(),
     registerEditorKind({
@@ -327,7 +327,7 @@ export function activate(): () => void {
       menus: ["editorGutter"],
       order: 10,
       items: (_menu, { paths: [path] }) => {
-        if (!path) return [];
+        if (!path || !getContext().vcsAvailable) return [];
         const shown = editorsFor(path).some((h) => annotationsShown(h.view));
         return [
           {

@@ -190,7 +190,10 @@ export function WebView({ pluginId, view, label, header = "default", document = 
     if (!element || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
       const entry = entries[entries.length - 1];
-      if (entry) post({ viewVisible: entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0 });
+      if (entry)
+        post({
+          viewVisible: entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0,
+        });
     });
     observer.observe(element);
     return () => observer.disconnect();

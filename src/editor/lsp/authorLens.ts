@@ -94,9 +94,13 @@ export function blameFor(path: string, text: Text): Promise<BlameLine[] | null> 
   if (hit && (hit.text === text || hit.text === null)) return hit.lines;
   const entry: Entry = { text, lines: Promise.resolve(null) };
   const provider = useProjectVcs.getState().provider;
-  entry.lines = (provider === "git" ? call(commands.vcsBlame(path, null, null))
-    : provider === "perforce" ? perforceBlame(path, text.toString())
-    : Promise.resolve(null)).then(
+  entry.lines = (
+    provider === "git"
+      ? call(commands.vcsBlame(path, null, null))
+      : provider === "perforce"
+        ? perforceBlame(path, text.toString())
+        : Promise.resolve(null)
+  ).then(
     (lines) => lines,
     () => {
       entry.text = null;

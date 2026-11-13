@@ -105,8 +105,19 @@ describe("tool window semantics", () => {
   });
 
   it("auto-hides only unpinned windows on editor activation and persists pin state", () => {
-    disposers.push(registerToolWindow({ id: "database", title: "Database", icon: "database", anchor: "right", component: Empty }));
-    disposers.push(registerToolWindow({ id: "reader", title: "W-Reader", icon: "book", anchor: "right", secondary: true, component: Empty }));
+    disposers.push(
+      registerToolWindow({ id: "database", title: "Database", icon: "database", anchor: "right", component: Empty }),
+    );
+    disposers.push(
+      registerToolWindow({
+        id: "reader",
+        title: "W-Reader",
+        icon: "book",
+        anchor: "right",
+        secondary: true,
+        component: Empty,
+      }),
+    );
     showToolWindow("database");
     showToolWindow("reader");
     toggleToolWindowPinned("reader");

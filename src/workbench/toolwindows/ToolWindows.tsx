@@ -176,7 +176,11 @@ function stripeButtonMenu(tw: ToolWindowContribution, showNames: boolean): MenuI
     { label: "Hide", run: () => removeFromStripe(tw.id) },
     { kind: "separator" },
     moveToMenu(tw),
-    { label: isToolWindowPinned(tw.id) ? "Unpin" : "Pin", checked: isToolWindowPinned(tw.id), run: () => toggleToolWindowPinned(tw.id) },
+    {
+      label: isToolWindowPinned(tw.id) ? "Unpin" : "Pin",
+      checked: isToolWindowPinned(tw.id),
+      run: () => toggleToolWindowPinned(tw.id),
+    },
     { kind: "separator" },
     {
       label: "Show Tool Window Names",
@@ -694,7 +698,11 @@ function ToolWindowActionsBar({ tw, className }: { tw: ToolWindowContribution; c
     ...(own.length ? [{ kind: "separator" } as MenuItem] : []),
     viewModeMenu(tw.id, viewMode),
     moveToMenu(tw),
-    { label: isToolWindowPinned(tw.id) ? "Unpin" : "Pin", checked: isToolWindowPinned(tw.id), run: () => toggleToolWindowPinned(tw.id) },
+    {
+      label: isToolWindowPinned(tw.id) ? "Unpin" : "Pin",
+      checked: isToolWindowPinned(tw.id),
+      run: () => toggleToolWindowPinned(tw.id),
+    },
     {
       label: maximized ? "Restore Size" : "Maximize",
       icon: maximized ? "minimize" : "maximize",
@@ -1352,7 +1360,12 @@ export function ToolWindowLayout({ editor }: { editor: ReactNode }) {
       >
         <SidePanel anchor="left" windows={windows} visible={visible} />
         {gap("left")}
-        <div ref={editorRef} className={clsx(styles.island, styles.editorIsland)} hidden={!!maximized} onPointerDown={hideUnpinnedToolWindows}>
+        <div
+          ref={editorRef}
+          className={clsx(styles.island, styles.editorIsland)}
+          hidden={!!maximized}
+          onPointerDown={hideUnpinnedToolWindows}
+        >
           {editor}
         </div>
         {gap("right")}
