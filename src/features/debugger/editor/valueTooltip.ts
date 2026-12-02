@@ -4,8 +4,9 @@
  * evaluates it in the selected frame.
  */
 import type { EditorState, Extension } from "@codemirror/state";
+import { editorHoverTooltip } from "@/editor/hoverTooltip";
 import type { DebugSessionId, Variable } from "@/bindings";
-import { hoverTooltip, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { showHint } from "@/editor/lsp/hint";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { navigationModifierHeld } from "@/platform/navigationModifier";
@@ -81,7 +82,7 @@ export function valueHint(
 }
 
 export function valueTooltip(): Extension {
-  return hoverTooltip(
+  return editorHoverTooltip(
     async (view, pos) => {
       const dbg = workflowSettings().debugger;
       // ⌘/Ctrl-hover shows the navigation info instead (closed on press by the LSP hover).
