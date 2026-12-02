@@ -32,6 +32,7 @@ const owners = (km: Record<string, string[]>, key: string) =>
 // parent collisions are not introduced by this preset; new pairs must be reviewed here.
 const shared = [
   ["navigate.gotoClass", "terminal.new"],
+  ["navigate.gotoLine", "agents.focusInput", "vcs.log.focusTextFilter"],
   ["navigate.recentLocations", "project.open", "debug.jumpToSource", "diff.jumpToSource", "find.popup.openResult"],
   [
     "navigate.declaration",
@@ -45,6 +46,8 @@ const shared = [
   ["navigate.fileStructure", "db.goToColumn"],
   ["find.replaceInFile", "agents.findInConversation", "vcs.log.goToRef"],
   ["find.next", "find.popup.nextResult"],
+  ["navigate.toggleBookmark", "vcs.log.toggleBookmark"],
+  ["navigate.toggleBookmarkWithMnemonic", "vcs.log.toggleBookmarkWithMnemonic"],
   ["find.previous", "find.popup.previousResult"],
   ["find.usages", "project.findUsages"],
   ["code.quickDocumentation", "db.quickDoc", "debug.setValue", "vcs.changelist.edit"],
@@ -52,11 +55,14 @@ const shared = [
   ["code.optimizeImports", "project.optimizeImports"],
   ["code.deleteLine", "db.duplicateSource", "project.compareWith", "vcs.showDiff", "vcs.log.changes.showDiff"],
   ["code.moveStatementDown", "find.field.recentSearches", "find.popup.recentSearches"],
-  ["code.foldAll", "project.collapseAll"],
+  ["code.foldAll", "project.collapseAll", "run.collapseAllTests"],
+  ["project.expandAll", "run.expandAllTests"],
   ["refactor.rename", "project.rename", "db.rename", "vcs.changelist.edit", "vcs.log.editMessage", "vcs.shelf.rename"],
   ["refactor.changeSignature", "db.modifyTable"],
   ["refactor.move", "project.move"],
   ["editor.closeTab", "toolwindow.closeContent"],
+  ["editor.nextTab", "db.nextResultTab"],
+  ["editor.prevTab", "db.previousResultTab"],
   ["run.rerun", "debug.rerun", "find.rerun", "usages.rerun"],
   [
     "debug.smartStepInto",
@@ -64,6 +70,7 @@ const shared = [
     "github.refresh",
     "github.pullRequest.refresh",
     "github.pullRequest.timeline.refresh",
+    "vcs.log.refresh",
   ],
   [
     "debug.runToCursor",
@@ -71,6 +78,7 @@ const shared = [
     "github.refresh",
     "github.pullRequest.refresh",
     "github.pullRequest.timeline.refresh",
+    "vcs.log.refresh",
   ],
   ["editor.increaseFontSize", "image.zoomIn"],
   ["editor.decreaseFontSize", "image.zoomOut"],
@@ -117,6 +125,7 @@ describe.each(presets)("%s", (preset, title, km, parent, mod) => {
     ["navigate.gotoFile", "Shift+R"],
     ["navigate.gotoClass", "Shift+T"],
     ["code.deleteLine", "D"],
+    ["code.deleteToLineEnd", "Shift+Delete"],
     ["code.showIntentions", "1"],
     ["code.optimizeImports", "Shift+O"],
     ["code.reformat", "Shift+F"],
@@ -221,7 +230,7 @@ it("renames in the project view although the preset shares Alt+Shift+R with the 
   const dbRename = vi.fn();
   const refactorRename = vi.fn();
   // The claimants as they ship: `when` + `keyWhen` exactly as registered.
-  const EDITOR = "textEditorActive && (editorFocus || popupOpen || !toolWindowFocus)";
+  const EDITOR = "textEditorActive && (editorFocus || !toolWindowFocus)";
   const disposers = [
     registerAction({
       id: "project.rename",
@@ -283,4 +292,20 @@ it("renames in the project view although the preset shares Alt+Shift+R with the 
     disposers.forEach((dispose) => dispose());
     for (const key of ["projectOpen", "vcsAvailable", "projectViewFocus"]) clearContext(key);
   }
+});
+
+it("keeps Eclipse's Find Word at Caret binding and removals", () => {
+  expect(eclipseWindows["find.wordAtCaret"]).toEqual(["Ctrl+F12"]);
+  expect(eclipseWindows["find.previousWordAtCaret"]).toEqual([]);
+  expect(eclipseMacos["find.wordAtCaret"]).toEqual([]);
+  expect(eclipseMacos["find.previousWordAtCaret"]).toEqual([]);
+});
+
+it("keeps Ctrl+PageUp / Ctrl+PageDown for the editor tabs, as Eclipse removes Move Caret to Page Top / Bottom", () => {
+  for (const km of [eclipseWindows, eclipseMacos]) {
+    expect(km["editor.moveToPageTop"]).toEqual([]);
+    expect(km["editor.moveToPageBottom"]).toEqual([]);
+  }
+  expect(eclipseWindows["editor.prevTab"]).toContain("Ctrl+PageUp");
+  expect(eclipseWindows["editor.nextTab"]).toContain("Ctrl+PageDown");
 });

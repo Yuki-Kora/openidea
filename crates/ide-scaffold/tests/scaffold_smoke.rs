@@ -72,6 +72,10 @@ smoke! {
     astro: "astro", [], ["npm", "run", "build"];
     nestjs: "nestjs", [], ["npm", "run", "build"];
     express: "express", [], ["node", "--check", "index.js"];
+    vue: "vue", [("router", "true"), ("pinia", "true"), ("vitest", "true"), ("eslint", "true")], ["npm", "run", "build"];
+    expo: "expo", [], ["npx", "tsc", "--noEmit"];
+    electron: "electron", [], ["npx", "tsc", "--noEmit"];
+    electron_pnpm: "electron", [("pm", "pnpm")], ["pnpm", "exec", "tsc", "--noEmit"];
     html: "html", [], [];
     go: "go", [], ["go", "build", "./..."];
     rust: "rust", [], ["cargo", "build", "-q"];
@@ -86,6 +90,9 @@ smoke! {
     dart: "dart", [], ["dart", "analyze"];
     flutter: "flutter", [], ["flutter", "analyze"];
     swift: "swift", [], ["swift", "build"];
+    apple_app_ios: "apple-app", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
+    apple_app_macos: "apple-app", [("platform", "macos")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "platform=macOS", "build"];
+    apple_framework: "apple-framework", [("platform", "ios")], ["xcodebuild", "-scheme", "smoke-app", "-destination", "generic/platform=iOS Simulator", "build"];
     elixir: "elixir", [], ["mix", "compile"];
     phoenix: "phoenix", [("database", "none")], [];
     haskell: "haskell", [], ["cabal", "build"];

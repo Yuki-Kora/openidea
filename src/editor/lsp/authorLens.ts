@@ -37,7 +37,7 @@ export function authorSummary(blame: readonly BlameLine[], from: number, to: num
 }
 
 /**
- * The date exactly as the blame gutter renders it (`features/vcs/model.ts` `formatDate`): the user's
+ * The date as the blame gutter renders it: the user's
  * pattern when the Date Formats override is on, the system's compact date otherwise. One commit then
  * reads the same in the gutter, the hints and the Git log.
  */
@@ -95,7 +95,7 @@ export function blameFor(path: string, text: Text): Promise<BlameLine[] | null> 
   const entry: Entry = { text, lines: Promise.resolve(null) };
   const provider = useProjectVcs.getState().provider;
   entry.lines = (
-    provider === "git"
+    provider === "git" || useProjectVcs.getState().root === null
       ? call(commands.vcsBlame(path, null, null))
       : provider === "perforce"
         ? perforceBlame(path, text.toString())

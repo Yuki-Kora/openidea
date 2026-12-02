@@ -547,6 +547,119 @@ int main() { return 0; }
 }
 
 #[test]
+fn outline_objc() {
+    let src = r#"#import <Foundation/Foundation.h>
+#define MAX 10
+@protocol Greeting <NSObject>
+- (NSString *)greet;
+@optional
+@property (nonatomic) int level;
+@end
+
+@interface Person : NSObject <Greeting> {
+    int _age;
+}
+@property (nonatomic, copy) NSString *name;
++ (instancetype)personWithName:(NSString *)name age:(int)age;
+- (void)run;
+@end
+
+@interface Person (Extra)
+- (void)extra;
+@end
+
+@implementation Person
+#pragma mark - Lifecycle
++ (instancetype)personWithName:(NSString *)name age:(int)age {
+    return nil;
+}
+- (void)run {
+}
+@end
+
+static int helper(int x) { return x; }
+"#;
+    check_outline(
+        "objective-c",
+        src,
+        "
+        Macro MAX
+        Interface Greeting
+          Method greet
+          Property level
+        Class Person
+          Field _age
+          Property name
+          Method personWithName:age:
+          Method run
+        Namespace Person
+          Method extra
+        Class Person
+          Key Lifecycle
+          Method personWithName:age:
+          Method run
+        Function helper
+        ",
+    );
+    let t = tags("objective-c", src);
+    assert!(has_tag(&t, "greet", SymbolKind::Method, Some("Greeting")));
+    assert!(has_tag(&t, "personWithName:age:", SymbolKind::Method, Some("Person")));
+    assert!(has_tag(&t, "extra", SymbolKind::Method, Some("Person")));
+    assert!(has_tag(&t, "name", SymbolKind::Property, Some("Person")));
+    assert!(!t.iter().any(|(n, _, _)| n == "Lifecycle"));
+    let t = tags("objective-c", "@interface A\n@property (copy) void (^onTap)(int i);\n@end\n");
+    assert!(has_tag(&t, "onTap", SymbolKind::Property, Some("A")), "{t:?}");
+    // `@interface` / `@protocol` / `@implementation` ... `@end` fold like a braced body.
+    let f = folds("objective-c", src);
+    for range in [(2, 6), (8, 14), (16, 18), (20, 27), (22, 24)] {
+        assert!(f.contains(&(range.0, range.1, FoldKind::Region)), "{range:?} not in {f:?}");
+    }
+}
+
+#[test]
+fn outline_objective_cpp_keeps_the_objc_structure() {
+    // C++ declarations outside the ObjC blocks are lost to error recovery; the ObjC
+    // classes and methods, which are why a file is `.mm`, stay.
+    check_outline(
+        "objective-cpp",
+        r#"#import "Bridge.h"
+#include <vector>
+#include <string>
+
+namespace engine {
+class Renderer {
+public:
+    void draw(const std::vector<int> &xs);
+};
+}
+
+@implementation Bridge {
+    std::unique_ptr<engine::Renderer> _renderer;
+}
+- (instancetype)init {
+    self = [super init];
+    _renderer = std::make_unique<engine::Renderer>();
+    return self;
+}
+- (void)drawValues:(NSArray<NSNumber *> *)values {
+    std::vector<int> xs;
+    for (NSNumber *n in values) { xs.push_back(n.intValue); }
+    _renderer->draw(xs);
+}
+@end
+
+static std::string helper() { return "x"; }
+"#,
+        "
+        Class Bridge
+          Method init
+          Method drawValues:
+        Function helper
+        ",
+    );
+}
+
+#[test]
 fn outline_csharp() {
     check_outline(
         "csharp",
@@ -982,6 +1095,34 @@ fn g() {}
 }
 
 #[test]
+fn folding_typescript_import_run_ending_with_multiline_import() {
+    let src = "import { ZodError } from 'zod'\nimport { Library } from './library.js'\nimport {\n  CreationIntent,\n} from './creation-assistant.js'\n";
+    assert!(folds("typescript", src).contains(&(0, 4, FoldKind::Imports)));
+}
+
+#[test]
+fn folding_script_imports_in_web_containers() {
+    use ide_core::DocId;
+    use std::sync::Arc;
+
+    let src = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, normalizeStyle } from 'vue'\nimport { Button, CheckableTagGroup, Divider, Space } from 'antdv-next'\n</script>\n";
+    let cache = SyntaxCache::new(Arc::new(Syntax::new()));
+    for id in ["vue", "html", "svelte", "jsp"] {
+        let expected = (2, 3, FoldKind::Imports);
+        assert!(folds(id, src).contains(&expected), "{id}");
+        let doc = DocId::next();
+        cache.open(doc, &lang(id), 0);
+        let cached = cache.folding(doc, &lang(id), 0, src);
+        assert!(cached.iter().any(|f| (f.start_line, f.end_line, f.kind) == expected), "{id}");
+    }
+
+    let js = "<script>\r\nimport a from 'a'\r\nimport b from 'b'\r\n</script>\r\n";
+    assert!(folds("vue", js).contains(&(1, 2, FoldKind::Imports)));
+    let json = "<script type=\"application/json\">\nimport a from 'a'\nimport b from 'b'\n</script>\n";
+    assert!(!folds("vue", json).iter().any(|f| f.2 == FoldKind::Imports));
+}
+
+#[test]
 fn folding_xml_custom_regions() {
     for (start, end) in [
         ("<!--region要折叠的内容-->", "<!-- endregion -->"),
@@ -1076,6 +1217,77 @@ fn folding_python_bodies_start_at_header() {
 }
 
 #[test]
+fn folding_python_docstrings_are_comments() {
+    let src = r#""""Module doc.
+More.
+"""
+
+class A:
+    """Class doc.
+    More.
+    """
+    def f(self):
+        """Method doc.
+        More.
+        """
+        return 1
+"#;
+    assert_eq!(
+        folds("python", src),
+        vec![
+            (0, 2, FoldKind::Comment),
+            (4, 12, FoldKind::Region),
+            (5, 7, FoldKind::Comment),
+            (8, 12, FoldKind::Region),
+            (9, 11, FoldKind::Comment),
+        ]
+    );
+}
+
+#[test]
+fn folding_python_single_line_or_later_strings_are_not_docstrings() {
+    // A one-line docstring has nothing to fold; a multi-line string that is not
+    // the opening statement stays an ordinary string fold, not a doc comment.
+    let src = r#"x = 1
+"""Later string.
+Still later.
+"""
+
+def f():
+    """One line."""
+    return 1
+"#;
+    let found = folds("python", src);
+    assert!(!found.contains(&(1, 3, FoldKind::Comment)), "later string must not be a doc comment: {found:?}");
+    assert!(found.contains(&(1, 3, FoldKind::Region)), "later string still folds as a string: {found:?}");
+    assert!(!found.iter().any(|f| f.2 == FoldKind::Comment), "single-line docstring has no fold: {found:?}");
+}
+
+#[test]
+fn folding_elixir_doc_strings_are_comments() {
+    let src = r#"defmodule Foo do
+  @moduledoc """
+  Module doc.
+  More.
+  """
+
+  @doc ~S"""
+  Function doc.
+  More.
+  """
+  def bar, do: :ok
+
+  @doc "one line"
+  def baz, do: :ok
+end
+"#;
+    assert_eq!(
+        folds("elixir", src),
+        vec![(0, 14, FoldKind::Region), (1, 4, FoldKind::Comment), (6, 9, FoldKind::Comment),]
+    );
+}
+
+#[test]
 fn folding_data_and_markup() {
     assert_eq!(
         folds("json", "{\n  \"a\": [\n    1\n  ],\n  \"b\": {}\n}\n"),
@@ -1105,6 +1317,56 @@ fn folding_go_imports_and_ruby_ends() {
         folds("ruby", "class A\n  def f\n    1\n  end\nend\n"),
         vec![(0, 4, FoldKind::Region), (1, 3, FoldKind::Region)]
     );
+}
+
+#[test]
+fn go_compact_folds_keep_only_single_line_statements_inline() {
+    let src = r#"package main
+
+func f() {
+    if err != nil {
+        return err
+    }
+    if err != nil {
+        return err // keep the comment on its own line
+    }
+    switch mode {
+    case "compact":
+        run()
+    case "multi":
+        run()
+        stop()
+    default:
+        return err
+    }
+    if err != nil {
+        return fmt.Errorf(
+            "keep both lines")
+    }
+}
+"#;
+    let found = folds("go", src);
+    let compact: Vec<_> = found.iter().copied().filter(|r| r.2 == FoldKind::Compact).collect();
+    assert_eq!(compact, [(3, 5, FoldKind::Compact), (10, 11, FoldKind::Compact), (15, 16, FoldKind::Compact)]);
+    assert!(found.contains(&(6, 8, FoldKind::Region)));
+    assert!(found.contains(&(18, 21, FoldKind::Region)));
+}
+
+#[test]
+fn go_compact_if_folds_are_limited_to_conventional_error_guards() {
+    for (guard, kind) in [
+        ("err != nil", FoldKind::Compact),
+        ("nil != err", FoldKind::Compact),
+        ("parseErr := parse(); parseErr != nil", FoldKind::Compact),
+        ("cfg != nil", FoldKind::Region),
+        ("err == nil", FoldKind::Region),
+        ("invalid", FoldKind::Region),
+    ] {
+        let source = format!(
+            "package main\nfunc f() error {{\n    if {guard} {{\n        return err\n    }}\n    return nil\n}}\n"
+        );
+        assert!(folds("go", &source).contains(&(2, 4, kind)), "unexpected fold for {guard}");
+    }
 }
 
 #[test]
@@ -1378,6 +1640,88 @@ fn merge_visibility_matches_by_name_and_position() {
 }
 
 #[test]
+fn merge_kinds_names_types_a_server_reported_as_values_or_type_parameters() {
+    fn kinds(items: &[OutlineItem], out: &mut Vec<(String, SymbolKind)>) {
+        for i in items {
+            out.push((i.name.clone(), i.kind));
+            kinds(&i.children, out);
+        }
+    }
+    /// The syntax outline with each kind replaced as a server reports it.
+    fn as_server(ts: &[OutlineItem], server: &[(&str, SymbolKind)]) -> Vec<OutlineItem> {
+        fn set(items: &mut [OutlineItem], server: &[(&str, SymbolKind)], at: &mut usize) {
+            for i in items {
+                i.kind = server[*at].1;
+                assert_eq!(i.name, server[*at].0);
+                *at += 1;
+                set(&mut i.children, server, at);
+            }
+        }
+        let mut lsp = ts.to_vec();
+        set(&mut lsp, server, &mut 0);
+        lsp
+    }
+    fn merged(language: &str, src: &str, server: &[(&str, SymbolKind)]) -> Vec<(String, SymbolKind)> {
+        let ts = syntax().outline(&lang(language), src);
+        let mut lsp = as_server(&ts, server);
+        crate::merge_kinds(&mut lsp, &ts);
+        let mut out = Vec::new();
+        kinds(&lsp, &mut out);
+        out
+    }
+    use SymbolKind as K;
+    let owned = |v: &[(&str, SymbolKind)]| v.iter().map(|(n, k)| (n.to_string(), *k)).collect::<Vec<_>>();
+
+    // typescript-language-server: a type alias is a Variable; `const` is one too.
+    let ts = "type Cents = number;\ninterface Shape {}\nconst rate = 1;\n";
+    assert_eq!(
+        merged("typescript", ts, &[("Cents", K::Variable), ("Shape", K::Interface), ("rate", K::Variable)]),
+        owned(&[("Cents", K::TypeAlias), ("Shape", K::Interface), ("rate", K::Variable)]),
+    );
+
+    // rust-analyzer: type aliases and associated types are TypeParameters, a trait an Interface.
+    let rs = "pub type Meters = u32;\ntrait Measure { type Unit; }\nstruct Rope;\nimpl Measure for Rope { type Unit = Meters; }\n";
+    assert_eq!(
+        merged(
+            "rust",
+            rs,
+            &[
+                ("Meters", K::TypeParameter),
+                ("Measure", K::Interface),
+                ("Unit", K::TypeParameter),
+                ("Rope", K::Struct),
+                ("impl Measure for Rope", K::Variable),
+                ("Unit", K::TypeParameter),
+            ],
+        ),
+        owned(&[
+            ("Meters", K::TypeAlias),
+            ("Measure", K::Interface),
+            ("Unit", K::TypeAlias),
+            ("Rope", K::Struct),
+            ("impl Measure for Rope", K::Variable),
+            ("Unit", K::TypeAlias),
+        ]),
+    );
+
+    // sourcekit-lsp: typealias and associatedtype are TypeParameters.
+    let swift = "typealias Meters = Int\nprotocol Measure { associatedtype Unit }\n";
+    assert_eq!(
+        merged("swift", swift, &[("Meters", K::TypeParameter), ("Measure", K::Interface), ("Unit", K::TypeParameter)]),
+        owned(&[("Meters", K::TypeAlias), ("Measure", K::Interface), ("Unit", K::TypeAlias)]),
+    );
+
+    // A type kind the server chose stays: clangd's Class for a typedef, gopls's Struct.
+    let c = "typedef unsigned int meters;\n";
+    assert_eq!(merged("c", c, &[("meters", K::Class)]), owned(&[("meters", K::Class)]));
+    let go = "package p\n\ntype Point struct{}\n";
+    assert_eq!(
+        merged("go", go, &[("p", K::Package), ("Point", K::Struct)]),
+        owned(&[("p", K::Package), ("Point", K::Struct)])
+    );
+}
+
+#[test]
 fn spelling_regions_cover_declared_names_only() {
     let src = "// note\nfn parse_input(raw_text: &str) -> Value { let mut counter = helper(raw_text); \"hi\" }\n";
     let found: Vec<(&str, SpellingKind)> =
@@ -1420,6 +1764,35 @@ fn spelling_regions_cover_declared_names_only() {
         .map(|r| &java[r.start..r.end])
         .collect();
     assert_eq!(names, ["Bird", "fly", "text"]);
+}
+
+#[test]
+fn spelling_regions_mark_raw_strings() {
+    let py = r#"a = r"\user" + R'\mesage' + fr"\wrd" + rb"\foo" + "\user""#;
+    let found: Vec<(&str, bool)> = syntax()
+        .spelling_regions(&lang("python"), py)
+        .unwrap()
+        .iter()
+        .filter(|r| r.kind == SpellingKind::String)
+        .map(|r| (&py[r.start..r.end], r.raw))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (r#"r"\user""#, true),
+            (r"R'\mesage'", true),
+            (r#"fr"\wrd""#, true),
+            (r#"rb"\foo""#, true),
+            (r#""\user""#, false),
+        ]
+    );
+    // C# verbatim / Rust raw literals are named by the grammar itself.
+    let cs = r#"var s = @"C:\mesage";"#;
+    let raw = syntax().spelling_regions(&lang("csharp"), cs).unwrap().iter().any(|r| r.raw);
+    assert!(raw, "C# verbatim string should be raw");
+    let rs = r#"let s = r"\mesage";"#;
+    let raw = syntax().spelling_regions(&lang("rust"), rs).unwrap().iter().any(|r| r.raw);
+    assert!(raw, "Rust raw string should be raw");
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,4 +2109,55 @@ fn outline_restructuredtext_unicode_crlf_and_cached_edits() {
     assert_eq!(updated, syntax().outline(&language, &edited));
     assert_eq!(updated[0].children[0].selection_range.end, Pos::new(4, 5));
     assert_ne!(items, updated);
+}
+
+fn rust_impl_traits(src: &str) -> Vec<(String, Option<Range>)> {
+    syntax().outline(&lang("rust"), src).into_iter().map(|i| (i.name, i.implements)).collect()
+}
+
+#[test]
+fn outline_rust_impl_names_the_trait_in_the_header() {
+    let at = |l, a, b| Some(Range::new(Pos::new(l, a), Pos::new(l, b)));
+    assert_eq!(rust_impl_traits("impl<T> fmt::Display for Foo<T> {}\n")[0].1, at(0, 13, 20));
+    assert_eq!(rust_impl_traits("impl<T: Clone> Shape<T> for\n    Holder<T>\nwhere T: Copy\n{}\n")[0].1, at(0, 15, 20));
+    assert_eq!(rust_impl_traits("impl Trait<{ N }> for Arr {}\n")[0].1, at(0, 5, 10));
+    assert_eq!(rust_impl_traits("impl Foo {}\n")[0].1, None);
+}
+
+#[test]
+fn outline_rust_impl_names_the_self_type_in_the_header() {
+    let text_of = |src: &str| {
+        let item = syntax().outline(&lang("rust"), src).remove(0);
+        let at = |r: Option<Range>| {
+            r.map(|r| {
+                src.lines().nth(r.start.line as usize).unwrap()[r.start.col as usize..r.end.col as usize].to_owned()
+            })
+        };
+        (at(item.implements), at(item.self_type))
+    };
+    let some = |a: &str, b: &str| (Some(a.to_owned()), Some(b.to_owned()));
+    assert_eq!(text_of("impl Trait<{ 2 > 1 }> for Holder {}\n"), some("Trait", "Holder"));
+    let bounds = (0..12).map(|i| format!("    T: B{i},\n")).collect::<String>();
+    assert_eq!(text_of(&format!("impl<T> Shape<T> for Holder<T>\nwhere\n{bounds}{{}}\n")), some("Shape", "Holder"));
+    assert_eq!(text_of("impl<'a> Tr for &'a mut Foo<u8> {}\n"), some("Tr", "Foo"));
+    assert_eq!(text_of("impl a::Foo<u8> {}\n"), (None, Some("Foo".to_owned())));
+}
+
+#[test]
+fn merge_impl_traits_marks_server_impls_by_their_self_type() {
+    let src = "trait Shape {}\nimpl<T> Shape for\n    Holder<T> {\n    fn area(&self) {}\n}\n";
+    let ts = syntax().outline(&lang("rust"), src);
+    let ts_impl = ts.iter().find(|i| i.implements.is_some()).unwrap();
+    let mut server = ts_impl.clone();
+    server.name = "impl Shape for Holder<T>".into();
+    server.kind = SymbolKind::Variable;
+    server.implements = None;
+    server.self_type = None;
+    server.selection_range = Range::new(Pos::new(2, 4), Pos::new(2, 13));
+    let mut lsp = vec![server];
+    crate::merge_impl_traits(&mut lsp, &ts);
+    assert_eq!(lsp[0].implements, ts_impl.implements);
+    assert_eq!(lsp[0].implements.unwrap().start, Pos::new(1, 8));
+    assert_eq!(lsp[0].self_type, ts_impl.self_type);
+    assert_eq!(lsp[0].self_type.unwrap().start, Pos::new(2, 4));
 }

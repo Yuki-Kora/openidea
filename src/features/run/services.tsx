@@ -13,11 +13,12 @@ import type { RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { projectLocation, useRemote } from "@/platform/remote";
 import { tx, useT, useTxTemplate } from "@/platform/i18n";
-import { Button, EmptyState, T, showContextMenu } from "@/ui";
+import { Button, EmptyState, T, lazyComponent, showContextMenu } from "@/ui";
 import type { MenuItem } from "@/ui";
 import {
   toolWindowService,
   notifications,
+  runExecutors,
   useRunConfigTypes,
   useDebugRunSessions,
   useServicesRunningCount,
@@ -27,9 +28,9 @@ import {
   type ServiceTreeItem,
 } from "@/workbench/contributions";
 import { pickServices } from "./serviceImport";
+import { runWithExecutor } from "./executors";
 import { CATEGORY_ORDER, categoryOf, commandLine, configIcon, KIND_OPTIONS, kindLabel } from "./configs";
 import { openUrl } from "./navigate";
-import { SessionPanel } from "./RunView";
 import { showApplicationUpdate } from "./applicationUpdate";
 import { isUpdatable } from "./updatePolicies";
 import {
@@ -54,6 +55,7 @@ import {
   type ServiceSession,
 } from "./serviceSessions";
 import { isDebugOnly } from "./types";
+import { hasSource, jumpToConfigSource } from "./configSource";
 import {
   currentServiceOrder,
   moveServiceOrder,
@@ -63,6 +65,8 @@ import {
   type ServiceOrder,
 } from "./serviceOrder";
 import styles from "./RunServices.module.css";
+
+const SessionPanel = lazyComponent(() => import("./RunView").then((m) => m.SessionPanel));
 
 export const RUN_PROVIDER = "runConfigurations";
 const TYPE_PREFIX = "run:type:";
@@ -91,7 +95,7 @@ const DOCKER_PROVIDER_KINDS: ReadonlySet<string> = new Set(["docker-compose", "d
 // ---------------------------------------------------------------------------
 // Types added to Services, per project
 
-const useAddedTypes = create<{ root: string | null; types: string[] }>(() => ({ root: null, types: [] }));
+export const useAddedTypes = create<{ root: string | null; types: string[] }>(() => ({ root: null, types: [] }));
 
 /** The project's types; empty until the user adds one with "Add Service". */
 export function readTypes(root: string): string[] {
@@ -122,6 +126,18 @@ function setAddedTypes(types: string[]) {
 }
 
 const currentTypes = () => addedTypes(useProject.getState().project?.root ?? null);
+
+/** Moves a type's group among the others: the project's type list is their display order. */
+function moveType(fromKey: string, toKey: string, position: "before" | "after") {
+  const from = fromKey.slice(TYPE_PREFIX.length);
+  const to = toKey.slice(TYPE_PREFIX.length);
+  const types = currentTypes();
+  const at = types.indexOf(from);
+  if (at < 0 || !types.includes(to)) return;
+  const next = types.filter((t) => t !== from);
+  next.splice(position === "before" ? next.indexOf(to) : next.indexOf(to) + 1, 0, from);
+  setAddedTypes(next);
+}
 
 export function addType(kind: string) {
   const types = currentTypes();
@@ -534,6 +550,7 @@ async function startAll(kind: string, restart: boolean, folder?: string): Promis
     const running = serviceSessions(useRun.getState().sessions, useDebugRunSessions.getState().serviceSessions);
     if (running.some((s) => s.config.id === config.id && liveServiceSession(s))) continue;
     try {
+      // oxlint-disable-next-line no-await-in-loop -- project changes cancel the loop and each iteration rechecks live sessions before starting
       await startRun(config, undefined, undefined, { show: false });
     } catch (e) {
       notifications().notify({ group: "run", level: "error", title: tx`Cannot run '${config.name}'`, body: String(e) });
@@ -546,7 +563,10 @@ function browserActions(sessions: readonly ServiceSession[]): ServiceItemAction[
   for (const s of sessions) {
     if (!liveServiceSession(s)) continue;
     const port = (s.run && isLive(s.run) ? s.run.httpPort : undefined) ?? serviceDebugger(s)?.httpPort;
-    if (port && Number.isInteger(port) && port > 0 && port < 65536) urls.set(`http://localhost:${port}`, s.config.name);
+    if (!port || !Number.isInteger(port) || port <= 0 || port >= 65536) continue;
+    // The context path the embedded server announced: "/api" → http://localhost:8080/api/.
+    const path = (s.run && isLive(s.run) ? s.run.httpPath : undefined) ?? serviceDebugger(s)?.httpPath ?? "";
+    urls.set(`http://localhost:${port}${path ? `${path}/` : ""}`, s.config.name);
   }
   return [
     {
@@ -727,6 +747,18 @@ function menu(item: ServiceTreeItem): MenuItem[] {
     const config = r.config;
     const session = r.session?.run;
     const debuggerSession = serviceDebugger(r.session) ?? r.session?.debug.at(-1);
+    // IDEA: the configuration's other executors (Run with Coverage, Profile, plugins' executors).
+    const executors = runExecutors().filter((e) => e.supports(config));
+    if (executors.length)
+      items.push(
+        { kind: "separator" },
+        ...executors.map((e): MenuItem => ({
+          id: `executor:${e.id}`,
+          label: e.label(config.name),
+          icon: e.icon,
+          run: () => void runWithExecutor(config, e.id),
+        })),
+      );
     items.push(
       { kind: "separator" },
       {
@@ -743,6 +775,13 @@ function menu(item: ServiceTreeItem): MenuItem[] {
       },
       { label: "Edit Configuration…", icon: "edit", run: () => void executeAction("run.editConfigs", config.id) },
       {
+        label: "Jump to Source",
+        icon: "external-link",
+        shortcut: "F4",
+        disabled: !hasSource(config),
+        run: () => void jumpToConfigSource(config),
+      },
+      {
         label: "Remove from Services",
         icon: "close",
         run: () => void executeAction("run.services.hideConfig", config.id),
@@ -756,7 +795,7 @@ function RunDetail({ item }: { item: ServiceTreeItem }) {
   // Re-render on session changes.
   useRun((s) => s.sessions);
   const debugViews = useDebugRunSessions();
-  const Console = debugViews.Console;
+  const { Console, View } = debugViews;
   const t = useT();
   const txTemplate = useTxTemplate();
   const r = resolve(item);
@@ -772,11 +811,14 @@ function RunDetail({ item }: { item: ServiceTreeItem }) {
     );
   // The configuration ran: its console, as in the Run tool window. Run / Debug / Stop
   // come from this window's toolbar (the selection), so the console strip leaves them out.
-  if (r.session?.run) {
-    const execution = r.session;
-    return <SessionPanel key={execution.run!.id} session={execution.run!} showLifecycle={false} />;
-  }
+  const execution = r.session?.run;
+  const runConsole = execution && <SessionPanel key={execution.id} session={execution} showLifecycle={false} />;
   const d = r.session?.debug[0];
+  // Being debugged: the whole debugger in place, as in IDEA's Services (#4773); the console of a
+  // run the debugger is attached to stays its Console tab.
+  if (d && View && (d.status !== "terminated" || !execution))
+    return <View key={d.id} sessionId={d.id} console={runConsole} />;
+  if (runConsole) return runConsole;
   if (d && Console)
     return (
       <div className={styles.debugConsole}>
@@ -900,22 +942,45 @@ export const runServiceProvider: ServiceProviderContribution = {
   useRoots,
   actions,
   menu,
+  context: (item) => {
+    const { config, session } = resolve(item);
+    if (!config) return null;
+    return {
+      provider: RUN_PROVIDER,
+      id: config.id,
+      kind: config.kind,
+      name: config.name,
+      running: !!session && liveServiceSession(session),
+      runConfigurationId: config.id,
+    };
+  },
   activate: (item) => {
     const r = resolve(item);
     if (r.config && !(r.session && liveServiceSession(r.session)) && !isDebugOnly(r.config)) run(r);
+  },
+  jumpToSource: (item) => {
+    const { config } = resolve(item);
+    if (config && hasSource(config)) void jumpToConfigSource(config);
   },
   detail: RunDetail,
   addMenu,
   reorder: {
     canMove: (source, target) => {
-      if (!source.key.startsWith(CONFIG_PREFIX) || !target.key.startsWith(CONFIG_PREFIX) || source.key === target.key)
-        return false;
+      if (source.key === target.key) return false;
+      // A type's group moves among the other groups; the order is the project's type list.
+      if (source.key.startsWith(TYPE_PREFIX) || target.key.startsWith(TYPE_PREFIX))
+        return source.key.startsWith(TYPE_PREFIX) && target.key.startsWith(TYPE_PREFIX);
+      if (!source.key.startsWith(CONFIG_PREFIX) || !target.key.startsWith(CONFIG_PREFIX)) return false;
       const from = resolve(source),
         to = resolve(target);
       return !!from.config && !!to.config && from.kind === to.kind;
     },
     move: (source, target, position) => {
       if (!runServiceProvider.reorder!.canMove(source, target)) return;
+      if (source.key.startsWith(TYPE_PREFIX)) {
+        moveType(source.key, target.key, position);
+        return;
+      }
       const location = projectLocation(useProject.getState().project?.root);
       const kind = resolve(source).kind;
       if (!location || !kind) return;

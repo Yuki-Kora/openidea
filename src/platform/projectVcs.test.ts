@@ -5,14 +5,16 @@ import { setProjectVcs, useProjectVcs, withinWorkspace } from "./projectVcs";
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), roots: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("./ipc", async (original) => ({
-  ...await original<typeof import("./ipc")>(),
+  ...(await original<typeof import("./ipc")>()),
   isTauri: () => true,
   call: (promise: Promise<unknown>) => promise,
   commands: { vcsRoots: mocks.roots },
 }));
 
-async function settle() { await vi.waitFor(() => expect(useProjectVcs.getState().provider).not.toBe("detecting")); }
-const project = (root: string, isGit: boolean) => ({ root, isGit } as never);
+async function settle() {
+  await vi.waitFor(() => expect(useProjectVcs.getState().provider).not.toBe("detecting"));
+}
+const project = (root: string, isGit: boolean) => ({ root, isGit }) as never;
 
 describe("project VCS selection", () => {
   beforeEach(() => {
@@ -36,12 +38,17 @@ describe("project VCS selection", () => {
   });
   it("ignores detection results after a manual override", async () => {
     let resolve!: (value: unknown) => void;
-    mocks.invoke.mockReturnValue(new Promise((r) => { resolve = r; }));
+    mocks.invoke.mockReturnValue(
+      new Promise((r) => {
+        resolve = r;
+      }),
+    );
     useProject.setState({ project: project("C:/workspace/project", true) });
     expect(useProjectVcs.getState().provider).toBe("detecting");
     setProjectVcs("none");
     resolve({ root: "C:/workspace" });
-    await Promise.resolve(); await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
     expect(useProjectVcs.getState().provider).toBe("none");
   });
   it("checks workspace boundaries rather than string prefixes", () => {

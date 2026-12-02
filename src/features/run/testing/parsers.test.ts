@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   cargoParser,
   createTestParser,
+  formatDuration,
   frameworkFor,
   goParser,
   jsParser,
@@ -15,6 +16,7 @@ import {
   type TestOutputParser,
 } from "./index";
 import { moveToReportedClasses } from "./jvm";
+import { failedTestPaths } from "./rerun";
 
 function results(parser: TestOutputParser, text: string) {
   const r = new TestResults();
@@ -36,6 +38,22 @@ describe("parseDuration", () => {
     expect(parseDuration("0.05 sec")).toBe(50);
     expect(parseDuration(undefined)).toBeUndefined();
     expect(parseDuration("soon")).toBeUndefined();
+  });
+});
+
+describe("formatDuration", () => {
+  it("shows milliseconds, seconds and minutes", () => {
+    expect(formatDuration(undefined)).toBe("");
+    expect(formatDuration(850)).toBe("850 ms");
+    expect(formatDuration(1250)).toBe("1.25 s");
+    expect(formatDuration(59_400)).toBe("59.4 s");
+    expect(formatDuration(125_000)).toBe("2 m 5 s");
+  });
+
+  it("carries seconds that round up to 60 into the minutes", () => {
+    expect(formatDuration(119_400)).toBe("1 m 59 s");
+    expect(formatDuration(119_600)).toBe("2 m 0 s");
+    expect(formatDuration(3_599_700)).toBe("60 m 0 s");
   });
 });
 
@@ -328,9 +346,80 @@ FAILED tests/test_math.py::test_sub - assert 0 == 1
   it("parses verbose node ids into a tree", () => {
     const r = results(pytestParser(), verbose);
     expect(leaf(r, "tests/test_math.py", "test_add")?.own).toBe("passed");
-    expect(leaf(r, "tests/test_math.py", "TestDiv", "test_zero[1]")?.own).toBe("skipped");
+    expect(leaf(r, "tests/test_math.py", "TestDiv", "test_zero", "[1]")?.own).toBe("skipped");
     expect(leaf(r, "tests/test_math.py", "TestDiv", "test_ok")?.own).toBe("passed");
     expect(nodeStatus(r.get("tests/test_math.py")!)).toBe("failed");
+  });
+
+  it("locates tests without a failure line at their def", () => {
+    const r = results(pytestParser(), verbose);
+    expect(leaf(r, "tests/test_math.py", "test_add")?.location).toEqual({
+      path: "tests/test_math.py",
+      resolve: "path",
+      test: ["test_add"],
+    });
+    expect(leaf(r, "tests/test_math.py", "TestDiv", "test_zero", "[1]")?.location?.test).toEqual([
+      "TestDiv",
+      "test_zero",
+    ]);
+    expect(leaf(r, "tests/test_math.py", "TestDiv", "test_zero")?.location?.test).toEqual(["TestDiv", "test_zero"]);
+  });
+
+  it("groups parametrized cases under their test", () => {
+    const r = results(
+      pytestParser(),
+      `tests/test_p.py::test_div[1.5] FAILED                                    [ 20%]
+tests/test_p.py::test_div[a::b] PASSED                                   [ 40%]
+tests/test_p.py::test_div[x[0]] PASSED                                   [ 60%]
+tests/test_p.py::test_div[two words] SKIPPED (later)                     [ 80%]
+tests/test_p.py::TestK::test_m[0-0] PASSED                               [100%]
+
+=================================== FAILURES ===================================
+________________________________ test_div[1.5] _________________________________
+
+    def test_div(x):
+>       assert x == 2
+E       assert 1.5 == 2
+
+tests/test_p.py:4: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_p.py::test_div[1.5] - assert 1.5 == 2
+=================== 1 failed, 3 passed, 1 skipped in 0.02s ====================
+`,
+    );
+    const div = leaf(r, "tests/test_p.py", "test_div")!;
+    expect(div.children.map((c) => c.name)).toEqual(["[1.5]", "[a::b]", "[x[0]]", "[two words]"]);
+    expect(nodeStatus(div)).toBe("failed");
+    expect(div.location?.test).toEqual(["test_div"]);
+    const failed = leaf(r, "tests/test_p.py", "test_div", "[1.5]")!;
+    expect(failed.location).toEqual({
+      path: "tests/test_p.py",
+      line: 4,
+      resolve: "path",
+    });
+    expect(failed.output.some((l) => l.includes("assert 1.5 == 2"))).toBe(true);
+    expect(leaf(r, "tests/test_p.py", "test_div", "[two words]")?.own).toBe("skipped");
+    expect(leaf(r, "tests/test_p.py", "TestK", "test_m", "[0-0]")?.own).toBe("passed");
+    expect(r.roots.map((n) => n.name)).toEqual(["tests/test_p.py"]);
+    expect(r.counts()).toMatchObject({ passed: 3, failed: 1, skipped: 1 });
+  });
+
+  it("attaches a case's failure printed before its node id (non-verbose)", () => {
+    const r = results(
+      pytestParser(),
+      `tests/test_p.py F.                                                       [100%]
+
+=================================== FAILURES ===================================
+_____________________________ TestK.test_m[1.5] ______________________________
+
+tests/test_p.py:9: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_p.py::TestK::test_m[1.5] - assert False
+========================= 1 failed, 1 passed in 0.02s =========================
+`,
+    );
+    expect(leaf(r, "tests/test_p.py", "TestK", "test_m", "[1.5]")?.location?.line).toBe(9);
+    expect(r.roots.map((n) => n.name)).toEqual(["tests/test_p.py"]);
   });
 
   it("attaches failure sections and locations", () => {
@@ -499,6 +588,48 @@ CalcTest > fails() FAILED
     expect(leaf(r, "demo.ParamTest", "later")?.own).toBe("skipped");
     expect(r.hasResult(["demo.CalcTest", "fails"])).toBe(true);
     expect(r.hasResult(["demo.CalcTest", "other"])).toBe(false);
+  });
+
+  it("shows each invocation of a parameterized test under its method", () => {
+    const r = results(
+      jvmParser(),
+      `##teamcity[testStarted name='accepts' className='demo.ParamTest' invocation='|[1|] a']
+##teamcity[testFinished name='accepts' className='demo.ParamTest' invocation='|[1|] a' duration='2']
+##teamcity[testStarted name='accepts' className='demo.ParamTest' invocation='|[2|] bb']
+##teamcity[testStdOut name='accepts' className='demo.ParamTest' invocation='|[2|] bb' out='checking bb|n']
+##teamcity[testFailed name='accepts' className='demo.ParamTest' invocation='|[2|] bb' message='no' details='org.opentest4j.AssertionFailedError: no|n\tat app//demo.ParamTest.accepts(ParamTest.java:12)|n']
+##teamcity[testFinished name='accepts' className='demo.ParamTest' invocation='|[2|] bb' duration='1']
+##teamcity[testStarted name='accepts(String)|[3|]' className='demo.ParamTest' invocation='|[3|] c']
+##teamcity[testFinished name='accepts(String)|[3|]' className='demo.ParamTest' invocation='|[3|] c' duration='1']
+`,
+    );
+    const method = leaf(r, "demo.ParamTest", "accepts")!;
+    expect(method.children.map((n) => n.name)).toEqual(["[1] a", "[2] bb", "[3] c"]);
+    expect(nodeStatus(method)).toBe("failed");
+    expect(leaf(r, "demo.ParamTest", "accepts", "[1] a")).toMatchObject({ own: "passed", durationMs: 2, output: [] });
+    const failed = leaf(r, "demo.ParamTest", "accepts", "[2] bb")!;
+    expect(failed.own).toBe("failed");
+    expect(failed.output.slice(0, 2)).toEqual(["checking bb", "org.opentest4j.AssertionFailedError: no"]);
+    expect(failed.location).toMatchObject({ path: "demo/ParamTest.java", line: 12 });
+    expect(leaf(r, "demo.ParamTest", "accepts", "[3] c")?.own).toBe("passed");
+    expect(failedTestPaths(r)).toEqual([["demo.ParamTest", "accepts", "[2] bb"]]);
+  });
+
+  it("gives a class's own output from the gradle init script to the class", () => {
+    const r = results(
+      jvmParser(),
+      `##teamcity[testStdOut className='demo.CalcTest' out='class setUp|n']
+##teamcity[testStarted name='adds()' className='demo.CalcTest']
+##teamcity[testStdOut name='adds()' className='demo.CalcTest' out='adding|n']
+##teamcity[testFinished name='adds()' className='demo.CalcTest' duration='1']
+##teamcity[testStdOut className='demo.CalcTest' out='class tearDown|n']
+`,
+    );
+    const cls = r.get("demo.CalcTest")!;
+    expect(cls.children.map((c) => c.name)).toEqual(["adds"]);
+    expect(cls.output).toEqual(["class setUp", "class tearDown"]);
+    expect(nodeOutput(cls)).toEqual(["class setUp", "class tearDown", "adding"]);
+    expect(leaf(r, "demo.CalcTest", "adds")?.output).toEqual(["adding"]);
   });
 
   it("shows a test as running from its start", () => {

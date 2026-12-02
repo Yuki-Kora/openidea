@@ -157,6 +157,24 @@ pub(crate) static SPECS: &[Spec] = &[
         constructors: NONE,
     },
     Spec {
+        name: "objc",
+        language: tree_sitter_objc::LANGUAGE,
+        outline: outline!("objc"),
+        highlights: None,
+        // `@interface` / `@implementation` / `@protocol` ... `@end` have no brackets.
+        fold_nodes: &[
+            "class_interface",
+            "class_implementation",
+            "protocol_declaration",
+            "preproc_if",
+            "preproc_ifdef",
+            "preproc_function_def",
+        ],
+        fold_bodies: NONE,
+        imports: &["preproc_include", "module_import"],
+        constructors: NONE,
+    },
+    Spec {
         name: "csharp",
         language: tree_sitter_c_sharp::LANGUAGE,
         outline: outline!("csharp"),
@@ -314,7 +332,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "bash",
         language: tree_sitter_bash::LANGUAGE,
         outline: outline!("bash"),
-        highlights: None,
+        highlights: Some(Highlights { query: highlights!("bash"), first_wins: false }),
         fold_nodes: &["do_group", "if_statement", "case_statement", "heredoc_body"],
         fold_bodies: NONE,
         imports: NONE,

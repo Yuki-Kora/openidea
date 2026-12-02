@@ -60,6 +60,56 @@ fn cwd(c: &RunConfig) -> Option<PathBuf> {
     c.cwd.as_ref().map(|p| p.as_ref().to_path_buf())
 }
 
+const DOCKERFILE: &str = r#"<configuration name="NAME" type="docker-deploy" factoryName="dockerfile" server-name="Remote Docker">
+  <deployment type="dockerfile"><settings>
+    <option name="imageTag" value="sample/app:latest" />
+    <option name="containerName" value="sample-container" />
+    <option name="sourceFilePath" value="$PROJECT_DIR$/docker files/Dockerfile" />
+  </settings></deployment>
+  <method v="2" />
+</configuration>"#;
+
+#[test]
+fn imports_dockerfile_parameters_from_every_configuration_location() {
+    for location in [".run/Docker.run.xml", ".idea/runConfigurations/Docker.xml", ".idea/workspace.xml"] {
+        let dir = tempfile::tempdir().unwrap();
+        let xml = if location.ends_with("workspace.xml") {
+            workspace(&DOCKERFILE.replace("NAME", "Docker"))
+        } else {
+            run_file("Docker", DOCKERFILE)
+        };
+        write(dir.path(), location, &xml);
+        let r = import_from(dir.path(), &[]);
+        let c = get(&r, "Docker");
+        assert_eq!(c.kind, "docker-dockerfile");
+        assert_eq!(c.extras.params["dockerfile"], "docker files/Dockerfile");
+        assert_eq!(c.extras.params["tag"], "sample/app:latest");
+        assert_eq!(c.extras.params["containerName"], "sample-container");
+        assert_eq!(c.extras.params["serverName"], "Remote Docker");
+        assert_eq!(c.extras.params["runImage"], "true");
+        assert!(c.extras.local);
+        assert!(ignored(&r, "Docker").is_empty());
+        let again = import_from(dir.path(), std::slice::from_ref(c));
+        assert_eq!(reason(&again, "Docker"), &SkipReason::NameTaken);
+    }
+}
+
+#[test]
+fn dockerfile_import_reports_unmapped_settings_and_rejects_other_deployments() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = DOCKERFILE.replace("</settings>", r#"<option name="unknownOption" value="keep-me" /></settings>"#);
+    let image = DOCKERFILE.replace("dockerfile", "image");
+    let missing =
+        DOCKERFILE.replace(r#"<option name="sourceFilePath" value="$PROJECT_DIR$/docker files/Dockerfile" />"#, "");
+    write(dir.path(), ".run/Extra.run.xml", &run_file("Extra", &extra));
+    write(dir.path(), ".run/Image.run.xml", &run_file("Image", &image));
+    write(dir.path(), ".run/Missing.run.xml", &run_file("Missing", &missing));
+    let r = import_from(dir.path(), &[]);
+    assert_eq!(ignored(&r, "Extra"), ["unknownOption"]);
+    assert!(matches!(reason(&r, "Image"), SkipReason::UnsupportedType { .. }));
+    assert_eq!(reason(&r, "Missing"), &SkipReason::NothingToRun);
+}
+
 // JarApplicationConfiguration.writeExternal serializes its bean as options and its environment as envs:
 // https://github.com/JetBrains/intellij-community/blob/master/java/execution/impl/src/com/intellij/execution/jar/JarApplicationConfiguration.java
 const JAR: &str = r#"<configuration default="false" name="NAME" type="JarApplication">
@@ -299,7 +349,23 @@ fn workspace_run_manager_skips_templates_and_temporary_configurations() {
     </configuration>
     <configuration name="Unittests in tests" type="tests" factoryName="Unittests">
       {PY_COMMON}
-      <option name="_new_target" value="&quot;tests&quot;" />
+      <option name="_new_pattern" value="&quot;check_*.py&quot;" />
+      <option name="_new_target" value="&quot;$PROJECT_DIR$/tests&quot;" />
+      <option name="_new_targetType" value="&quot;PATH&quot;" />
+      <method v="2" />
+    </configuration>
+    <configuration name="Doctests" type="tests" factoryName="Doctests">
+      {PY_COMMON}
+      <option name="_new_additionalArguments" value="&quot;-o ELLIPSIS&quot;" />
+      <option name="_new_target" value="&quot;$PROJECT_DIR$/shop/money.py&quot;" />
+      <option name="_new_targetType" value="&quot;PATH&quot;" />
+      <method v="2" />
+    </configuration>
+    <configuration name="Unittest case" type="tests" factoryName="Unittests">
+      {PY_COMMON}
+      <option name="_new_additionalArguments" value="&quot;-f&quot;" />
+      <option name="_new_target" value="&quot;tests.test_money.RoundTests&quot;" />
+      <option name="_new_targetType" value="&quot;PYTHON&quot;" />
       <method v="2" />
     </configuration>
     <configuration name="dev" type="js.build_tools.npm">
@@ -319,7 +385,10 @@ fn workspace_run_manager_skips_templates_and_temporary_configurations() {
     );
     let r = import_from(dir.path(), &[]);
     let names: Vec<&str> = r.imported.iter().map(|c| c.config.name.as_str()).collect();
-    assert_eq!(names, ["App", "Unit", "Case", "Path params", "Custom", "dev"]);
+    assert_eq!(
+        names,
+        ["App", "Unit", "Case", "Path params", "Custom", "Unittests in tests", "Doctests", "Unittest case", "dev"]
+    );
 
     let app = get(&r, "App");
     // `$USER_HOME$` is this machine's: the configuration goes to run.local.toml.
@@ -343,7 +412,14 @@ fn workspace_run_manager_skips_templates_and_temporary_configurations() {
     assert_eq!(get(&r, "Path params").args, s(&["-m", "pytest", "tests/test_money.py", "-k", "slow or fast"]));
     assert_eq!(get(&r, "Custom").args, s(&["-m", "pytest", "tests/a.py", "--maxfail=2"]));
 
-    assert_eq!(reason(&r, "Unittests in tests"), &SkipReason::UnsupportedType { type_: "tests (Unittests)".into() });
+    let unittests = get(&r, "Unittests in tests");
+    assert_eq!(unittests.kind, "unittest");
+    assert!(unittests.is_test);
+    assert_eq!(unittests.args, s(&["-m", "unittest", "discover", "-s", "tests", "-p", "check_*.py"]));
+    assert_eq!(get(&r, "Unittest case").args, s(&["-m", "unittest", "tests.test_money.RoundTests", "-f"]));
+    let doctests = get(&r, "Doctests");
+    assert_eq!(doctests.kind, "doctest");
+    assert_eq!(doctests.args, s(&["-m", "doctest", "-o", "ELLIPSIS", "shop/money.py"]));
     assert_eq!(reason(&r, "Main"), &SkipReason::UnsupportedType { type_: "JUnit".into() });
 
     let dev = get(&r, "dev");
@@ -366,7 +442,7 @@ fn workspace_run_manager_skips_templates_and_temporary_configurations() {
     );
     assert_eq!(ignored(&r, "dev"), ["scripts"]);
     // Neither the template nor the temporary `build` is listed as skipped.
-    assert_eq!(r.skipped.len(), 2);
+    assert_eq!(r.skipped.len(), 1);
 }
 
 #[test]
@@ -860,6 +936,38 @@ fn java_applications_and_spring_boot_keep_their_module() {
     assert_eq!(reason(&r, "NoMain"), &SkipReason::NothingToRun);
 }
 
+/// A checkout folder named like a child module's artifactId: IDEA's module is the child.
+#[test]
+fn maven_module_artifact_wins_over_a_folder_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap().join("demo-service");
+    write(
+        &root,
+        "pom.xml",
+        "<project><artifactId>demo-service-parent</artifactId><packaging>pom</packaging></project>",
+    );
+    write(
+        &root,
+        "app-web/pom.xml",
+        "<project><parent><artifactId>demo-service-parent</artifactId></parent><artifactId>demo-service</artifactId></project>",
+    );
+    write(
+        &root,
+        ".run/Demo.run.xml",
+        &run_file(
+            "Demo",
+            r#"<configuration name="Demo" type="Application" factoryName="Application">
+    <module name="demo-service" />
+    <option name="MAIN_CLASS_NAME" value="com.example.Demo" />
+  </configuration>"#,
+        ),
+    );
+
+    let r = import_from(&root, &[]);
+
+    assert_eq!(get(&r, "Demo").extras.module.as_deref(), Some("app-web"));
+}
+
 /// IDEA writes the working directory as a URL. On Windows `file://$PROJECT_DIR$`
 /// expands to `file://C:/project`, where the drive letter sits where the authority
 /// belongs; read as a path that is `C:project`, which resolves against the project
@@ -1149,4 +1257,79 @@ fn imports_go_application_and_test_configurations() {
     assert_eq!(test.extras.params["goKind"], "test");
     assert_eq!(test.extras.params["pattern"], "TestLogin");
     assert_eq!(test.extras.params["module"], "pkg");
+}
+
+// What `flutter create` writes to `.idea/runConfigurations/main_dart.xml`; the Flutter plugin's
+// `SdkFields` serializes `filePath`, `additionalArgs`, `buildFlavor`, `attachArgs` and `envs` as options:
+// https://github.com/flutter/flutter-intellij/blob/main/src/io/flutter/run/SdkFields.java
+const FLUTTER_MAIN: &str = r#"<configuration default="false" name="NAME" type="FlutterRunConfigurationType" factoryName="Flutter">
+    <option name="filePath" value="$PROJECT_DIR$/lib/main.dart" />
+    <method v="2" />
+  </configuration>"#;
+
+const PUBSPEC_FLUTTER: &str = "name: my_app\ndependencies:\n  flutter:\n    sdk: flutter\n";
+
+#[test]
+fn flutter_main_dart_from_flutter_create_is_the_detected_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "pubspec.yaml", PUBSPEC_FLUTTER);
+    write(root, "lib/main.dart", "void main() {}\n");
+    write(root, ".idea/runConfigurations/main_dart.xml", &run_file("main.dart", FLUTTER_MAIN));
+
+    let alone = import_from(root, &[]);
+    let c = get(&alone, "main.dart");
+    assert_eq!((c.kind.as_str(), c.command.as_str()), ("flutter", "flutter"));
+    assert_eq!(c.args, s(&["run", "-t", "lib/main.dart"]));
+    assert_eq!((cwd(c), c.debug_adapter.as_deref()), (None, Some("dart")));
+
+    // Next to the detected `flutter run`, the same run is not listed twice.
+    let r = import_from(root, &ide_run::detect(root));
+    assert!(r.imported.is_empty(), "{r:#?}");
+    assert_eq!(reason(&r, "main.dart"), &SkipReason::SameAs { existing: "flutter run".into() });
+}
+
+#[test]
+fn flutter_flavors_entry_points_arguments_and_envs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "app/pubspec.yaml", PUBSPEC_FLUTTER);
+    write(root, "app/lib/main_dev.dart", "void main() {}\n");
+    let dev = r#"<configuration name="Dev" type="FlutterRunConfigurationType" factoryName="Flutter">
+      <option name="additionalArgs" value="--dart-define=API=&quot;https://dev.example&quot; --verbose" />
+      <option name="attachArgs" value="--debug-port 9000" />
+      <option name="buildFlavor" value="dev" />
+      <option name="envs"><map><entry key="FLUTTER_LOG" value="1" /></map></option>
+      <option name="filePath" value="$PROJECT_DIR$/app/lib/main_dev.dart" />
+      <method v="2" />
+    </configuration>
+    <configuration name="Gone" type="FlutterRunConfigurationType" factoryName="Flutter">
+      <option name="filePath" value="$PROJECT_DIR$/elsewhere/main.dart" />
+    </configuration>
+    <configuration name="No entry" type="FlutterRunConfigurationType" factoryName="Flutter" />"#;
+    write(root, ".idea/workspace.xml", &workspace(dev));
+
+    let r = import_from(root, &ide_run::detect(root));
+    let c = get(&r, "Dev");
+    assert_eq!(c.kind, "flutter");
+    assert_eq!(
+        c.args,
+        s(&["run", "-t", "lib/main_dev.dart", "--flavor=dev", "--dart-define=API=https://dev.example", "--verbose"])
+    );
+    assert_eq!(cwd(c), Some(PathBuf::from("app")));
+    assert_eq!(c.env, BTreeMap::from([("FLUTTER_LOG".into(), "1".into())]));
+    // The Flutter form's fields, Additional attach args among them.
+    let params = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert_eq!(
+        c.extras.params,
+        params(&[
+            ("entry", "lib/main_dev.dart"),
+            ("flavor", "dev"),
+            ("arguments", r#"--dart-define=API="https://dev.example" --verbose"#),
+            ("attachArgs", "--debug-port 9000"),
+        ])
+    );
+    assert!(ignored(&r, "Dev").is_empty());
+    assert_eq!(reason(&r, "Gone"), &SkipReason::MissingFile { file: "pubspec.yaml".into() });
+    assert_eq!(reason(&r, "No entry"), &SkipReason::NothingToRun);
 }

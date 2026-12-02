@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
 import { createElement } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -9,6 +9,7 @@ const ipc = vi.hoisted(() => {
     ok,
     runStop: vi.fn(() => ok(null)),
     debugStep: vi.fn(() => ok(null)),
+    debugStepInstruction: vi.fn(() => ok(null)),
     debugResume: vi.fn(() => ok(null)),
     debugForceStepOver: vi.fn(() => ok(null)),
     debugRunTo: vi.fn(() => ok(null)),
@@ -41,6 +42,9 @@ const ipc = vi.hoisted(() => {
       ]),
     ),
     debugScopes: vi.fn(() => ok([])),
+    debugReadMemory: vi.fn((_s: number, reference: string, offset: number, count: number) =>
+      ok({ address: reference, data: Array<number>(count).fill(offset & 0xff), unreadableBytes: 0 }),
+    ),
     debugStart: vi.fn((_launch: { extraJson: string | null }) => ok(42)),
     debugSetBreakpoints: vi.fn(() => ok([])),
     debugBreakpointStates: vi.fn(() => ok([])),
@@ -86,17 +90,30 @@ import { clearContext, setContext } from "@/platform/context";
 import { intellijMacos } from "@/platform/keymaps/intellij-macos";
 import type { DebugCapabilities, RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { provideNotificationService } from "@/workbench/contributions";
+import {
+  provideNotificationService,
+  provideToolWindowService,
+  type ToolWindowService,
+} from "@/workbench/contributions";
 import { registerDebugActions } from "../actions";
-import { breakpointsOf, loadBreakpoints, toggleBreakpoint } from "../breakpoints/store";
-import { loadSpecialBreakpoints, removeAllSpecial, useSpecialBreakpoints } from "../breakpoints/special";
+import { breakpointsOf, loadBreakpoints, toggleBreakpoint, updateBreakpoint } from "../breakpoints/store";
+import {
+  addFieldWatchpoint,
+  addMethodBreakpoint,
+  loadSpecialBreakpoints,
+  removeAllSpecial,
+  useSpecialBreakpoints,
+} from "../breakpoints/special";
 import { publishContext, updateExecutionPoint, useExecutionPoint, useDebug, type DebugSession } from "../state";
+import { useJsProfile, watchProfiledSessions } from "../js/profile";
 import { focusDebugView, blurDebugView } from "../ui/focusedView";
 import { chooseStepTarget } from "../editor/smartStep";
 import { useOverlays } from "../ui/popoverStore";
 import { forgetMemory, selectMemoryClass } from "../memory/memoryState";
 import { forgetInstances, setInstancesLead, showInstances, useInstances } from "../memory/instancesState";
 import { InstancesPane } from "../memory/InstancesPane";
+import { forgetMemoryView, useMemoryView } from "../memoryView/memoryViewState";
+import { useDisassembly } from "../disassembly/disassemblyState";
 
 const caps = (p: Partial<DebugCapabilities> = {}): DebugCapabilities => ({
   restartFrame: false,
@@ -111,6 +128,12 @@ const caps = (p: Partial<DebugCapabilities> = {}): DebugCapabilities => ({
   jvmMemory: false,
   jvmInstances: false,
   jvmHeap: false,
+  jsPage: false,
+  liveEvaluate: false,
+  streamTrace: false,
+  readMemory: false,
+  disassemble: false,
+  instructionStepping: false,
   ...p,
 });
 
@@ -192,8 +215,15 @@ describe("debugger actions (IDEA parity)", () => {
       "debug.memory.jumpToSource": undefined,
       "debug.memory.showReferrers": undefined,
       "debug.memory.closeInstances": undefined,
+      "debug.viewMemory": undefined,
+      "debug.showDisassembly": undefined,
+      "debug.stepOverInstruction": undefined,
+      "debug.stepIntoInstruction": undefined,
       "debug.toggleMethodBreakpoint": undefined,
       "debug.toggleFieldWatchpoint": undefined,
+      "debug.traceStreamChain": undefined,
+      "debug.streamTrace.stopRecording": undefined,
+      "debug.streamTrace.abort": undefined,
     };
     for (const [id, keys] of Object.entries(expected)) {
       expect(getAction(id), id).toBeTruthy();
@@ -442,6 +472,22 @@ describe("debugger actions (IDEA parity)", () => {
     expect(isActionEnabled(refresh)).toBe(false);
   });
 
+  it("offers Start CPU Profile for a live page, and Stop only while the page is recorded", () => {
+    const unwatch = watchProfiledSessions();
+    const start = getAction("debug.startPageProfile")!;
+    const stop = getAction("debug.stopPageProfile")!;
+    const enabled = () => [isActionEnabled(start), isActionEnabled(stop)];
+    paused({ caps: caps({ jsPage: false }) });
+    expect(enabled()).toEqual([false, false]);
+    paused({ status: "running", caps: caps({ jsPage: true }) });
+    expect(enabled()).toEqual([true, false]);
+    useJsProfile.setState({ recording: { 3: true } });
+    expect(enabled()).toEqual([false, true]);
+    paused({ status: "terminated", caps: caps({ jsPage: true }) });
+    expect(enabled()).toEqual([false, false]);
+    unwatch();
+  });
+
   it("Show Execution Point reveals the top frame with focus", async () => {
     paused();
     await executeAction("debug.showExecutionPoint");
@@ -470,6 +516,7 @@ describe("debugger actions (IDEA parity)", () => {
     for (const action of ["debug.toggleBreakpoint", "debug.toggleTemporaryBreakpoint"]) {
       for (const line of [1, 2]) {
         caret("/p/a.py", "python", "x = 1\n\n   \ny = 2", line);
+        // oxlint-disable-next-line no-await-in-loop -- caret setup and the breakpoint assertion share editor/breakpoint state, so each action must run before the next caret change
         await executeAction(action);
       }
       expect(breakpointsOf("/p/a.py"), action).toHaveLength(0);
@@ -501,6 +548,103 @@ describe("debugger actions (IDEA parity)", () => {
     expect(useSpecialBreakpoints.getState().fields).toEqual([]);
   });
 
+  it("Remove All Breakpoints In The Current File removes only the active file's breakpoints", async () => {
+    toggleBreakpoint("/p/a.py", 0);
+    toggleBreakpoint("/p/a.py", 2);
+    toggleBreakpoint("/p/b.py", 0);
+    addMethodBreakpoint("run", { path: "/p/a.py", line: 1 });
+    addMethodBreakpoint("main");
+    addFieldWatchpoint({ dataId: "a.A#count", label: "count" }, { path: "/p/A.java", line: 2 });
+    caret("/p/a.py", "python", "x = 1\ndef run():\n  pass", 2);
+
+    await executeAction("debug.removeAllBreakpointsInFile");
+    expect(breakpointsOf("/p/a.py")).toEqual([]);
+    expect(breakpointsOf("/p/b.py")).toHaveLength(1);
+    expect(useSpecialBreakpoints.getState().methods.map((m) => m.name)).toEqual(["main"]);
+    expect(useSpecialBreakpoints.getState().fields).toHaveLength(1);
+
+    // A watchpoint is removed with its file too; without an editor there is no file, so nothing goes.
+    caret("/p/A.java", "java", "package a;\nclass A {\n  private int count;\n}", 0);
+    await executeAction("debug.removeAllBreakpointsInFile");
+    expect(useSpecialBreakpoints.getState().fields).toEqual([]);
+    editor.current = null;
+    await executeAction("debug.removeAllBreakpointsInFile");
+    expect(breakpointsOf("/p/b.py")).toHaveLength(1);
+    expect(useSpecialBreakpoints.getState().methods).toHaveLength(1);
+  });
+
+  it("Toggle Breakpoint Enabled flips each breakpoint on the caret and selection lines", async () => {
+    const doc = "x = 1\ndef run():\n  pass\ny = 2\nz = 3\nw = 4";
+    for (const line of [0, 2, 3, 5]) toggleBreakpoint("/p/a.py", line);
+    toggleBreakpoint("/p/b.py", 2);
+    const first = breakpointsOf("/p/a.py")[0]!;
+    updateBreakpoint("/p/a.py", breakpointsOf("/p/a.py")[1]!.id, { enabled: false });
+    addMethodBreakpoint("run", { path: "/p/a.py", line: 1 });
+    addMethodBreakpoint("main");
+    // A selection over lines 1–2 and a second caret on line 5; lines 0 and 3 are outside.
+    const state = EditorState.create({
+      doc,
+      selection: EditorSelection.create([EditorSelection.range(8, 19), EditorSelection.cursor(doc.length)]),
+      extensions: EditorState.allowMultipleSelections.of(true),
+    });
+    editor.current = { ctx: { path: "/p/a.py", language: "python" }, view: { state } };
+    const action = getAction("debug.toggleBreakpointEnabled")!;
+    expect(isActionEnabled(action)).toBe(true);
+
+    await executeAction("debug.toggleBreakpointEnabled");
+    const enabled = () => breakpointsOf("/p/a.py").map((b) => [b.line, b.enabled]);
+    expect(enabled()).toEqual([
+      [0, true],
+      [2, true],
+      [3, true],
+      [5, false],
+    ]);
+    expect(breakpointsOf("/p/a.py")[0]).toBe(first);
+    expect(breakpointsOf("/p/b.py")[0]!.enabled).toBe(true);
+    expect(useSpecialBreakpoints.getState().methods.map((m) => [m.name, m.enabled])).toEqual([
+      ["run", false],
+      ["main", true],
+    ]);
+
+    await executeAction("debug.toggleBreakpointEnabled");
+    expect(enabled()).toEqual([
+      [0, true],
+      [2, false],
+      [3, true],
+      [5, true],
+    ]);
+    expect(useSpecialBreakpoints.getState().methods[0]!.enabled).toBe(true);
+
+    // Nothing on the caret line, or no editor: the action is unavailable and changes nothing.
+    caret("/p/a.py", "python", doc, 4);
+    expect(isActionEnabled(action)).toBe(false);
+    await executeAction("debug.toggleBreakpointEnabled");
+    editor.current = null;
+    expect(isActionEnabled(action)).toBe(false);
+    await executeAction("debug.toggleBreakpointEnabled");
+    expect(enabled()).toEqual([
+      [0, true],
+      [2, false],
+      [3, true],
+      [5, true],
+    ]);
+
+    // As in IDEA, a selection ending at the start of a line covers that line; watchpoints flip too.
+    addFieldWatchpoint({ dataId: "a.A#count", label: "count" }, { path: "/p/a.py", line: 4 });
+    editor.current = {
+      ctx: { path: "/p/a.py", language: "python" },
+      view: { state: EditorState.create({ doc, selection: { anchor: 24, head: 30 } }) },
+    };
+    await executeAction("debug.toggleBreakpointEnabled");
+    expect(enabled()).toEqual([
+      [0, true],
+      [2, false],
+      [3, false],
+      [5, true],
+    ]);
+    expect(useSpecialBreakpoints.getState().fields[0]!.enabled).toBe(false);
+  });
+
   it("Attach to Process opens the popup and loads the process list", async () => {
     await executeAction("debug.attachToProcess");
     await settle();
@@ -523,6 +667,80 @@ describe("debugger actions (IDEA parity)", () => {
     };
     await executeAction("debug.evaluate");
     expect(useOverlays.getState().evaluate?.expression).toBe("total = order.items\nfor i in x:");
+  });
+});
+
+describe("View Memory", () => {
+  const notify = vi.fn();
+  const show = vi.fn();
+  beforeEach(() => {
+    provideNotificationService({ notify });
+    provideToolWindowService({ show } as unknown as ToolWindowService);
+    useMemoryView.setState({ bySession: {}, revealPending: false });
+  });
+
+  it("says when the session's debugger cannot read memory", async () => {
+    paused({ adapter: "debugpy" });
+    await executeAction("debug.viewMemory", "0x7fffffff9f69");
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ title: "View Memory is not supported by debugpy" }));
+    expect(ipc.debugReadMemory).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+  });
+
+  it("opens the Memory View at a variable's memory reference", async () => {
+    paused({ adapter: "lldb-dap", caps: caps({ readMemory: true }) });
+    await executeAction("debug.viewMemory", "0x7fffffff9f69");
+    expect(show).toHaveBeenCalledWith("debug", true);
+    expect(useMemoryView.getState().revealPending).toBe(true);
+    await settle();
+    expect(ipc.debugReadMemory).toHaveBeenCalledWith(3, "0x7fffffff9f69", -9, 256);
+    expect(useMemoryView.getState().bySession[3]).toMatchObject({ expression: "0x7fffffff9f69", start: -9 });
+    expect(notify).not.toHaveBeenCalled();
+    forgetMemoryView(3);
+  });
+});
+
+describe("Disassembly and instruction steps", () => {
+  const notify = vi.fn();
+  const show = vi.fn();
+  beforeEach(() => {
+    provideNotificationService({ notify });
+    provideToolWindowService({ show } as unknown as ToolWindowService);
+    useDisassembly.setState({ bySession: {}, revealPending: false });
+  });
+
+  it.each([
+    ["debug.stepOverInstruction", "Step Over Instruction"],
+    ["debug.stepIntoInstruction", "Step Into Instruction"],
+    ["debug.showDisassembly", "Disassembly"],
+  ])("%s says when the session's debugger cannot do it", async (id, what) => {
+    paused({ adapter: "debugpy" });
+    await executeAction(id);
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ title: `${what} is not supported by debugpy` }));
+    expect(ipc.debugStepInstruction).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+    expect(useDebug.getState().sessions[3]?.status).toBe("paused");
+  });
+
+  it.each([
+    ["debug.stepOverInstruction", "over"],
+    ["debug.stepIntoInstruction", "into"],
+  ] as const)("%s steps the paused thread by one instruction", async (id, kind) => {
+    paused({ adapter: "gdb", caps: caps({ instructionStepping: true }) });
+    await executeAction(id);
+    await settle();
+    expect(ipc.debugStepInstruction).toHaveBeenCalledWith(3, 1, kind);
+    expect(ipc.debugStep).not.toHaveBeenCalled();
+    expect(useDebug.getState().sessions[3]).toMatchObject({ status: "running", frames: [] });
+  });
+
+  it("opens the Disassembly view at a frame of the Frames list", async () => {
+    paused({ adapter: "lldb-dap", caps: caps({ disassemble: true }) });
+    await executeAction("debug.showDisassembly", 70);
+    expect(show).toHaveBeenCalledWith("debug", true);
+    expect(useDisassembly.getState().revealPending).toBe(true);
+    expect(useDebug.getState().sessions[3]?.selectedFrame).toBe(70);
+    expect(notify).not.toHaveBeenCalled();
   });
 });
 
@@ -620,6 +838,35 @@ describe("output class breakpoint restrictions", () => {
     expect(useSpecialBreakpoints.getState().fields).toHaveLength(0);
     expect(ipc.debugRunTo).not.toHaveBeenCalled();
   });
+});
+
+it("links an attach to the run it debugs, so the run's thread dumps go through the session", async () => {
+  useProject.setState({ project: { root: "/p" } as never });
+  const target = { name: "app", adapter: "debugpy", hostName: "127.0.0.1", port: 41234, remoteRoot: "/app" };
+  const extra = (call: number) => JSON.parse(ipc.debugStart.mock.calls[call]![0].extraJson!);
+  ipc.debugStart.mockClear();
+  await executeAction("debug.attach", { ...target, process: 31 });
+  await executeAction("debug.attach", target);
+  const { __openideaRun: run, ...linked } = extra(0);
+  expect(run).toBe(31);
+  expect(extra(1)).toEqual(linked);
+});
+
+it("passes an attachable's extra arguments, such as Xcode's source map, to the adapter", async () => {
+  useProject.setState({ project: { root: "/private/tmp/app" } as never });
+  ipc.debugStart.mockClear();
+  const attachable = {
+    pid: 42,
+    name: "App",
+    commandLine: "",
+    kind: "native",
+    adapter: "lldb-dap",
+    host: null,
+    port: null,
+  };
+  const sourceMap = [["/tmp", "/private/tmp"]];
+  await executeAction("debug.attach", { attachable, process: 5, extra: { sourceMap } });
+  expect(JSON.parse(ipc.debugStart.mock.calls[0]![0].extraJson!)).toEqual({ pid: 42, sourceMap, __openideaRun: 5 });
 });
 
 it("stops the waiting Python container if attaching fails", async () => {

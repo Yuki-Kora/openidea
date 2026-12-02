@@ -2,27 +2,38 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DbDriver, DbTablePage } from "@/platform/ipc";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
-import { installCellActions } from "./cellActions";
+import { activeCellGrid, installCellActions } from "./cellActions";
 import { getContext } from "@/platform/context";
-import { TableEditor } from "./TableEditor";
+import { TableEditor, _resetTableViewStates } from "./TableEditor";
 import { activeTableEditor, installTableEditorFocus } from "./tableEditorFocus";
 import { tableInput } from "./tableInput";
 
 const backend = vi.hoisted(() => ({
   driver: "clickhouse" as DbDriver,
   page: vi.fn(),
+  catalogPage: vi.fn(),
   applyEdits: vi.fn(),
+  openDdl: vi.fn(),
 }));
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/platform/ipc")>();
-  return { ...actual, commands: { ...actual.commands, dbTablePage: backend.page, dbApplyEdits: backend.applyEdits } };
+  return {
+    ...actual,
+    commands: {
+      ...actual.commands,
+      dbTablePage: backend.page,
+      dbCatalogTablePage: backend.catalogPage,
+      dbApplyEdits: backend.applyEdits,
+    },
+  };
 });
 
 vi.mock("./store", () => ({
   sourceById: () => ({ driver: backend.driver, readOnly: false }),
   withConnection: (_id: string, run: () => unknown) => run(),
   openDialog: vi.fn(),
+  openDdl: backend.openDdl,
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
@@ -45,6 +56,7 @@ const page: DbTablePage = {
     hasMore: false,
     elapsedMs: 1,
     executionMs: 1,
+    truncated: [],
   },
   details: {
     columns: [
@@ -59,26 +71,82 @@ const page: DbTablePage = {
 };
 
 beforeEach(() => {
+  _resetTableViewStates();
   backend.driver = "clickhouse";
   backend.page.mockResolvedValue({ status: "ok", data: page });
   backend.applyEdits.mockClear();
 });
 
 describe("table editor capabilities", () => {
-  it("keeps ClickHouse rows read-only even when metadata marks a primary key", async () => {
+  it("routes a catalog preview to its explicit catalog on the base connection", async () => {
+    backend.driver = "jdbc";
+    backend.page.mockClear();
+    backend.catalogPage.mockResolvedValue({ status: "ok", data: page });
+    const catalog = 'other.db:"part';
     await act(async () => {
-      render(<TableEditor input={tableInput("source", "default", "users")} />);
+      render(<TableEditor input={tableInput("source", "main", "users", catalog)} />);
     });
-    const cell = await screen.findByRole("gridcell", { name: "Ann" });
-    fireEvent.doubleClick(cell);
-    expect(screen.queryByRole("textbox", { name: "Edit name" })).toBeNull();
+    expect(await screen.findByRole("gridcell", { name: "Ann" })).toBeVisible();
+    expect(backend.catalogPage).toHaveBeenCalledWith(
+      expect.any(Number),
+      "source",
+      catalog,
+      "main",
+      "users",
+      null,
+      [],
+      0,
+      500,
+    );
+    expect(backend.page).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Add Row" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
-    expect(screen.getByText("Use the query console to change ClickHouse data.")).toBeTruthy();
-    fireEvent.mouseDown(cell, { button: 0 });
-    fireEvent.paste(screen.getByRole("grid"), { clipboardData: { getData: () => "Changed" } });
-    expect(screen.getByRole("gridcell", { name: "Ann" })).toBeTruthy();
-    expect(backend.applyEdits).not.toHaveBeenCalled();
+  });
+
+  it.each(["clickhouse", "jdbc"] as const)(
+    "keeps %s rows read-only even when metadata marks a primary key",
+    async (driver) => {
+      backend.driver = driver;
+      await act(async () => {
+        render(<TableEditor input={tableInput("source", "default", "users")} />);
+      });
+      const cell = await screen.findByRole("gridcell", { name: "Ann" });
+      fireEvent.doubleClick(cell);
+      expect(screen.queryByRole("textbox", { name: "Edit name" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Add Row" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Submit" })).toBeNull();
+      expect(
+        screen.getByText(
+          driver === "jdbc"
+            ? "Use the query console to change JDBC data."
+            : "Use the query console to change ClickHouse data.",
+        ),
+      ).toBeTruthy();
+      fireEvent.mouseDown(cell, { button: 0 });
+      fireEvent.paste(screen.getByRole("grid"), { clipboardData: { getData: () => "Changed" } });
+      expect(screen.getByRole("gridcell", { name: "Ann" })).toBeTruthy();
+      expect(backend.applyEdits).not.toHaveBeenCalled();
+    },
+  );
+
+  it("opens the table's DDL from the data view's toolbar", async () => {
+    backend.driver = "postgres";
+    await act(async () => {
+      render(<TableEditor input={tableInput("source", "public", "users")} />);
+    });
+    const button = await screen.findByRole("button", { name: "DDL" });
+    fireEvent.click(button);
+    expect(backend.openDdl).toHaveBeenCalledWith("source", "public", "users", undefined);
+  });
+
+  it("does not offer DDL where the source cannot report it", async () => {
+    // A custom JDBC source answers no vendor DDL, and a catalog-qualified table is not the
+    // connection's own database, so neither can ask `db_ddl` for a definition.
+    backend.driver = "jdbc";
+    await act(async () => {
+      render(<TableEditor input={tableInput("source", "public", "users")} />);
+    });
+    await screen.findByRole("gridcell", { name: "Ann" });
+    expect(screen.getByRole("button", { name: "DDL" })).toHaveProperty("disabled", true);
   });
 
   it("keeps keyed PostgreSQL rows editable", async () => {
@@ -125,6 +193,38 @@ describe("table editor capabilities", () => {
       expect(backend.applyEdits).toHaveBeenCalledTimes(1);
     } finally {
       uninstall();
+    }
+  });
+
+  it("runs the row and toolbar commands of the db.* actions on the focused grid's selection (#3506)", async () => {
+    backend.driver = "postgres";
+    const uninstallFocus = installTableEditorFocus();
+    const uninstallCells = installCellActions();
+    try {
+      await act(async () => {
+        render(<TableEditor input={tableInput("source", "public", "users")} />);
+      });
+      const cell = await screen.findByRole("gridcell", { name: "Ann" });
+      fireEvent.mouseDown(cell, { button: 0 });
+      act(() => screen.getByRole("grid").focus());
+      const rows = activeCellGrid()!.selectedRows();
+      expect(rows).toEqual([0]);
+      const commands = activeTableEditor()!.commands!;
+      expect(commands.nextPage!.enabled(rows)).toBe(false);
+      expect(commands.previousPage!.enabled(rows)).toBe(false);
+      expect(commands.exportData!.enabled(rows)).toBe(true);
+      expect(commands.restoreRows!.enabled(rows)).toBe(false);
+      act(() => commands.deleteRows!.run(rows));
+      expect(getContext().dbTableEditorChanges).toBe(true);
+      expect(activeTableEditor()!.commands!.restoreRows!.enabled(rows)).toBe(true);
+      act(() => activeTableEditor()!.commands!.restoreRows!.run(rows));
+      expect(getContext().dbTableEditorChanges).toBe(false);
+      act(() => activeTableEditor()!.commands!.addRow!.run([]));
+      expect(screen.getAllByRole("row").length).toBeGreaterThan(2);
+      expect(getContext().dbTableEditorChanges).toBe(true);
+    } finally {
+      uninstallCells();
+      uninstallFocus();
     }
   });
 
@@ -178,4 +278,42 @@ it("omits a reset inserted cell from Submit instead of writing SQL NULL", async 
     disposeKeys();
     disposeActions();
   }
+});
+
+describe("table editor view state", () => {
+  it("restores the grid's horizontal scroll position when its tab mounts again (#4775)", async () => {
+    const input = tableInput("source", "default", "users");
+    let view!: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(<TableEditor input={input} />);
+    });
+    const grid = await screen.findByRole("grid");
+    grid.scrollLeft = 180;
+    fireEvent.scroll(grid);
+    view.unmount();
+    await act(async () => {
+      render(<TableEditor input={input} />);
+    });
+    expect((await screen.findByRole("grid")).scrollLeft).toBe(180);
+  });
+
+  it("queries with the sort it had when its tab mounts again", async () => {
+    const input = tableInput("source", "default", "users");
+    let view!: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(<TableEditor input={input} />);
+    });
+    await screen.findByRole("gridcell", { name: "Ann" });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("columnheader", { name: /name/ }));
+    });
+    const sorted = backend.page.mock.calls.at(-1)!;
+    expect(sorted[5]).toEqual([{ column: "name", descending: false }]);
+    view.unmount();
+    backend.page.mockClear();
+    await act(async () => {
+      render(<TableEditor input={input} />);
+    });
+    expect(backend.page.mock.calls[0]![5]).toEqual(sorted[5]);
+  });
 });

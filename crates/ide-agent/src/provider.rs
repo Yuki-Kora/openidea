@@ -2,12 +2,17 @@
 //! `<config>/agents/<id>.toml` (written by hand, or by installing one from the ACP
 //! Registry, see `registry`).
 
-use crate::{AcpImportOutcome, AgentCommandReadOnlyReason, AgentProvider, AgentSource, CustomAgentInput, EnvSecrets};
+use crate::{
+    AcpImportOutcome, AgentCommandReadOnlyReason, AgentProvider, AgentSource, CustomAgentInput, EnvSecrets,
+    GhAuthAccount,
+};
 use ide_core::{IdeError, IdeResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+pub(crate) const COPILOT_GITHUB_ACCOUNT_ENV: &str = "OPENIDEA_COPILOT_GITHUB_ACCOUNT";
 
 /// The protocol an agent speaks. Native ones run behind an in-process ACP endpoint
 /// (`native`), so tasks see every agent as ACP and read features from its capabilities.
@@ -20,6 +25,8 @@ pub(crate) enum Driver {
     Codex,
     /// `claude` in stream-json mode.
     Claude,
+    /// `copilot --headless --no-auto-update --stdio`.
+    Copilot,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +36,8 @@ pub(crate) struct ProviderSpec {
     pub driver: Driver,
     pub command: String,
     pub args: Vec<String>,
+    /// Number of trailing arguments added by the built-in agent's settings.
+    pub additional_args_len: usize,
     pub env: Vec<(String, String)>,
     /// How to sign in when the agent reports it needs authentication.
     pub login_hint: String,
@@ -54,8 +63,21 @@ const BUILTIN: &[(&str, &str, Driver, &[&str], &str)] = &[
         &["npx", "-y", "@agentclientprotocol/codex-acp@2.3.0"],
         "Run `codex login` in a terminal.",
     ),
+    (
+        "deepseek-harness",
+        "DeepSeek Harness",
+        Driver::Acp,
+        &["dsh", "--profile", "acp"],
+        "Run `dsh` in a terminal and sign in.",
+    ),
     ("gemini", "Gemini CLI", Driver::Acp, &["gemini", "--experimental-acp"], "Run `gemini` in a terminal and sign in."),
-    ("copilot", "GitHub Copilot", Driver::Acp, &["copilot", "--acp"], "Run `copilot` in a terminal and sign in."),
+    (
+        "copilot",
+        "GitHub Copilot",
+        Driver::Copilot,
+        &["copilot", "--headless", "--no-auto-update", "--stdio"],
+        "Run `copilot login` in a terminal.",
+    ),
     ("cursor", "Cursor", Driver::Acp, &["cursor-agent", "acp"], "Run `cursor-agent login` in a terminal."),
     ("opencode", "OpenCode", Driver::Acp, &["opencode", "acp"], "Run `opencode auth login` in a terminal."),
     ("qwen", "Qwen Code", Driver::Acp, &["qwen", "--experimental-acp"], "Run `qwen` in a terminal and sign in."),
@@ -67,6 +89,7 @@ const BUILTIN: &[(&str, &str, Driver, &[&str], &str)] = &[
     ("kiro", "Kiro", Driver::Acp, &["kiro-cli", "acp"], "Run `kiro-cli login` in a terminal."),
     ("vibe", "Mistral Vibe", Driver::Acp, &["vibe-acp"], "Run `vibe` in a terminal and sign in."),
     ("omp", "OMP", Driver::Acp, &["omp", "acp"], "Run `omp` in a terminal and sign in."),
+    ("hermes", "Hermes Agent", Driver::Acp, &["hermes", "acp"], "Run `hermes model` in a terminal."),
 ];
 
 fn builtins() -> Vec<ProviderSpec> {
@@ -78,6 +101,7 @@ fn builtins() -> Vec<ProviderSpec> {
             driver: *driver,
             command: cmd[0].into(),
             args: cmd[1..].iter().map(|a| (*a).to_owned()).collect(),
+            additional_args_len: 0,
             env: Vec::new(),
             login_hint: (*hint).into(),
             source: AgentSource::Builtin,
@@ -90,7 +114,7 @@ impl ProviderSpec {
         if !program.is_absolute() {
             return self.login_hint.clone();
         }
-        let search = ide_core::process::host_var_os("PATH").unwrap_or_default();
+        let search = ide_core::tool_path::search_path();
         let builtin = builtin_spec(&self.id);
         let on_path = builtin.as_ref().and_then(|b| ide_core::process::find_executable(&b.command, &search));
         render_login_hint(self, program, on_path.as_deref(), cfg!(windows))
@@ -120,9 +144,47 @@ impl ProviderSpec {
     }
 
     /// Resolve once before connecting, so authentication guidance names that same install.
-    pub(crate) fn resolve_for_launch(mut self, cwd: &Path) -> Self {
+    pub(crate) fn resolve_for_launch(self, cwd: &Path) -> Self {
+        let strip = prefer_stored_copilot_auth();
+        self.resolve_for_launch_base(cwd, strip)
+    }
+
+    pub(crate) fn resolve_for_launch_with_copilot_env(
+        self,
+        cwd: &Path,
+        strip_ambient_tokens: bool,
+    ) -> Result<Self, String> {
+        let is_copilot = is_copilot_provider(&self.id);
+        let account = is_copilot.then(|| copilot_github_account(&self.env)).flatten();
+        let explicit_copilot_token =
+            self.env.iter().any(|(name, value)| name == "COPILOT_GITHUB_TOKEN" && !value.is_empty());
+        let mut resolved = self.resolve_for_launch_base(cwd, strip_ambient_tokens || account.is_some());
+        if let Some(account) = account {
+            let token = github_token_for_account(&account)?;
+            // Keep any project-scoped `GH_TOKEN` untouched so `gh` commands inside Copilot's
+            // shell use the project's GitHub account while `COPILOT_GITHUB_TOKEN` bills `account`.
+            resolved.env.retain(|(name, _)| !AMBIENT_COPILOT_AUTH_VARS.contains(&name.as_str()));
+            resolved.env.push(("COPILOT_GITHUB_TOKEN".into(), token));
+        } else if is_copilot
+            && !strip_ambient_tokens
+            && !explicit_copilot_token
+            && ide_core::project_env::github_token(cwd).is_some()
+            && let Some(default_token) = default_github_token()
+        {
+            // A project-scoped `GH_TOKEN` targets repository/PR commands, not Copilot model
+            // billing: pin `COPILOT_GITHUB_TOKEN` to the user's global `gh` account when present.
+            resolved.env.push(("COPILOT_GITHUB_TOKEN".into(), default_token));
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_for_launch_base(mut self, cwd: &Path, strip_ambient_tokens: bool) -> Self {
         if self.driver != Driver::Acp {
             self.command = crate::native::newest_install(&self.command);
+        }
+        if is_copilot_provider(&self.id) {
+            self.env = sanitized_copilot_env(&self.env, cwd, strip_ambient_tokens);
+            self.env.retain(|(name, _)| name != COPILOT_GITHUB_ACCOUNT_ENV);
         }
         let program = ide_jsonrpc::resolve_spawn_program(&self.command, &self.env);
         self.command =
@@ -131,6 +193,331 @@ impl ProviderSpec {
                 .into_owned();
         self
     }
+
+    /// Resolves the executable, arguments, and environment to run this agent's interactive
+    /// sign-in flow directly in an IDE PTY without shell quoting.
+    pub(crate) fn login_launch(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> Option<LoginLaunch> {
+        let search = ide_core::tool_path::search_path();
+        let resolve_exe = |cmd: &str, env: &[(String, String)]| -> Option<PathBuf> {
+            let spawned = ide_jsonrpc::resolve_spawn_program(cmd, env);
+            let candidate =
+                if spawned.components().count() > 1 && !spawned.is_absolute() { cwd.join(&spawned) } else { spawned };
+            if candidate.is_absolute() && is_executable(&candidate) {
+                return Some(candidate);
+            }
+            ide_core::tool_path::find_command(&candidate.to_string_lossy(), &search, cwd)
+        };
+
+        if let Some((separate_cmd, separate_args)) = match self.id.as_str() {
+            "claude-acp" => Some(("claude", &[][..])),
+            "codex-acp" => Some(("codex", &["login"][..])),
+            "vibe" => Some(("vibe", &[][..])),
+            _ => None,
+        } {
+            let program = resolve_exe(separate_cmd, &self.env)?;
+            return Some(LoginLaunch {
+                program,
+                args: separate_args.iter().map(|s| (*s).to_owned()).collect(),
+                env: self.env.iter().cloned().collect(),
+            });
+        }
+
+        if let Some(builtin) = builtin_spec(&self.id) {
+            let args = terminal_auth_args
+                .filter(|_| matches!(self.source, AgentSource::Registry { .. }))
+                .map(<[String]>::to_vec)
+                .or_else(|| builtin_login_args(&builtin))?;
+            let resolved = self.clone().resolve_for_launch_base(cwd, true);
+            let program = resolve_exe(&resolved.command, &resolved.env)?;
+            let mut env: BTreeMap<String, String> = resolved.env.into_iter().collect();
+            if is_copilot_provider(&self.id) {
+                for key in AMBIENT_COPILOT_AUTH_VARS {
+                    env.insert(key.to_owned(), String::new());
+                }
+            }
+            return Some(LoginLaunch { program, args, env });
+        }
+
+        let args = terminal_auth_args?.to_vec();
+        let resolved = self.clone().resolve_for_launch_base(cwd, true);
+        let program = resolve_exe(&resolved.command, &resolved.env)?;
+        Some(LoginLaunch { program, args, env: resolved.env.into_iter().collect() })
+    }
+
+    pub(crate) fn can_sign_in(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> bool {
+        self.login_launch(cwd, terminal_auth_args).is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginLaunch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+fn builtin_login_args(builtin: &ProviderSpec) -> Option<Vec<String>> {
+    let prefix = format!("Run `{}", builtin.command);
+    let rest = builtin.login_hint.strip_prefix(&prefix)?.strip_prefix([' ', '`']);
+    match rest {
+        Some(after_space) if builtin.login_hint[prefix.len()..].starts_with(' ') => {
+            let (args, _) = after_space.split_once('`')?;
+            Some(args.split_whitespace().map(str::to_owned).collect())
+        }
+        Some(_) => Some(Vec::new()),
+        None => None,
+    }
+}
+
+const AMBIENT_COPILOT_AUTH_VARS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+static PREFER_STORED_COPILOT_AUTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_copilot_provider(id: &str) -> bool {
+    id == "copilot" || id.starts_with("copilot-")
+}
+
+pub(crate) fn copilot_github_account(env: &[(String, String)]) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(name, _)| name == COPILOT_GITHUB_ACCOUNT_ENV)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn find_gh_executable() -> Option<PathBuf> {
+    ide_core::tool_path::find_gh_executable()
+}
+
+fn is_valid_github_login(account: &str) -> bool {
+    let bytes = account.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 39
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
+fn github_token_for_account(account: &str) -> Result<String, String> {
+    if !is_valid_github_login(account) {
+        return Err(format!("Invalid GitHub account login: {account}"));
+    }
+    let program = find_gh_executable()
+        .ok_or_else(|| "GitHub CLI (`gh`) is required to select a Copilot GitHub account".to_owned())?;
+    let mut command = std::process::Command::new(program);
+    ide_core::process::prepare(&mut command);
+    command.args(["auth", "token", "--hostname", "github.com", "--user", account]).envs(ide_core::process::shell_env());
+    for name in AMBIENT_COPILOT_AUTH_VARS {
+        command.env_remove(name);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("Couldn't read GitHub authentication for account {account}: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("GitHub CLI has no authenticated account named {account}")
+        } else {
+            format!("Couldn't use GitHub account {account}: {detail}")
+        });
+    }
+    let token = String::from_utf8(output.stdout)
+        .map_err(|_| format!("GitHub CLI returned a non-text token for account {account}"))?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(format!("GitHub CLI returned no token for account {account}"));
+    }
+    Ok(token.to_owned())
+}
+
+/// Interactive `gh auth login` launch for adding/switching GitHub CLI accounts in-IDE,
+/// with ambient `GITHUB_TOKEN` / `GH_TOKEN` cleared so `gh` does not refuse to run.
+pub fn gh_login_launch() -> IdeResult<LoginLaunch> {
+    let program = find_gh_executable().ok_or_else(|| IdeError::unavailable("GitHub CLI (`gh`) is not installed"))?;
+    let mut env = BTreeMap::new();
+    for key in AMBIENT_COPILOT_AUTH_VARS {
+        env.insert(key.to_owned(), String::new());
+    }
+    Ok(LoginLaunch {
+        program,
+        args: vec!["auth".into(), "login".into(), "--hostname".into(), "github.com".into()],
+        env,
+    })
+}
+
+/// Returns `(gh_installed, authenticated_accounts)` for `github.com` from `gh auth status`,
+/// ignoring ambient token environment variables so keyring accounts remain visible.
+pub fn gh_authenticated_accounts() -> (bool, Vec<GhAuthAccount>) {
+    let Some(program) = find_gh_executable() else {
+        return (false, Vec::new());
+    };
+    let run_gh = |args: &[&str]| -> Option<std::process::Output> {
+        let mut command = std::process::Command::new(&program);
+        ide_core::process::prepare(&mut command);
+        command
+            .args(args)
+            .envs(ide_core::process::shell_env())
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1");
+        for name in AMBIENT_COPILOT_AUTH_VARS {
+            command.env_remove(name);
+        }
+        command.output().ok()
+    };
+    if let Some(output) = run_gh(&["auth", "status", "--json", "hosts"]) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(accounts) = parse_gh_auth_status_json(&stdout) {
+            return (true, accounts);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains("unknown flag: --json") {
+            return (true, Vec::new());
+        }
+    }
+    let fallback = run_gh(&["auth", "status", "--hostname", "github.com"])
+        .map(|out| format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        .map(|text| parse_gh_auth_status_text(&text))
+        .unwrap_or_default();
+    (true, fallback)
+}
+
+fn parse_gh_auth_status_json(text: &str) -> Option<Vec<GhAuthAccount>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        login: String,
+        #[serde(default)]
+        token_source: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        hosts: BTreeMap<String, Vec<Entry>>,
+    }
+    let parsed: Response = serde_json::from_str(text.trim()).ok()?;
+    let mut accounts: Vec<GhAuthAccount> = Vec::new();
+    if let Some(entries) = parsed.hosts.get("github.com") {
+        for entry in entries {
+            let login = entry.login.trim();
+            if login.is_empty() {
+                continue;
+            }
+            if entry.state.as_deref().is_some_and(|s| s != "success") {
+                continue;
+            }
+            // Tokens from the environment (`GH_TOKEN`, `GITHUB_TOKEN`, …) are not keyring accounts.
+            if entry.token_source.as_deref().is_some_and(|source| source.ends_with("_TOKEN") || source == "env") {
+                continue;
+            }
+            if let Some(existing) = accounts.iter_mut().find(|a| a.login == login) {
+                existing.active |= entry.active;
+            } else {
+                accounts.push(GhAuthAccount { login: login.to_owned(), active: entry.active });
+            }
+        }
+    }
+    Some(accounts)
+}
+
+fn parse_gh_auth_status_text(text: &str) -> Vec<GhAuthAccount> {
+    let mut accounts: Vec<GhAuthAccount> = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((_, rest)) = trimmed.split_once("Logged in to github.com account ") {
+            let login = rest.split_whitespace().next().unwrap_or("").trim();
+            current = None;
+            if !login.is_empty() && !rest.contains("_TOKEN") {
+                if let Some(idx) = accounts.iter().position(|a| a.login == login) {
+                    current = Some(idx);
+                } else {
+                    accounts.push(GhAuthAccount { login: login.to_owned(), active: false });
+                    current = Some(accounts.len() - 1);
+                }
+            }
+        } else if trimmed.starts_with("- Active account: true")
+            && let Some(idx) = current
+        {
+            accounts[idx].active = true;
+        }
+    }
+    accounts
+}
+
+fn default_github_token() -> Option<String> {
+    let program = find_gh_executable()?;
+    let mut command = std::process::Command::new(program);
+    ide_core::process::prepare(&mut command);
+    command.args(["auth", "token", "--hostname", "github.com"]).envs(ide_core::process::shell_env());
+    for name in AMBIENT_COPILOT_AUTH_VARS {
+        command.env_remove(name);
+    }
+    let output = command.output().ok().filter(|out| out.status.success())?;
+    let token = String::from_utf8(output.stdout).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+pub(crate) fn prefer_stored_copilot_auth() -> bool {
+    PREFER_STORED_COPILOT_AUTH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn mark_prefer_stored_copilot_auth() {
+    PREFER_STORED_COPILOT_AUTH.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn has_unconfigured_copilot_ambient_token(spec_env: &[(String, String)], cwd: &Path) -> bool {
+    AMBIENT_COPILOT_AUTH_VARS.iter().any(|&key| {
+        !spec_env.iter().any(|(k, v)| k == key && !v.is_empty())
+            && ambient_copilot_env_value(key, cwd).is_some_and(|v| !v.is_empty())
+    })
+}
+
+fn ambient_copilot_env_value(key: &str, cwd: &Path) -> Option<String> {
+    ide_core::process::host_var_os_in(cwd, key).map(|v| v.to_string_lossy().into_owned()).or_else(|| {
+        ide_core::process::shell_env().find(|(k, _)| *k == key).map(|(_, v)| v.to_string_lossy().into_owned())
+    })
+}
+
+/// Builds child environment overrides for `copilot`:
+/// - Always clears ambient classic PATs (`ghp_…`), which Copilot CLI unconditionally rejects
+///   (`"Classic PATs are not supported"`) instead of falling back to Keychain / `gh` login.
+/// - When `strip_ambient_tokens` is true, clears unconfigured ambient `GITHUB_TOKEN` / `GH_TOKEN` /
+///   `COPILOT_GITHUB_TOKEN` so Copilot uses its stored login (`~/.copilot` or `gh auth` keyring),
+///   while preserving any token explicitly configured in OpenIDEA's agent `spec_env`.
+pub(crate) fn sanitized_copilot_env(
+    spec_env: &[(String, String)],
+    cwd: &Path,
+    strip_ambient_tokens: bool,
+) -> Vec<(String, String)> {
+    sanitize_copilot_env_with(spec_env, strip_ambient_tokens, |key| ambient_copilot_env_value(key, cwd))
+}
+
+pub(crate) fn sanitize_copilot_env_with(
+    spec_env: &[(String, String)],
+    strip_ambient_tokens: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(spec_env.len() + AMBIENT_COPILOT_AUTH_VARS.len());
+    for key in AMBIENT_COPILOT_AUTH_VARS {
+        let explicit = spec_env.iter().any(|(k, v)| k == key && !v.is_empty());
+        if explicit {
+            continue;
+        }
+        if let Some(val) = lookup(key).filter(|v| !v.is_empty())
+            && (strip_ambient_tokens || val.trim().starts_with("ghp_"))
+        {
+            out.push((key.to_owned(), String::new()));
+        }
+    }
+    out.extend(spec_env.iter().cloned());
+    out
 }
 
 fn render_login_hint(spec: &ProviderSpec, program: &Path, on_path: Option<&Path>, windows: bool) -> String {
@@ -171,10 +558,13 @@ fn render_login_command<'a>(program: &Path, args: impl IntoIterator<Item = &'a s
 }
 
 /// Whether `id` names a built-in agent that needs no registry install (native drivers
-/// and `npx -y` adapters). CLI built-ins (`copilot`, `gemini`, …) can be installed and
-/// updated from the ACP Registry into `<config>/agents/<id>.toml`.
+/// other than `copilot`, and `npx -y` adapters). CLI built-ins (`copilot`, `gemini`, …)
+/// can be installed and updated from the ACP Registry into `<config>/agents/<id>.toml`.
 pub(crate) fn is_builtin(id: &str) -> bool {
-    BUILTIN.iter().any(|&(bid, _, driver, cmd, _)| bid == id && (driver != Driver::Acp || cmd.first() == Some(&"npx")))
+    id != "copilot"
+        && BUILTIN
+            .iter()
+            .any(|&(bid, _, driver, cmd, _)| bid == id && (driver != Driver::Acp || cmd.first() == Some(&"npx")))
 }
 
 /// Display name of a built-in agent, when `id` is one.
@@ -195,16 +585,28 @@ pub(crate) fn is_unlisted(spec: &ProviderSpec) -> bool {
     UNLISTED.contains(&spec.id.as_str()) && builtin_spec(&spec.id).as_ref() == Some(spec)
 }
 
+fn uses_package_runner(command: &str) -> bool {
+    matches!(command, "npx" | "bunx" | "uvx")
+}
+
+fn allows_additional_args(builtin: &ProviderSpec, driver: Driver) -> bool {
+    builtin.driver == Driver::Acp && driver == Driver::Acp && !uses_package_runner(&builtin.command)
+}
+
 /// Public launch metadata, keeping the built-in defaults separate from agent-file overrides.
 pub(crate) fn describe(spec: &ProviderSpec) -> AgentProvider {
     let builtin = builtin_spec(&spec.id);
     let reason = if matches!(spec.source, AgentSource::Registry { .. }) {
         Some(AgentCommandReadOnlyReason::Registry)
     } else if let Some(default) = &builtin {
-        matches!(default.command.as_str(), "npx" | "bunx" | "uvx").then_some(AgentCommandReadOnlyReason::PackageRunner)
+        uses_package_runner(&default.command).then_some(AgentCommandReadOnlyReason::PackageRunner)
     } else {
         Some(AgentCommandReadOnlyReason::CustomAgent)
     };
+    let additional_args = builtin
+        .as_ref()
+        .filter(|b| reason.is_none() && allows_additional_args(b, spec.driver))
+        .map(|_| spec.args[spec.args.len() - spec.additional_args_len..].to_vec());
     AgentProvider {
         id: spec.id.clone(),
         name: spec.name.clone(),
@@ -214,13 +616,16 @@ pub(crate) fn describe(spec: &ProviderSpec) -> AgentProvider {
             .join(" "),
         program: spec.command.clone(),
         args: spec.args.clone(),
+        additional_args,
         default_program: builtin.as_ref().map(|b| b.command.clone()),
         default_args: builtin.as_ref().map(|b| b.args.clone()).unwrap_or_default(),
         login_hint: Some(spec.login_hint(&ide_jsonrpc::resolve_spawn_program(&spec.command, &spec.env))),
         command_overridden: builtin.as_ref().is_some_and(|b| b.command != spec.command),
         command_editable: reason.is_none(),
         command_read_only_reason: reason,
-        installed: installed(&spec.command),
+        installed: installed_with_env(&spec.command, &spec.env),
+        can_sign_in: spec.can_sign_in(Path::new("."), None),
+        can_check_cli_update: spec.source == AgentSource::Builtin && crate::cli_update::package(&spec.id).is_some(),
         env: spec.env.iter().cloned().collect(),
         config: vec![],
         thought_levels: BTreeMap::new(),
@@ -238,7 +643,24 @@ pub(crate) fn set_builtin_command(
     command: Option<&str>,
 ) -> IdeResult<()> {
     update_builtin(custom_dir, secrets, id, |agent, builtin| {
-        agent.command = command.unwrap_or(&builtin.command).to_owned()
+        agent.command = command.unwrap_or(&builtin.command).to_owned();
+        Ok(())
+    })
+}
+
+/// Appends arguments to a directly launched built-in ACP agent; an empty list resets them.
+pub(crate) fn set_builtin_additional_args(
+    custom_dir: &Path,
+    secrets: Option<&dyn EnvSecrets>,
+    id: &str,
+    args: Vec<String>,
+) -> IdeResult<()> {
+    update_builtin(custom_dir, secrets, id, |agent, builtin| {
+        if !allows_additional_args(builtin, agent.driver) {
+            return Err(IdeError::invalid(format!("{id} does not support additional arguments")));
+        }
+        agent.additional_args = args;
+        Ok(())
     })
 }
 
@@ -249,7 +671,35 @@ pub(crate) fn set_builtin_env(
     id: &str,
     env: BTreeMap<String, String>,
 ) -> IdeResult<()> {
-    update_builtin(custom_dir, secrets, id, |agent, _| agent.env = env)
+    if id == "copilot" {
+        let file = custom_dir.join("copilot.toml");
+        if file.try_exists()?
+            && let mut agent = CustomAgent::read_with(&file, id, secrets).map_err(IdeError::invalid)?
+            && agent.registry.is_some()
+        {
+            let existing = agent.env.clone();
+            let mut existing_launch_env = existing.clone();
+            let mut next_launch_env = env.clone();
+            existing_launch_env.remove(COPILOT_GITHUB_ACCOUNT_ENV);
+            next_launch_env.remove(COPILOT_GITHUB_ACCOUNT_ENV);
+            if existing_launch_env != next_launch_env {
+                return Err(IdeError::invalid(format!("{id} is installed from the ACP Registry")));
+            }
+            match env.get(COPILOT_GITHUB_ACCOUNT_ENV).filter(|value| !value.trim().is_empty()) {
+                Some(account) => {
+                    agent.env.insert(COPILOT_GITHUB_ACCOUNT_ENV.into(), account.trim().into());
+                }
+                None => {
+                    agent.env.remove(COPILOT_GITHUB_ACCOUNT_ENV);
+                }
+            }
+            return agent.write(&file).map_err(Into::into);
+        }
+    }
+    update_builtin(custom_dir, secrets, id, |agent, _| {
+        agent.env = env;
+        Ok(())
+    })
 }
 
 /// Changes built-in `id`'s agent file; a file left with only the built-in's values is removed.
@@ -257,7 +707,7 @@ fn update_builtin(
     custom_dir: &Path,
     secrets: Option<&dyn EnvSecrets>,
     id: &str,
-    change: impl FnOnce(&mut CustomAgent, &ProviderSpec),
+    change: impl FnOnce(&mut CustomAgent, &ProviderSpec) -> IdeResult<()>,
 ) -> IdeResult<()> {
     let Some(builtin) = builtin_spec(id) else {
         return Err(IdeError::invalid(format!("{id} is not a built-in agent")));
@@ -271,6 +721,7 @@ fn update_builtin(
             driver: builtin.driver,
             command: builtin.command.clone(),
             args: builtin.args.clone(),
+            additional_args: Vec::new(),
             env: BTreeMap::new(),
             registry: None,
         }
@@ -278,11 +729,12 @@ fn update_builtin(
     if agent.registry.is_some() {
         return Err(IdeError::invalid(format!("{id} is installed from the ACP Registry")));
     }
-    change(&mut agent, &builtin);
+    change(&mut agent, &builtin)?;
     if agent.command == builtin.command
         && agent.name.as_deref() == Some(builtin.name.as_str())
         && agent.driver == builtin.driver
         && agent.args == builtin.args
+        && agent.additional_args.is_empty()
         && agent.env.is_empty()
     {
         match std::fs::remove_file(&file) {
@@ -324,6 +776,7 @@ pub(crate) fn save_custom(
         driver: Driver::Acp,
         command: input.command.clone(),
         args: input.args.clone(),
+        additional_args: Vec::new(),
         env: input.env.clone(),
         registry: None,
     }
@@ -394,6 +847,7 @@ pub(crate) fn import_acp(
                 driver: Driver::Acp,
                 command: server.command,
                 args: server.args,
+                additional_args: Vec::new(),
                 env: server.env,
                 registry: None,
             }
@@ -414,7 +868,7 @@ fn validated_custom_id(id: &str) -> IdeResult<String> {
 }
 
 /// Turns an `acp.json` server name into a file-stem id (`"My Agent!"` → `"my-agent"`).
-fn slugify_id(name: &str) -> String {
+pub(crate) fn slugify_id(name: &str) -> String {
     let mut id = String::with_capacity(name.len());
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
@@ -437,6 +891,9 @@ pub(crate) struct CustomAgent {
     pub command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Kept separate from `args` so Settings reset does not erase a hand-written launch line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Set when the agent was installed from the ACP Registry.
@@ -547,6 +1004,10 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
     files.sort();
     for path in files {
         let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
+        let explicit_driver = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+            .is_some_and(|t| t.contains_key("driver"));
         let agent = match CustomAgent::read_with(&path, &id, secrets) {
             Ok(a) => a,
             Err(e) => {
@@ -564,6 +1025,7 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
             driver: agent.driver,
             command: agent.command,
             args: agent.args,
+            additional_args_len: 0,
             env,
             login_hint: "Sign in with the agent's own command line first.".into(),
             source,
@@ -572,7 +1034,19 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
         match specs.iter_mut().find(|s| s.id == spec.id) {
             Some(existing) => {
                 spec.login_hint = existing.login_hint.clone();
+                if !explicit_driver && existing.driver == Driver::Copilot && spec.driver == Driver::Acp {
+                    // Registry installs (`github-copilot-cli`) record `args = ["--acp"]` with no
+                    // `driver`; upgrade them in place to the native headless driver (which
+                    // automatically falls back to `--acp`) while keeping the installed executable
+                    // path and registry version tracking. Explicit `driver = "acp"` stays ACP.
+                    spec.driver = Driver::Copilot;
+                    spec.args = crate::native::copilot::headless_args(&spec.args);
+                }
                 if spec.source == AgentSource::Custom {
+                    if allows_additional_args(existing, spec.driver) {
+                        spec.additional_args_len = agent.additional_args.len();
+                        spec.args.extend(agent.additional_args);
+                    }
                     spec.source = AgentSource::Builtin;
                 }
                 *existing = spec;
@@ -583,19 +1057,23 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
     specs
 }
 
-/// Whether `command` resolves to an executable (a path, or a name on `PATH`).
+/// Whether `command` resolves to an executable (a path, or a name on [`ide_core::tool_path::search_path`]).
+#[cfg(test)]
 pub(crate) fn installed(command: &str) -> bool {
+    installed_with_env(command, &[])
+}
+
+pub(crate) fn installed_with_env(command: &str, env: &[(String, String)]) -> bool {
     let p = Path::new(command);
-    if p.components().count() > 1 {
+    if p.components().count() > 1 || p.is_absolute() {
         return is_executable(p);
     }
-    let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[] };
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            let c = dir.join(command);
-            is_executable(&c) || exts.iter().any(|e| is_executable(&c.with_extension(e)))
-        })
-    })
+    if let Some((_, path)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        && ide_core::process::find_executable(command, std::ffi::OsStr::new(path)).is_some()
+    {
+        return true;
+    }
+    ide_core::process::find_executable(command, &ide_core::tool_path::search_path()).is_some()
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -614,6 +1092,15 @@ fn is_executable(p: &Path) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hermes_is_built_in_over_acp() {
+        let spec = builtin_spec("hermes").unwrap();
+        assert_eq!(spec.driver, Driver::Acp);
+        let info = describe(&spec);
+        assert_eq!((info.name.as_str(), info.command.as_str()), ("Hermes Agent", "hermes acp"));
+        assert_eq!(info.login_hint.as_deref(), Some("Run `hermes model` in a terminal."));
+    }
 
     #[test]
     fn qoder_global_and_cn_editions_are_both_built_in() {
@@ -652,6 +1139,22 @@ mod tests {
         assert_eq!(reset.command, "qoderclicn");
         assert_eq!(reset.args, ["--acp"]);
         assert_eq!(reset.env, custom.env);
+    }
+
+    #[test]
+    fn every_builtin_login_hint_yields_the_arguments_sign_in_runs() {
+        // Sign In runs the arguments in the hint's backticks: rewording a hint must keep that form.
+        for spec in builtins() {
+            if matches!(spec.id.as_str(), "claude-acp" | "codex-acp" | "vibe") {
+                continue;
+            }
+            assert!(builtin_login_args(&spec).is_some(), "{}: {}", spec.id, spec.login_hint);
+        }
+        let args = |id: &str| builtin_login_args(&builtin_spec(id).unwrap()).unwrap();
+        assert_eq!(args("copilot"), ["login"]);
+        assert_eq!(args("goose"), ["configure"]);
+        assert_eq!(args("hermes"), ["model"]);
+        assert!(args("qwen").is_empty());
     }
 
     #[test]
@@ -828,6 +1331,22 @@ mod tests {
     }
 
     #[test]
+    fn installed_with_env_resolves_executables_on_provider_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "fake-agent.cmd" } else { "fake-agent" };
+        let exe = dir.path().join(name);
+        std::fs::write(&exe, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!installed("fake-agent"));
+        let env = vec![("PATH".to_owned(), dir.path().to_string_lossy().into_owned())];
+        assert!(installed_with_env("fake-agent", &env));
+    }
+
+    #[test]
     fn set_builtin_env_writes_and_clears_the_environment() {
         let dir = tempfile::tempdir().unwrap();
         let env = BTreeMap::from([("CLAUDE_CODE_ENTRYPOINT".to_owned(), "openidea".to_owned())]);
@@ -842,6 +1361,94 @@ mod tests {
         set_builtin_env(dir.path(), None, "claude", BTreeMap::new()).unwrap();
         assert!(!dir.path().join("claude.toml").exists());
         set_builtin_env(dir.path(), None, "not-a-builtin", env).unwrap_err();
+    }
+
+    #[test]
+    fn additional_args_append_and_reset_without_replacing_agent_file_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let omp = || load(Some(root), None).into_iter().find(|spec| spec.id == "omp").unwrap();
+        assert_eq!(describe(&omp()).additional_args, Some(vec![]));
+        set_builtin_additional_args(root, None, "omp", vec!["--extra".into()]).unwrap();
+        assert_eq!(omp().args, ["acp", "--extra"]);
+        set_builtin_additional_args(root, None, "omp", vec![]).unwrap();
+        assert!(!root.join("omp.toml").exists());
+
+        let file = root.join("omp.toml");
+        std::fs::write(
+            &file,
+            "name = \"My OMP\"\ncommand = \"/opt/my tools/omp\"\nargs = [\"acp\", \"--manual\"]\n[env]\nKEEP = \"value\"\n",
+        )
+        .unwrap();
+        let original = omp();
+        let extra = vec!["--label".into(), "two words".into(), String::new()];
+        set_builtin_additional_args(root, None, "omp", extra.clone()).unwrap();
+        let configured = omp();
+        assert_eq!(configured.args, ["acp", "--manual", "--label", "two words", ""]);
+        assert_eq!(describe(&configured).additional_args, Some(extra));
+        set_builtin_additional_args(root, None, "omp", vec![]).unwrap();
+        assert_eq!(omp(), original);
+    }
+
+    #[test]
+    fn additional_args_cannot_modify_managed_or_non_acp_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("gemini.toml"),
+            "command = \"gemini\"\nargs = [\"--experimental-acp\"]\n[registry]\nid = \"gemini\"\nversion = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("mine.toml"), "command = \"mine\"\n").unwrap();
+        std::fs::write(root.join("omp.toml"), "command = \"omp\"\ndriver = \"codex\"\n").unwrap();
+        let before = load(Some(root), None);
+        for id in ["gemini", "mine", "omp", "codex", "claude-acp"] {
+            let spec = before.iter().find(|spec| spec.id == id).unwrap();
+            assert!(describe(spec).additional_args.is_none());
+            assert!(set_builtin_additional_args(root, None, id, vec!["--extra".into()]).is_err());
+        }
+        assert_eq!(load(Some(root), None), before);
+    }
+
+    #[test]
+    fn registry_copilot_allows_only_the_github_account_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copilot.toml");
+        CustomAgent {
+            name: Some("GitHub Copilot".into()),
+            driver: Driver::Acp,
+            command: "/tools/copilot".into(),
+            args: vec!["--acp".into()],
+            additional_args: Vec::new(),
+            env: BTreeMap::from([("REGISTRY_SETTING".into(), "kept".into())]),
+            registry: Some(RegistryRef { id: "copilot".into(), version: "1.0.0".into() }),
+        }
+        .write(&file)
+        .unwrap();
+
+        set_builtin_env(
+            dir.path(),
+            None,
+            "copilot",
+            BTreeMap::from([
+                ("REGISTRY_SETTING".into(), "kept".into()),
+                (COPILOT_GITHUB_ACCOUNT_ENV.into(), "alice-work".into()),
+            ]),
+        )
+        .unwrap();
+        let spec = load(Some(dir.path()), None).into_iter().find(|spec| spec.id == "copilot").unwrap();
+        assert_eq!(copilot_github_account(&spec.env).as_deref(), Some("alice-work"));
+
+        set_builtin_env(dir.path(), None, "copilot", BTreeMap::from([("REGISTRY_SETTING".into(), "changed".into())]))
+            .unwrap_err();
+    }
+
+    #[test]
+    fn launch_metadata_never_passes_the_github_account_control_to_copilot() {
+        let mut spec = builtin_spec("copilot").unwrap();
+        spec.env.push((COPILOT_GITHUB_ACCOUNT_ENV.into(), "alice-work".into()));
+        let resolved = spec.resolve_for_launch(Path::new("."));
+        assert!(resolved.env.iter().all(|(name, _)| name != COPILOT_GITHUB_ACCOUNT_ENV));
     }
 
     #[test]
@@ -869,6 +1476,7 @@ mod tests {
             driver: Driver::Acp,
             command: "amp".into(),
             args: vec![],
+            additional_args: Vec::new(),
             env: BTreeMap::new(),
             registry: Some(RegistryRef { id: "amp-acp".into(), version: "1.0.0".into() }),
         }
@@ -894,6 +1502,7 @@ mod tests {
                 driver: Driver::Claude,
                 command: "/old/claude".into(),
                 args: vec![],
+                additional_args: Vec::new(),
                 env: BTreeMap::new(),
                 registry: None,
             };
@@ -947,6 +1556,7 @@ mod tests {
             driver: Driver::Acp,
             command: "/data/agents/tools/amp-acp/0.10.0/amp-acp".into(),
             args: vec!["acp".into()],
+            additional_args: Vec::new(),
             env: BTreeMap::from([("K".to_owned(), "v".to_owned())]),
             registry: Some(RegistryRef { id: "amp-acp".into(), version: "0.10.0".into() }),
         };
@@ -1100,5 +1710,88 @@ mod tests {
         assert_eq!(mine.source, AgentSource::Custom);
         import_acp(dir.path(), None, "not json").unwrap_err();
         assert!(import_acp(dir.path(), None, "{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn sanitizes_classic_pats_and_ambient_tokens_while_preserving_explicit_agent_env() {
+        let lookup = |k: &str| match k {
+            "GITHUB_TOKEN" => Some("ghp_classic_pat_123".into()),
+            "GH_TOKEN" => Some("gho_oauth_token_456".into()),
+            _ => None,
+        };
+        assert_eq!(sanitize_copilot_env_with(&[], false, lookup), vec![("GITHUB_TOKEN".into(), String::new())]);
+        assert_eq!(
+            sanitize_copilot_env_with(&[], true, lookup),
+            vec![("GH_TOKEN".into(), String::new()), ("GITHUB_TOKEN".into(), String::new())]
+        );
+        let explicit = vec![("GH_TOKEN".into(), "github_pat_custom".into())];
+        assert_eq!(
+            sanitize_copilot_env_with(&explicit, true, lookup),
+            vec![("GITHUB_TOKEN".into(), String::new()), ("GH_TOKEN".into(), "github_pat_custom".into())]
+        );
+    }
+
+    #[test]
+    fn parses_gh_auth_status_json_and_text_without_ambient_token_entries() {
+        let raw = r#"{
+            "hosts": {
+                "github.com": [
+                    {"state": "failed", "active": true, "login": "bad", "tokenSource": "GITHUB_TOKEN"},
+                    {"state": "success", "active": true, "login": "alice", "tokenSource": "keyring"},
+                    {"state": "success", "active": false, "login": "alice-work", "tokenSource": "keyring"},
+                    {"state": "success", "active": false, "login": "env_user", "tokenSource": "GH_TOKEN"}
+                ],
+                "ghe.example.com": [
+                    {"state": "success", "active": true, "login": "corp", "tokenSource": "keyring"}
+                ]
+            }
+        }"#;
+        assert_eq!(
+            parse_gh_auth_status_json(raw),
+            Some(vec![
+                GhAuthAccount { login: "alice".into(), active: true },
+                GhAuthAccount { login: "alice-work".into(), active: false },
+            ])
+        );
+
+        let text = "\
+github.com
+  ✓ Logged in to github.com account env_user (GH_TOKEN)
+  - Active account: true
+  ✓ Logged in to github.com account alice (keyring)
+  - Active account: false
+  ✓ Logged in to github.com account alice-work (keyring)
+  - Active account: true
+";
+        assert_eq!(
+            parse_gh_auth_status_text(text),
+            vec![
+                GhAuthAccount { login: "alice".into(), active: false },
+                GhAuthAccount { login: "alice-work".into(), active: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn login_launch_resolves_paths_with_spaces_and_clears_ambient_copilot_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_support = dir.path().join("Application Support/copilot");
+        std::fs::create_dir_all(&app_support).unwrap();
+        let bin = app_support.join(if cfg!(windows) { "copilot.cmd" } else { "copilot" });
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut spec = builtin_spec("copilot").unwrap();
+        spec.command = bin.to_string_lossy().into_owned();
+        spec.source = AgentSource::Registry { version: "1.0.115".into(), update: None };
+        let launch = spec.login_launch(dir.path(), None).unwrap();
+        assert_eq!(launch.program, bin);
+        assert_eq!(launch.args, ["login"]);
+        assert_eq!(launch.env.get("GITHUB_TOKEN").map(String::as_str), Some(""));
+        assert_eq!(launch.env.get("GH_TOKEN").map(String::as_str), Some(""));
+        assert_eq!(launch.env.get("COPILOT_GITHUB_TOKEN").map(String::as_str), Some(""));
     }
 }

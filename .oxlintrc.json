@@ -147,6 +147,16 @@
         "prefer-rest-params": "error",
         "prefer-spread": "error"
       }
+    },
+    {
+      "files": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"],
+      "excludeFiles": ["e2e/**"],
+      "rules": {
+        "no-await-in-loop": "error",
+        "react/no-array-index-key": "error",
+        "react/jsx-no-constructed-context-values": "error",
+        "react/no-object-type-as-default-prop": "error"
+      }
     }
   ]
 }

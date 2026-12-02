@@ -1,9 +1,14 @@
 //! Child-process helpers shared by every crate that spawns tools.
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 #[cfg(windows)]
 use std::process::Stdio;
 use std::process::{Child, Command};
+
+pub const ASKPASS_PORT_ENV: &str = "OPENIDEA_ASKPASS_PORT";
+/// The IDE's askpass helper may answer with saved credentials only.
+pub const ASKPASS_SILENT_ENV: &str = "OPENIDEA_ASKPASS_SILENT";
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -15,17 +20,55 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// For a `tokio::process::Command`, pass `cmd.as_std_mut()`.
 ///
 /// - Windows: release builds use the GUI subsystem, so without `CREATE_NO_WINDOW` every
-///   console child flashes a `cmd` window.
+///   console child flashes a `cmd` window. Batch files also need a PATH small enough for cmd.
 /// - Linux AppImage, reloaded and project variables: see [`host_env`].
 ///
-/// Variables the call site has already set are kept; call it before `env_clear`.
+/// Explicit variables take precedence over the host environment. Call after setting
+/// `current_dir` and any explicit `PATH`, and before `env_clear`.
 pub fn prepare(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    host_env(cmd)
+    host_env(cmd);
+    #[cfg(windows)]
+    compact_batch_path(cmd);
+    cmd
+}
+
+#[cfg(windows)]
+fn compact_batch_path(cmd: &mut Command) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    // Rust runs these files through cmd.exe, which drops inherited variables over this limit.
+    const CMD_ENV_LIMIT: usize = 8191;
+    let extension = Path::new(cmd.get_program()).extension();
+    if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) {
+        return;
+    }
+    let path = match cmd.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("PATH")) {
+        Some((_, path)) => path.map(OsStr::to_owned),
+        None => std::env::var_os("PATH"),
+    };
+    let Some(path) = path.filter(|p| p.encode_wide().count() > CMD_ENV_LIMIT) else { return };
+
+    // The IDE includes possible locations of as-yet uninstalled tools. Prune paths that are
+    // missing now, keeping search precedence and leaving UNC and relative paths alone.
+    let dirs = std::env::split_paths(&path).filter(|dir| {
+        let local = dir.is_absolute()
+            && matches!(dir.components().next(), Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+        !local
+            || !std::fs::symlink_metadata(dir)
+                .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+    });
+    if let Ok(compact) = std::env::join_paths(dirs)
+        && compact.encode_wide().count() <= CMD_ENV_LIMIT
+    {
+        cmd.env("PATH", compact);
+    }
 }
 
 /// Starts the child as the leader of its own process group on Unix, so [`kill_tree`] and
@@ -36,6 +79,24 @@ pub fn own_group(cmd: &mut Command) -> &mut Command {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Starts the child as the leader of a session of its own on Unix. Like [`own_group`] it leads
+/// its process group, so [`kill_tree`] and [`terminate_tree`] reach what it starts; unlike it,
+/// the child has no controlling terminal, so a tool that would ask on `/dev/tty` (and be
+/// stopped there as a background job when the app was started from a shell) falls back to
+/// its pipes. Use it in place of `own_group`: a group leader cannot start a session. A no-op
+/// elsewhere.
+pub fn own_session(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and touches none of the parent's memory.
+        unsafe {
+            cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
     }
     cmd
 }
@@ -139,6 +200,30 @@ pub fn process_tree(pid: i32) -> Vec<i32> {
         at += 1;
     }
     tree
+}
+
+/// Every process `pid` started, directly or not, parents before their children.
+pub fn descendants(pid: u32) -> Vec<u32> {
+    #[cfg(unix)]
+    {
+        let Ok(root) = i32::try_from(pid) else { return Vec::new() };
+        process_tree(root).into_iter().skip(1).filter_map(|p| u32::try_from(p).ok()).collect()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        windows_tree::descendants(pid)
+            .iter()
+            // SAFETY: a live process handle opened with query access.
+            .map(|h| unsafe { windows_sys::Win32::System::Threading::GetProcessId(h.as_raw_handle()) })
+            .filter(|&p| p != 0)
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
 }
 
 /// [`kill_tree`] that first asks the group to exit: `SIGTERM`, then `grace`, then `SIGKILL`.
@@ -335,12 +420,14 @@ mod windows_job {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
         SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::{IO_COUNTERS, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{
+        IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
 
     /// A job object holding one launch's processes. The handle is kept open for the
     /// launch's lifetime: `KILL_ON_JOB_CLOSE` ends anything still in the job when the
@@ -443,6 +530,21 @@ mod windows_job {
             ok != 0
         }
 
+        /// Whether the running process belongs to this specific launch's job.
+        pub fn contains_pid(&self, pid: u32) -> bool {
+            // SAFETY: a non-null result is a process handle owned by this call.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            // SAFETY: the process handle was just opened above and the job handle is owned here.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let mut contained = 0;
+            // SAFETY: both handles remain valid and `contained` is a writable BOOL.
+            (unsafe { IsProcessInJob(handle.as_raw_handle(), self.0.as_raw_handle(), &mut contained) }) != 0
+                && contained != 0
+        }
+
         /// Terminates every process in the job. `false` when the call failed (the job
         /// handle is invalid): callers then fall back to `taskkill /T /F`. Termination is
         /// asynchronous; poll [`Job::is_running`] (bounded by [`TREE_EXIT_WAIT`]) until
@@ -492,10 +594,13 @@ mod windows_job {
 /// those of a manual HTTP proxy ([`crate::proxy_settings::ProxySettings::child_env`]),
 /// and the login shell's variables this process lacks ([`shell_env`]: an app started from
 /// Finder/Dock doesn't have what rc files export, such as `GOPATH`, `JAVA_HOME` or
-/// `MAVEN_OPTS`). Variables the call site has already set are kept.
+/// `MAVEN_OPTS`). A child whose `current_dir` is inside a project also gets the project's
+/// environment ([`crate::project_env`]), so set it first. Variables the call site has
+/// already set are kept.
 pub fn host_env(cmd: &mut Command) -> &mut Command {
-    let fixes = child_env_changes();
-    let shell: Vec<_> = shell_env().collect();
+    let dir = cmd.get_current_dir().map(Path::to_path_buf);
+    let fixes = child_env_changes(dir.as_deref());
+    let shell: Vec<_> = shell_env_for(dir.as_deref()).collect();
     if fixes.is_empty() && shell.is_empty() {
         return cmd;
     }
@@ -516,22 +621,64 @@ pub fn host_env(cmd: &mut Command) -> &mut Command {
 /// that are not a `std::process::Command` (a PTY `CommandBuilder`). Apply before the call
 /// site's own variables. Empty outside an AppImage without an overlay.
 pub fn host_env_fixes() -> Vec<(OsString, Option<OsString>)> {
-    child_env_changes()
+    child_env_changes(None)
+}
+
+/// [`host_env_fixes`] for a child started in `dir`, the environment of the project holding it included.
+pub fn host_env_fixes_in(dir: &Path) -> Vec<(OsString, Option<OsString>)> {
+    child_env_changes(Some(dir))
 }
 
 /// This process's environment as a child should inherit it (see [`host_env`]), for call
 /// sites that build a child's environment from the IDE's own instead of inheriting it.
 pub fn host_vars() -> impl Iterator<Item = (OsString, OsString)> {
-    apply_changes(std::env::vars_os().collect(), &child_env_changes()).into_iter()
+    apply_changes(std::env::vars_os().collect(), &child_env_changes(None)).into_iter()
+}
+
+/// [`host_vars`] for a child started in `dir`.
+pub fn host_vars_in(dir: &Path) -> impl Iterator<Item = (OsString, OsString)> {
+    apply_changes(std::env::vars_os().collect(), &child_env_changes(Some(dir))).into_iter()
+}
+
+/// Whether `(key, value)` can go into a Windows environment block (`KEY=VALUE\0`
+/// entries, then a final `\0`). `CreateProcessW` / `NtCreateUserProcess` returns
+/// `ERROR_INVALID_PARAMETER` (os error 87) when an entry has an empty name or an
+/// interior NUL. That happens when a `REG_MULTI_SZ` user environment value is
+/// loaded into the process or re-read from the registry (#6806): the extra NUL
+/// is treated as an entry separator and leaves a fragment with no `=`.
+pub fn is_spawnable_env_pair(key: &OsStr, value: &OsStr) -> bool {
+    !key.is_empty() && !contains_ascii(key, 0) && !contains_ascii(key, b'=') && !contains_ascii(value, 0)
+}
+
+fn contains_ascii(s: &OsStr, byte: u8) -> bool {
+    s.as_encoded_bytes().contains(&byte)
+}
+
+/// [`host_vars`] without pairs that a Windows PTY spawn would reject.
+pub fn spawnable_host_vars() -> impl Iterator<Item = (OsString, OsString)> {
+    host_vars().filter(|(k, v)| is_spawnable_env_pair(k, v))
+}
+
+/// [`host_vars_in`] without pairs that a Windows PTY spawn would reject.
+pub fn spawnable_host_vars_in(dir: &Path) -> impl Iterator<Item = (OsString, OsString)> {
+    host_vars_in(dir).filter(|(k, v)| is_spawnable_env_pair(k, v))
 }
 
 /// [`std::env::var_os`] as a child should see it (see [`host_env`]), the login shell's value
 /// included when this process lacks the variable.
 pub fn host_var_os(key: impl AsRef<OsStr>) -> Option<OsString> {
-    let key = key.as_ref();
-    match child_env_changes().into_iter().find(|(k, _)| k == key) {
+    host_var_os_for(None, key.as_ref())
+}
+
+/// [`host_var_os`] for a child started in `dir`.
+pub fn host_var_os_in(dir: &Path, key: impl AsRef<OsStr>) -> Option<OsString> {
+    host_var_os_for(Some(dir), key.as_ref())
+}
+
+fn host_var_os_for(dir: Option<&Path>, key: &OsStr) -> Option<OsString> {
+    match child_env_changes(dir).into_iter().find(|(k, _)| k == key) {
         Some((_, fixed)) => fixed,
-        None => std::env::var_os(key).or_else(|| shell_env().find(|(k, _)| k == key).map(|(_, v)| v)),
+        None => std::env::var_os(key).or_else(|| shell_env_for(dir).find(|(k, _)| k == key).map(|(_, v)| v)),
     }
 }
 
@@ -554,8 +701,9 @@ fn apply_changes(
     vars
 }
 
-/// The AppImage fixes, the overlay, then the manual proxy's (a later one wins); one entry per name.
-fn child_env_changes() -> Vec<(OsString, Option<OsString>)> {
+/// The AppImage fixes, the overlay, the manual proxy's, then those of the project holding
+/// `dir` (a later one wins); one entry per name.
+fn child_env_changes(dir: Option<&Path>) -> Vec<(OsString, Option<OsString>)> {
     let mut changes = appimage_fixes();
     let overlay = env_overlay();
     changes.retain(|(k, _)| !overlay.iter().any(|(o, _)| o == k));
@@ -564,6 +712,11 @@ fn child_env_changes() -> Vec<(OsString, Option<OsString>)> {
     let proxy = crate::proxy_settings::proxy().child_env();
     changes.retain(|(k, _)| !proxy.iter().any(|(p, _)| p == k));
     changes.extend(proxy);
+    if let Some(dir) = dir {
+        let project = crate::project_env::for_dir(dir);
+        changes.retain(|(k, _)| !project.iter().any(|(p, _)| p == k));
+        changes.extend(project.iter().cloned());
+    }
     changes
 }
 
@@ -643,11 +796,26 @@ pub fn login_env() -> Option<Vars> {
 /// Apply before a call site's own variables so those win. Empty until the shell has been read.
 /// Names the overlay sets are left out: [`host_env`] gives them their value.
 pub fn shell_env() -> impl Iterator<Item = (OsString, OsString)> {
+    shell_env_for(None)
+}
+
+/// [`shell_env`] for a child started in `dir`: names the environment of the project holding
+/// it sets are left out too.
+pub fn shell_env_in(dir: &Path) -> impl Iterator<Item = (OsString, OsString)> {
+    shell_env_for(Some(dir))
+}
+
+fn shell_env_for(dir: Option<&Path>) -> impl Iterator<Item = (OsString, OsString)> {
     let overlay = env_overlay();
+    let project = dir.map(crate::project_env::for_dir).unwrap_or_default();
     let vars = login_env().unwrap_or_default();
     let lacking: Vec<_> = vars
         .iter()
-        .filter(|(k, _)| std::env::var_os(k).is_none() && !overlay.iter().any(|(o, _)| o == k))
+        .filter(|(k, _)| {
+            std::env::var_os(k).is_none()
+                && !overlay.iter().any(|(o, _)| o == k)
+                && !project.iter().any(|(p, _)| p == k)
+        })
         .cloned()
         .collect();
     lacking.into_iter()
@@ -700,6 +868,27 @@ pub fn find_executable_in(
     std::env::split_paths(search)
         .filter(|d| !d.as_os_str().is_empty())
         .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+}
+
+/// Whether `program` is a script to start as `/bin/sh <program>`: on Unix, a `#!` script
+/// without the execute bit — a `mvnw` / `gradlew` committed from Windows or unpacked from a
+/// zip — which `exec` refuses with `EACCES`. The file's mode is left alone, as other IDEs do.
+pub fn needs_sh(program: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let mut magic = [0u8; 2];
+        program.is_absolute()
+            && std::fs::metadata(program).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 == 0)
+            && std::fs::File::open(program).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+            && &magic == b"#!"
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = program;
+        false
+    }
 }
 
 /// [`find_executable_in`] for this platform (`PATHEXT` from the environment).
@@ -799,6 +988,28 @@ fn append_path_entries(path: &OsStr, extra: &OsStr) -> OsString {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn own_session_leaves_the_controlling_terminal_behind() {
+        // `ps` prints `?` (Linux) or `??` (macOS) for a process without a controlling terminal.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ps -o tty= -p $$"]);
+        let out = own_session(&mut cmd).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).trim().chars().all(|c| c == '?'), "{:?}", out.stdout);
+        // Without a terminal (CI) the line above holds anyway: the child must lead a session
+        // of its own, which only `setsid` makes it.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let mut child = own_session(&mut cmd).spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: plain syscall on a child not reaped yet.
+        let session = unsafe { libc::getsid(pid) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(session, pid, "the child leads its own session");
+    }
+
     #[test]
     fn process_alive_tells_live_from_dead_pids() {
         assert!(process_alive(std::process::id()));
@@ -815,6 +1026,44 @@ mod tests {
         child.wait().unwrap();
         drop(child);
         assert!(!process_alive(pid));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_launch_keeps_runtime_paths_when_cmd_would_drop_path() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("server.CMD");
+        std::fs::write(&script, "@echo off\r\nif not defined PATH exit /b 42\r\n").unwrap();
+        let selected = root.path().join("Selected Runtime");
+        let fallback = root.path().join("Fallback Runtime");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&fallback).unwrap();
+        let relative = Path::new("relative");
+        let unc = Path::new(r"\\openidea-test\share\bin");
+        let missing = root.path().join("uninstalled-".repeat(12));
+        let path = std::env::join_paths(
+            std::iter::once(selected.as_path()).chain(std::iter::repeat_n(missing.as_path(), 60)).chain([
+                unc,
+                relative,
+                fallback.as_path(),
+            ]),
+        )
+        .unwrap();
+        let compact = std::env::join_paths([selected.as_path(), unc, relative, fallback.as_path()]).unwrap();
+
+        let path_in = |cmd: &Command| {
+            cmd.get_envs()
+                .find_map(|(key, value)| key.eq_ignore_ascii_case("PATH").then(|| value.map(OsStr::to_owned)))
+                .flatten()
+        };
+        let mut cmd = Command::new(&script);
+        cmd.current_dir(root.path()).env("PATH", &path);
+        prepare(&mut cmd);
+        assert_eq!(path_in(&cmd), Some(compact));
+        assert!(cmd.status().unwrap().success());
+
+        let mut native = Command::new(root.path().join("server.exe"));
+        assert_eq!(path_in(prepare(native.env("PATH", &path))), Some(path));
     }
 
     #[cfg(unix)]
@@ -992,6 +1241,99 @@ mod tests {
     }
 
     #[test]
+    fn a_child_inside_a_project_gets_its_xcode() {
+        let root = std::path::Path::new("/openidea-test-process/xcode");
+        let xcode = "/Applications/Xcode-beta.app/Contents/Developer";
+        crate::project_env::set_developer_dir(root, Some(xcode.into()));
+        let developer_dir = |cmd: &Command| {
+            cmd.get_envs().find(|(n, _)| *n == "DEVELOPER_DIR").and_then(|(_, v)| v.map(OsStr::to_owned))
+        };
+        // xcodebuild, xcrun, a language server: a `Command` started in the project.
+        let mut tool = Command::new("xcodebuild");
+        prepare(tool.current_dir(root.join("App")));
+        assert_eq!(developer_dir(&tool), Some(xcode.into()));
+        // A terminal: a PTY applies the fixes itself.
+        assert!(host_env_fixes_in(root).contains(&("DEVELOPER_DIR".into(), Some(xcode.into()))));
+        let mut elsewhere = Command::new("xcodebuild");
+        prepare(elsewhere.current_dir("/openidea-test-process/other"));
+        assert_eq!(developer_dir(&elsewhere), None);
+        crate::project_env::set_developer_dir(root, None);
+        let mut tool = Command::new("xcodebuild");
+        prepare(tool.current_dir(root));
+        assert_eq!(developer_dir(&tool), None, "empty: the system default");
+    }
+
+    #[test]
+    fn a_child_inside_a_project_gets_its_environment() {
+        let root = std::path::Path::new("/openidea-test-process/project");
+        // Absolute on the platform: the search path drops relative entries.
+        let devshell = if cfg!(windows) { r"C:\nix\store\x-devshell\bin" } else { "/nix/store/x-devshell/bin" };
+        crate::project_env::set(
+            root,
+            vec![
+                ("OPENIDEA_PROJECT_VAR".into(), Some("devshell".into())),
+                ("PATH".into(), Some(devshell.into())),
+                ("OPENIDEA_PROJECT_UNSET".into(), None),
+            ],
+        );
+        let get = |cmd: &Command, k: &str| cmd.get_envs().find(|(n, _)| *n == k).map(|(_, v)| v.map(OsStr::to_owned));
+
+        let mut inside = Command::new("true");
+        inside.current_dir(root.join("src")).env("OPENIDEA_PROJECT_VAR", "call site");
+        host_env(&mut inside);
+        assert_eq!(get(&inside, "PATH"), Some(Some(devshell.into())));
+        assert_eq!(get(&inside, "OPENIDEA_PROJECT_UNSET"), Some(None));
+        assert_eq!(get(&inside, "OPENIDEA_PROJECT_VAR"), Some(Some("call site".into())), "the call site's value wins");
+
+        let mut outside = Command::new("true");
+        outside.current_dir("/openidea-test-process/other");
+        host_env(&mut outside);
+        assert_eq!(get(&outside, "OPENIDEA_PROJECT_VAR"), None);
+        let mut no_dir = Command::new("true");
+        host_env(&mut no_dir);
+        assert_eq!(get(&no_dir, "OPENIDEA_PROJECT_VAR"), None);
+
+        // Spawners that build the environment themselves (PTYs, runs) and `PATH` lookups.
+        assert!(host_env_fixes_in(root).iter().any(|(k, v)| k == "OPENIDEA_PROJECT_VAR" && v.is_some()));
+        assert!(host_vars_in(root).any(|(k, v)| k == "OPENIDEA_PROJECT_VAR" && v == "devshell"));
+        assert_eq!(host_var_os_in(root, "OPENIDEA_PROJECT_VAR"), Some("devshell".into()));
+        assert_eq!(host_var_os("OPENIDEA_PROJECT_VAR"), None);
+        let search = crate::tool_path::search_path_in(root);
+        assert_eq!(std::env::split_paths(&search).next(), Some(devshell.into()));
+        crate::project_env::remove(root);
+        assert!(host_vars_in(root).all(|(k, _)| k != "OPENIDEA_PROJECT_VAR"));
+    }
+
+    fn os_from_bytes(bytes: &[u8]) -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(bytes.to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&bytes.iter().copied().map(u16::from).collect::<Vec<_>>())
+        }
+    }
+
+    #[test]
+    fn spawnable_env_pairs_reject_empty_keys_equals_and_interior_nuls() {
+        let ok_key = OsString::from("PATH");
+        let ok_val = OsString::from("/bin");
+        assert!(is_spawnable_env_pair(&ok_key, &ok_val));
+        assert!(!is_spawnable_env_pair(OsStr::new(""), &ok_val));
+        assert!(!is_spawnable_env_pair(OsStr::new("FOO=BAR"), &ok_val));
+        // A REG_MULTI_SZ value's interior NUL would split the environment block,
+        // leaving a fragment with no `=` (#6806). An empty name is also rejected.
+        assert!(!is_spawnable_env_pair(&os_from_bytes(b""), &os_from_bytes(b"132786")));
+        assert!(!is_spawnable_env_pair(&ok_key, &os_from_bytes(b"1788051509\x00132786")));
+        assert!(!is_spawnable_env_pair(&os_from_bytes(b"132786\x00"), &ok_val));
+        assert!(spawnable_host_vars().all(|(k, v)| is_spawnable_env_pair(&k, &v)));
+        assert!(spawnable_host_vars().any(|(k, _)| k == "PATH" || k == "Path"));
+    }
+
+    #[test]
     fn changes_apply_in_order() {
         let vars = apply_changes(
             env(&[("A", "1"), ("B", "2")]),
@@ -1123,6 +1465,45 @@ mod tests {
         cmd.env("PATH", "/custom");
         prepare(&mut cmd);
         assert_eq!(cmd.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v), Some(OsStr::new("/custom")));
+    }
+
+    #[test]
+    fn unix_uses_the_name_as_is() {
+        assert_eq!(executable_names("kotlinc", false, Some(".BAT")), ["kotlinc"]);
+    }
+
+    #[test]
+    fn windows_appends_pathext_extensions() {
+        assert_eq!(
+            executable_names("kotlinc", true, None),
+            ["kotlinc.com", "kotlinc.exe", "kotlinc.bat", "kotlinc.cmd"]
+        );
+        assert_eq!(executable_names("npx", true, Some(".EXE;.CMD;;")), ["npx.exe", "npx.cmd"]);
+        assert_eq!(executable_names("npx", true, Some("  ")), executable_names("npx", true, None));
+        // Already has an executable extension (any case): only that file.
+        assert_eq!(executable_names("rustc.EXE", true, None), ["rustc.EXE"]);
+        assert_eq!(executable_names("gradlew.bat", true, None), ["gradlew.bat"]);
+        // A dot that is not an executable extension (`clang++`, `python3.12`).
+        assert_eq!(executable_names("python3.12", true, Some(".EXE")), ["python3.12.exe"]);
+    }
+
+    #[test]
+    fn finds_batch_files_and_skips_extensionless_scripts_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // `node_modules/.bin` style: a POSIX script next to its `.cmd` shim.
+        std::fs::write(a.join("tsx"), "#!/bin/sh\n").unwrap();
+        std::fs::write(b.join("tsx.cmd"), "@echo off\n").unwrap();
+        std::fs::write(b.join("kotlinc.bat"), "@echo off\n").unwrap();
+        let search = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(find_executable_in("tsx", &search, true, None), Some(b.join("tsx.cmd")));
+        assert_eq!(find_executable_in("kotlinc", &search, true, None), Some(b.join("kotlinc.bat")));
+        assert_eq!(find_executable_in("tsx", &search, false, None), Some(a.join("tsx")));
+        assert_eq!(find_executable_in("kotlinc", &search, false, None), None);
+        assert_eq!(find_executable_in("nope", &search, true, None), None);
     }
 
     #[test]

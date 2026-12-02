@@ -23,8 +23,14 @@ import {
   type FormatGuardOptions,
 } from "@/platform/formatGuard";
 import { useProject } from "@/platform/project";
-import { CONTRIBUTED_FORMAT, contributedAt, whenSynced, type ContributedFormatter } from "@/editor/api";
-import { docOf, lspRequest, reportLspError } from "./lsp";
+import {
+  CONTRIBUTED_FORMAT,
+  contributedAt,
+  whenSynced,
+  type ContributedFormatter,
+  type DocumentAttachment,
+} from "@/editor/api";
+import { docOf, isUnavailable, lspRequest, reportLspError } from "./lsp";
 import { formatIndentFacet } from "../core/cm/setup";
 import { offsetToPos, textEditsToChanges } from "./positions";
 import { tx, txTemplate } from "@/platform/i18n";
@@ -37,6 +43,8 @@ export interface FormatResult {
   changes: number;
   /** Lines of the result that the changes touched. */
   lines: number;
+  /** No formatter handles the file (no language server, or one that cannot format). */
+  noFormatter?: boolean;
 }
 
 const NOTHING: FormatResult = { applied: false, changes: 0, lines: 0 };
@@ -94,8 +102,41 @@ interface FormatDocumentOptions {
   explicit: boolean;
   selectionOnly?: boolean;
   onSave?: boolean;
-  /** Runs this external formatter whatever the settings select (Reformat with Prettier/oxfmt). */
+  /** Runs this external formatter whatever the settings select (Reformat with Prettier/oxfmt/Biome/dprint). */
   tool?: ExternalFormatter;
+  /** Formats only these ranges, e.g. the text changed since the last commit; an empty list formats nothing. */
+  ranges?: readonly OffsetRange[];
+  /** Runs Ruff's safe lint fixes on the whole document instead of any formatting provider. */
+  safeFix?: boolean;
+}
+
+interface OffsetRange {
+  from: number;
+  to: number;
+}
+
+type Change = { from: number; to: number; insert: string };
+
+/** `changes` inside `range` (some servers answer a range request with whole-file edits). */
+const within = (changes: readonly Change[], range: OffsetRange | null) =>
+  range ? changes.filter((c) => c.from >= range.from && c.to <= range.to) : changes;
+
+/** Sorted, without changes overlapping an earlier one. */
+function disjoint(changes: readonly Change[]): Change[] {
+  const out: Change[] = [];
+  for (const c of [...changes].sort((a, b) => a.from - b.from || a.to - b.to)) {
+    const last = out[out.length - 1];
+    if (!last || c.from >= last.to) out.push(c);
+  }
+  return out;
+}
+
+/** The ranges to format: the given ones, else the selection (when asked for), else the whole file. */
+function targetRanges(state: EditorState, opts: FormatDocumentOptions): readonly (OffsetRange | null)[] {
+  if (opts.safeFix) return [null];
+  if (opts.ranges) return opts.ranges;
+  const sel = state.selection.main;
+  return (opts.selectionOnly ?? true) && !sel.empty ? [{ from: sel.from, to: sel.to }] : [null];
 }
 
 export async function formatDocument(
@@ -107,47 +148,88 @@ export async function formatDocument(
   return result;
 }
 
-async function format(view: EditorView, opts: FormatDocumentOptions): Promise<FormatResult> {
+/** Reformat through the shared document, including the history of any open tab. */
+export function formatAttachedDocument(
+  doc: DocumentAttachment,
+  ranges?: readonly OffsetRange[],
+): Promise<FormatResult> {
+  return format(doc, { explicit: false, selectionOnly: false, ranges });
+}
+
+/** Ruff's safe lint fixes on save, before the file is written and independently of formatting. */
+export async function fixRuffDocument(view: EditorView): Promise<FormatResult> {
+  return format(view, { explicit: false, selectionOnly: false, onSave: true, safeFix: true });
+}
+
+async function format(target: EditorView | DocumentAttachment, opts: FormatDocumentOptions): Promise<FormatResult> {
   const { project, settings } = useProject.getState();
   const guard = formatGuardOptions(settings);
-  const path = docOf(view)?.path;
-  if (path && formatExcluded(path, project?.root ?? null, guard.doNotFormat)) {
-    if (opts.explicit)
+  const view = "context" in target ? null : target;
+  const doc = "context" in target ? target.context() : docOf(target);
+  const path = doc?.path;
+  if (!opts.safeFix && path && formatExcluded(path, project?.root ?? null, guard.doNotFormat)) {
+    if (view && opts.explicit)
       showHint(view, "Formatting is turned off for this file (Code Style › Formatter › Do not format)");
     return NOTHING;
   }
-  const own = contributedAt<ContributedFormatter>(view.state, CONTRIBUTED_FORMAT, 0);
-  if (own && !opts.tool) {
-    if (opts.onSave && !settings?.editor?.formatOnSave) return NOTHING;
-    return applyContributedFormat(view, own, opts, guard);
+  if ("context" in target) {
+    if (target.readOnly) return NOTHING;
+    await target.synced();
   }
-  const doc = docOf(view);
+  const stateBeforeSync = "context" in target ? target.formattingState() : target.state;
+  const own = contributedAt<ContributedFormatter>(stateBeforeSync, CONTRIBUTED_FORMAT, 0);
+  if (own && !opts.tool && !opts.safeFix) {
+    if (stateBeforeSync.readOnly || (opts.onSave && !settings?.editor?.formatOnSave)) return NOTHING;
+    const changes = contributedFormatChanges(stateBeforeSync, own, opts, guard);
+    return applyFormatChanges(target, stateBeforeSync.doc, changes, opts);
+  }
   if (!doc || doc.readOnly) return NOTHING;
   // The server formats the backend's copy: let pending keystrokes reach it first.
-  await whenSynced(view);
-  const state = view.state;
-  const sel = state.selection.main;
-  const useSelection = (opts.selectionOnly ?? true) && !sel.empty;
-  const range = useSelection ? { start: offsetToPos(state.doc, sel.from), end: offsetToPos(state.doc, sel.to) } : null;
+  if (view) await whenSynced(view);
+  const state = view?.state ?? stateBeforeSync;
+  const targets = targetRanges(state, opts);
+  if (!targets.length) return NOTHING;
   const options = formatOptionsOf(state);
-  let edits;
+  const formatted: Change[] = [];
   try {
-    edits = await lspRequest(() =>
-      commands.lspFormat(doc.doc, range, { ...options, onSave: opts.onSave, tool: opts.tool }),
+    // Each range is formatted independently; requests run together and edits are collected in range order.
+    const editsPerTarget = await Promise.all(
+      targets.map((target) => {
+        const range = target && { start: offsetToPos(state.doc, target.from), end: offsetToPos(state.doc, target.to) };
+        return lspRequest(() =>
+          opts.safeFix
+            ? commands.ruffFix(doc.doc)
+            : commands.lspFormat(doc.doc, range, { ...options, onSave: opts.onSave, tool: opts.tool }),
+        );
+      }),
     );
+    for (const [i, target] of targets.entries())
+      formatted.push(...within(textEditsToChanges(state.doc, editsPerTarget[i]!), opts.ranges ? target : null));
   } catch (e) {
     const formatter =
       e instanceof IpcError && e.data?.type === "tool"
         ? {
             prettier: { failed: "Prettier formatting failed", timedOut: "Prettier formatting timed out" },
             oxfmt: { failed: "oxfmt formatting failed", timedOut: "oxfmt formatting timed out" },
-            ruff: { failed: "Ruff formatting failed", timedOut: "Ruff formatting timed out" },
+            biome: { failed: "Biome formatting failed", timedOut: "Biome formatting timed out" },
+            dprint: { failed: "dprint formatting failed", timedOut: "dprint formatting timed out" },
+            ruff: {
+              failed: opts.safeFix ? "Ruff safe fixes failed" : "Ruff formatting failed",
+              timedOut: opts.safeFix ? "Ruff safe fixes timed out" : "Ruff formatting timed out",
+            },
+            black: { failed: "Black formatting failed", timedOut: "Black formatting timed out" },
           }[e.data.tool]
         : undefined;
     if (e instanceof IpcError && e.data?.type === "tool" && formatter) {
       const tool = e.data.tool;
       if (e.kind === "notFound" && e.data.missing) {
-        await executeAction("tools.promptInstall", { name: tool, sticky: !opts.onSave, formatter: true });
+        await executeAction("tools.promptInstall", {
+          name: tool,
+          sticky: !opts.onSave,
+          formatter: !opts.safeFix,
+        });
+        // The formatter is not installed: a batch counts the file as having none.
+        return { ...NOTHING, noFormatter: true };
       } else if (e.kind !== "cancelled") {
         notifications().notify({
           group: "tools",
@@ -162,24 +244,37 @@ async function format(view: EditorView, opts: FormatDocumentOptions): Promise<Fo
         });
       }
     } else reportLspError(view, e, opts.explicit);
+    return isUnavailable(e) ? { ...NOTHING, noFormatter: true } : NOTHING;
+  }
+  const unchanged = "context" in target ? target.contents().eq(state.doc) : target.state.doc === state.doc;
+  if (!unchanged) {
+    if (view && opts.explicit) showHint(view, "The file changed while formatting; try again");
     return NOTHING;
   }
-  if (view.state.doc !== state.doc) {
-    if (opts.explicit) showHint(view, "The file changed while formatting; try again");
-    return NOTHING;
-  }
-  const changes = guardFormatChanges(state.doc.toString(), textEditsToChanges(state.doc, edits), guard);
+  const changes = opts.safeFix
+    ? disjoint(formatted)
+    : guardFormatChanges(state.doc.toString(), disjoint(formatted), guard);
+  return applyFormatChanges(target, state.doc, changes, opts);
+}
+
+function applyFormatChanges(
+  target: EditorView | DocumentAttachment,
+  doc: Text,
+  changes: Change[],
+  opts: FormatDocumentOptions,
+): FormatResult {
   if (!changes.length) {
-    if (opts.explicit) showHint(view, "No lines changed: content is already properly formatted");
+    if (!("context" in target) && opts.explicit)
+      showHint(
+        target,
+        opts.safeFix ? "No safe lint fixes to apply" : "No lines changed: content is already properly formatted",
+      );
     return NOTHING;
   }
-  view.dispatch({
-    changes,
-    userEvent: "format.reformat",
-    annotations: isolateHistory.of("full"),
-    scrollIntoView: false,
-  });
-  return { applied: true, changes: changes.length, lines: formattedLines(state.doc, changes) };
+  const annotations = [isolateHistory.of("full")];
+  if ("context" in target) target.edit(changes, "format.reformat", annotations);
+  else target.dispatch({ changes, userEvent: "format.reformat", annotations, scrollIntoView: false });
+  return { applied: true, changes: changes.length, lines: formattedLines(doc, changes) };
 }
 
 /** Whether `after` has a non-blank line at column 0 where all of `before` was indented. */
@@ -228,34 +323,23 @@ export async function formatLines(view: EditorView, from: number, to: number): P
   return true;
 }
 
-function applyContributedFormat(
-  view: EditorView,
+function contributedFormatChanges(
+  state: EditorState,
   format: ContributedFormatter,
   opts: FormatDocumentOptions,
   guard: FormatGuardOptions,
-): FormatResult {
-  const state = view.state;
-  if (state.readOnly) return NOTHING;
-  const sel = state.selection.main;
-  const useSelection = (opts.selectionOnly ?? true) && !sel.empty;
-  const changes = guardFormatChanges(
+): Change[] {
+  return guardFormatChanges(
     state.doc.toString(),
-    format(state, useSelection ? { from: sel.from, to: sel.to } : null)
-      .filter((c) => state.sliceDoc(c.from, c.to) !== c.insert)
-      .sort((a, b) => a.from - b.from),
+    disjoint(
+      targetRanges(state, opts).flatMap((target) =>
+        within(format(state, target), opts.ranges ? target : null).filter(
+          (c) => state.sliceDoc(c.from, c.to) !== c.insert,
+        ),
+      ),
+    ),
     guard,
   );
-  if (!changes.length) {
-    if (opts.explicit) showHint(view, "No lines changed: content is already properly formatted");
-    return NOTHING;
-  }
-  view.dispatch({
-    changes,
-    userEvent: "format.reformat",
-    annotations: isolateHistory.of("full"),
-    scrollIntoView: false,
-  });
-  return { applied: true, changes: changes.length, lines: formattedLines(state.doc, changes) };
 }
 
 /** The dialog's last choices, as IDEA remembers them. */

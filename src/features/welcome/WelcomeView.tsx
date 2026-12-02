@@ -16,6 +16,7 @@ import { ProjectsPage } from "./ProjectsPage";
 import { loadRecent, useRecent } from "./recent";
 import { cancelReopen, useSession } from "./session";
 import styles from "./Welcome.module.css";
+import { ipcPath } from "@/platform/paths";
 
 export type WelcomePage = "projects" | "customize" | "plugins";
 
@@ -45,7 +46,7 @@ function GearButton() {
         title="Manage"
         aria-haspopup="menu"
         aria-expanded={open}
-        iconSize={16}
+        iconSize={18}
         className={styles.gear}
         onClick={() => setOpen((v) => !v)}
       />
@@ -102,7 +103,7 @@ function useFolderDrop(): boolean {
           setOver(false);
           const { project, lightEdit } = useProject.getState();
           if (p.type === "drop" && p.paths.length && !project && !lightEdit)
-            void executeAction("file.openPaths", p.paths);
+            void executeAction("file.openPaths", p.paths.map(ipcPath));
         })
         .then((u) => {
           if (disposed) u();
@@ -148,7 +149,7 @@ export function WelcomeView() {
   const reopening = useSession((s) => s.reopening);
   // A remote project connecting with no dialog or list row to show it (a new window's).
   const connecting = useRemoteProgress((s) => s.location);
-  const connectDialog = useConnectDialog((s) => s.open);
+  const connectDialog = useConnectDialog((s) => s.open || s.inWindow);
   const listOpening = useRecent((s) => s.opening);
   const opening = useProject((s) => s.opening);
   const Plugins = useSettingsPages((s) => s.pages.get(PLUGINS_PAGE)?.component);

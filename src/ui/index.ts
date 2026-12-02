@@ -8,12 +8,15 @@ export * from "./Input";
 export * from "./Checkbox";
 export * from "./Select";
 export * from "./Tabs";
+export * from "./Toolbar";
 export {
   FILES_DRAG,
   REMOTE_FILES_DRAG,
   dragRequiresAlt,
+  beginDrag,
   dragSession,
   dropZoneAt,
+  isOutsideWindow,
   registerDropTarget,
   setDragRequiresAlt,
   startPointerDrag,
@@ -34,13 +37,13 @@ export { fuzzyMatch, wordMatch } from "./match";
 export { badgeKind } from "./symbolKind";
 export { acquirePopup, isPopupOpen } from "./popupState";
 export * from "./BarButton";
-export { lazyComponent, lazyWhen, prefetchLazyComponents } from "./lazy";
+export { lazyComponent, lazyWhen, prefetchLazyComponents, type LazyComponent } from "./lazy";
 export { Given, T } from "./T";
 export { selectableText, copyMenuFor, copyText } from "./selectableText";
-export { selectReadingPane, useSelectionBoundary } from "./useSelectionBoundary";
+export { selectReadingPane, useSelectionBoundary, useSelectionVisibility } from "./useSelectionBoundary";
 export { lockDragCursor, type DragCursor } from "./dragCursor";
 export { useSanitizedField } from "./useSanitizedField";
+export { useFrozenWhileWindowResizes } from "./useFrozenWhileWindowResizes";
 export * from "./rowSelection";
 export * from "./LogPane";
-export * from "./InlineTag";
 export * from "./Chip";

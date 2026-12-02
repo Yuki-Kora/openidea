@@ -43,8 +43,17 @@ export interface DeploymentServerValid {
   excludedPaths: string[];
 }
 
+/** Servers that Upload to… on the group uploads to, one after another. */
+export interface DeploymentGroupValid {
+  id: string;
+  name: string;
+  /** Server ids, in upload order. */
+  servers: string[];
+}
+
 export interface DeploymentSettingsValid {
   servers: DeploymentServerValid[];
+  groups: DeploymentGroupValid[];
   defaultServer: string;
   autoUpload: AutoUploadValid;
   deleteRemote: boolean;
@@ -52,7 +61,7 @@ export interface DeploymentSettingsValid {
   exclude: string[];
 }
 
-export type RunTargetKindValid = "ssh" | "docker" | "compose";
+export type RunTargetKindValid = "ssh" | "docker" | "compose" | "wsl";
 
 export interface RunTargetValid {
   kind: RunTargetKindValid;
@@ -73,6 +82,8 @@ export interface RunTargetValid {
   ports: string[];
   runOptions: string;
   imageUser: boolean;
+  /** WSL distribution, as `wsl.exe -l -q` lists it. */
+  distro: string;
 }
 
 export interface RemoteSettings {
@@ -106,6 +117,7 @@ export const DEFAULT_DEPLOYMENT_SERVER: DeploymentServerValid = {
 
 export const DEFAULT_DEPLOYMENT: DeploymentSettingsValid = {
   servers: [],
+  groups: [],
   defaultServer: "",
   autoUpload: "never",
   deleteRemote: false,
@@ -131,6 +143,7 @@ export const DEFAULT_RUN_TARGET: RunTargetValid = {
   ports: [],
   runOptions: "",
   imageUser: false,
+  distro: "",
 };
 
 export const DEFAULT_REMOTE: RemoteSettings = {
@@ -206,8 +219,14 @@ export function validateDeployment(raw: unknown): DeploymentSettingsValid {
     mappings: validateMappings(s.mappings),
     excludedPaths: strings(s.excludedPaths, []),
   }));
+  const groups = withIds(o.groups, "group", (g) => ({
+    id: text(g.id, ""),
+    name: text(g.name, ""),
+    servers: strings(g.servers, []),
+  }));
   return {
     servers,
+    groups,
     defaultServer: text(o.defaultServer, d.defaultServer),
     autoUpload: oneOf(o.autoUpload, ["never", "onExplicitSave", "always"] as const, d.autoUpload),
     deleteRemote: bool(o.deleteRemote, d.deleteRemote),
@@ -219,7 +238,7 @@ export function validateDeployment(raw: unknown): DeploymentSettingsValid {
 export function validateRunTargets(raw: unknown): RunTargetValid[] {
   const d = DEFAULT_RUN_TARGET;
   return withIds(raw, "target", (o) => ({
-    kind: oneOf(o.kind, ["ssh", "docker", "compose"] as const, d.kind),
+    kind: oneOf(o.kind, ["ssh", "docker", "compose", "wsl"] as const, d.kind),
     id: text(o.id, ""),
     name: text(o.name, ""),
     sshConfig: text(o.sshConfig, ""),
@@ -236,6 +255,7 @@ export function validateRunTargets(raw: unknown): RunTargetValid[] {
     ports: strings(o.ports, []),
     runOptions: text(o.runOptions, ""),
     imageUser: bool(o.imageUser, d.imageUser),
+    distro: text(o.distro, ""),
   }));
 }
 

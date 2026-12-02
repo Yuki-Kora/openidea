@@ -2,7 +2,11 @@
 //! shell reports its working directory (OSC 7) at every prompt, so links and
 //! new splits resolve against the directory the user `cd`-ed into, and marks
 //! where a command starts and ends (OSC 133 C / D), so the tab shows the
-//! running program's title only while one runs.
+//! running program's title only while one runs. The end mark carries the
+//! command's exit status (`OSC 133;D;<status>`), so a finished long-running
+//! command can be reported as finished or failed. The prompt's end (OSC 133 B)
+//! tells the terminal where the typed command starts, for running recognised
+//! commands with the IDE.
 //!
 //! zsh starts with `ZDOTDIR` pointing at generated startup files that source
 //! the user's own ones first; bash gets an `--init-file` that replays the
@@ -34,11 +38,20 @@ ZDOTDIR=$OPENIDEA_USER_ZDOTDIR
 [[ -f $ZDOTDIR/.zshrc ]] && . $ZDOTDIR/.zshrc
 OPENIDEA_USER_ZDOTDIR=$ZDOTDIR
 ZDOTDIR=$_openidea_dir
-_openidea_osc7() { printf '\e]133;D\a\e]7;file://%s%s\a' "${HOST}" "${PWD}" }
+_openidea_osc7() { printf '\e]133;D;%s\a\e]7;file://%s%s\a\e]133;OpenIDEA;Env;VIRTUAL_ENV=%s\a\e]133;OpenIDEA;Env;CONDA_PREFIX=%s\a\e]133;OpenIDEA;Env;PATH=%s\a' "$?" "${HOST}" "${PWD}" "${VIRTUAL_ENV-}" "${CONDA_PREFIX-}" "${PATH}" }
 _openidea_preexec() { printf '\e]133;C\a' }
 # First, so the command counts as finished before other hooks set the prompt's title.
 precmd_functions=(_openidea_osc7 ${precmd_functions:#_openidea_osc7})
 preexec_functions+=(_openidea_preexec)
+# The line editor starts once the prompt is drawn: the typed command begins here.
+_openidea_prompt_end() { printf '\e]133;B\a' }
+zle -N _openidea_prompt_end
+autoload -Uz add-zle-hook-widget 2>/dev/null && add-zle-hook-widget line-init _openidea_prompt_end
+# Run Highlighted Command empties the line with this key, in emacs and vi modes alike.
+_openidea_clear_line() { BUFFER= }
+zle -N _openidea_clear_line
+for _openidea_map in emacs viins vicmd; do bindkey -M $_openidea_map '\e[9999~' _openidea_clear_line; done
+unset _openidea_map
 # Startup files that ran before this one (e.g. /etc/zshrc's
 # HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history) resolved HISTFILE against this
 # generated directory, since OpenIDEA starts zsh as a login shell (-l) and the
@@ -68,7 +81,7 @@ if [ "${OPENIDEA_LOGIN:-}" = 1 ]; then
 else
   [ -f ~/.bashrc ] && . ~/.bashrc
 fi
-__openidea_osc7() { printf '\e]133;D\a\e]7;file://%s%s\a' "${HOSTNAME}" "${PWD}"; }
+__openidea_osc7() { printf '\e]133;D;%s\a\e]7;file://%s%s\a\e]133;OpenIDEA;Env;VIRTUAL_ENV=%s\a\e]133;OpenIDEA;Env;CONDA_PREFIX=%s\a\e]133;OpenIDEA;Env;PATH=%s\a' "$?" "${HOSTNAME}" "${PWD}" "${VIRTUAL_ENV-}" "${CONDA_PREFIX-}" "${PATH}"; }
 case ";${PROMPT_COMMAND:-};" in
   *";__openidea_osc7;"*) ;;
   *) PROMPT_COMMAND="__openidea_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
@@ -78,20 +91,63 @@ case "${PS0:-}" in
   *'133;C'*) ;;
   *) PS0="${PS0:-}\e]133;C\a" ;;
 esac
+# Last in PROMPT_COMMAND, after anything that rebuilds PS1 (starship…): the prompt's end.
+__openidea_prompt_end() {
+  case "$PS1" in
+    *'133;B'*) ;;
+    *) PS1="${PS1}\[\e]133;B\a\]" ;;
+  esac
+}
+# Drop trailing ";" and spaces first: "a; ;b" is a syntax error in PROMPT_COMMAND.
+__openidea_pc="${PROMPT_COMMAND:-}"
+while :; do
+  case "$__openidea_pc" in
+    *\;|*[[:space:]]) __openidea_pc="${__openidea_pc%?}" ;;
+    *) break ;;
+  esac
+done
+PROMPT_COMMAND="${__openidea_pc:+$__openidea_pc;}__openidea_prompt_end"
+unset __openidea_pc
+# Run Highlighted Command empties the line with this key, in emacs and vi modes alike.
+if [ -n "${BLE_VERSION-}" ]; then
+  # ble.sh decodes CSI sequences itself, so a readline bind of this one never fires
+  # (and vi_nmap has no kill-whole-line). Map it to F20 and bind that in ble.sh's keymaps.
+  ble-bind --csi '9999~' f20
+  ble-bind -m emacs -f f20 kill-line
+  ble-bind -m vi_imap -f f20 kill-line
+  ble-bind -m vi_nmap -f f20 vi_nmap/kill-current-line
+else
+  for __openidea_map in emacs vi-insert vi-command; do bind -m "$__openidea_map" '"\e[9999~": kill-whole-line'; done
+  unset __openidea_map
+fi
 "#;
 
 const FISH_INIT: &str = concat!(
-    r#"function __openidea_osc7 --on-event fish_prompt; printf '\e]133;D\a\e]7;file://%s%s\a' (hostname) $PWD; end; "#,
-    r#"function __openidea_preexec --on-event fish_preexec; printf '\e]133;C\a'; end"#,
+    r#"function __openidea_osc7 --on-event fish_prompt; printf '\e]133;D;%s\a\e]7;file://%s%s\a\e]133;OpenIDEA;Env;VIRTUAL_ENV=%s\a\e]133;OpenIDEA;Env;CONDA_PREFIX=%s\a\e]133;OpenIDEA;Env;PATH=%s\a' "$status" "$hostname" $PWD "$VIRTUAL_ENV" "$CONDA_PREFIX" (string join : $PATH); end; "#,
+    r#"function __openidea_preexec --on-event fish_preexec; printf '\e]133;C\a'; end; "#,
+    r#"if functions -q fish_prompt; functions -c fish_prompt __openidea_fish_prompt; "#,
+    r#"function fish_prompt; __openidea_fish_prompt; printf '\e]133;B\a'; end; end; "#,
+    r#"bind \e\[9999\~ 'commandline ""' 2>/dev/null; bind -M insert \e\[9999\~ 'commandline ""' 2>/dev/null"#,
 );
 
 const POWERSHELL_INIT: &str = r#"$openideaClearHost = (Get-Command Clear-Host).ScriptBlock; $openideaClearHandler = { & $openideaClearHost @args; [Console]::Write([char]27 + ']133;OpenIDEA;ClearScrollback' + [char]7) }.GetNewClosure(); Set-Item Function:global:Clear-Host -Value $openideaClearHandler"#;
 
-/// Directory holding the generated startup files (written on demand).
+/// Directory holding the generated startup files (written on demand). Keyed by the scripts'
+/// content as well as the version, so builds with different scripts (a dev build next to a
+/// release, two checkouts on one machine) never rewrite each other's files under a starting shell.
 fn scripts_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("openidea-shell-integration-{}", env!("CARGO_PKG_VERSION")))
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (ZSHENV, ZPROFILE, ZSHRC, ZLOGIN, BASHRC).hash(&mut hasher);
+    std::env::temp_dir().join(format!(
+        "openidea-shell-integration-{}-{:016x}",
+        env!("CARGO_PKG_VERSION"),
+        hasher.finish()
+    ))
 }
 
+/// Writes through a temporary file and a rename, so a shell (or another process doing the
+/// same) never reads a half-written script.
 fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
     if std::fs::read_to_string(path).is_ok_and(|c| c == content) {
         return Ok(());
@@ -99,7 +155,14 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, content)
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Adjusts how `shell` is started so it reports its cwd. `args` are the
@@ -165,6 +228,30 @@ pub(crate) fn apply(shell_name: &str, args: &mut Vec<String>, env: &mut BTreeMap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_end_reports_the_exit_status() {
+        // The D mark carries the shell's exit status (`OSC 133;D;<status>`), so
+        // a finished long-running command can be told from a failed one.
+        // zsh and bash read `$?`, fish `$status`, each at hook entry before any
+        // other command runs.
+        assert!(ZSHRC.contains(r"\e]133;D;%s\a") && ZSHRC.contains("\"$?\""));
+        assert!(BASHRC.contains(r"\e]133;D;%s\a") && BASHRC.contains("\"$?\""));
+        assert!(FISH_INIT.contains(r"\e]133;D;%s\a") && FISH_INIT.contains("\"$status\""));
+    }
+
+    #[test]
+    fn prompt_end_is_marked() {
+        // OSC 133 B after the prompt: where the typed command starts (run in real shells in lib.rs).
+        assert!(ZSHRC.contains(r"printf '\e]133;B\a'") && ZSHRC.contains("add-zle-hook-widget line-init"));
+        assert!(BASHRC.contains(r#"PS1="${PS1}\[\e]133;B\a\]""#));
+        assert!(FISH_INIT.contains(r"__openidea_fish_prompt; printf '\e]133;B\a'"));
+        // The Python environment and the line-clearing key, in every shell.
+        for script in [ZSHRC, BASHRC, FISH_INIT] {
+            assert!(script.contains(r"\e]133;OpenIDEA;Env;VIRTUAL_ENV=%s\a\e]133;OpenIDEA;Env;CONDA_PREFIX=%s\a"));
+            assert!(script.contains("9999"));
+        }
+    }
 
     #[test]
     fn powershell_clear_integration_only_changes_plain_windows_starts() {

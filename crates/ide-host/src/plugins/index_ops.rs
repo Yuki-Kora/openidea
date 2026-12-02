@@ -1,4 +1,6 @@
 use super::PluginHost;
+use crate::ops::blocking;
+use ide_command::command;
 use ide_core::{IdeError, IdeResult};
 use ide_plugin::Invocation;
 use std::{path::PathBuf, sync::Arc};
@@ -7,32 +9,56 @@ pub struct NavigationFiles {
     pub paths: Vec<ide_core::IpcPath>,
     pub indexing: bool,
     pub extensions: Vec<String>,
+    /// In-scope files matching `extensions`; `paths` holds the first
+    /// `MAX_NAVIGATION_FILES` of them.
+    pub total: u32,
+    pub truncated: bool,
 }
 
-/// File discovery is separate from clicking: the UI schedules small background
-/// batches after initial index completion and updates only changed files later.
+/// Discovery offers at most this many files; larger projects get navigation
+/// on the first ones instead of none.
+const MAX_NAVIGATION_FILES: usize = 20_000;
+
+/// The first `limit` files `in_scope` accepts, and how many it accepts in all.
+fn first_in_scope(files: Vec<PathBuf>, in_scope: impl Fn(&PathBuf) -> bool, limit: usize) -> (Vec<PathBuf>, usize) {
+    let mut files: Vec<_> = files.into_iter().filter(in_scope).collect();
+    let total = files.len();
+    files.truncate(limit);
+    (files, total)
+}
+
+#[command(trust = trusted)]
 pub async fn plugin_navigation_files(
     host: &crate::Host,
-    plugins: Arc<PluginHost>,
+    plugins: &Arc<PluginHost>,
     window: &str,
 ) -> IdeResult<NavigationFiles> {
+    // File discovery is separate from clicking: the UI schedules small background
+    // batches after initial index completion and updates only changed files later.
+    let plugins = plugins.clone();
     let project = host.project(window)?;
     blocking(move || {
         let extensions = plugins.navigation_extensions(&project.root);
         if extensions.is_empty() {
-            return Ok(NavigationFiles { paths: vec![], indexing: false, extensions: vec![] });
+            return Ok(NavigationFiles {
+                paths: vec![],
+                indexing: false,
+                extensions: vec![],
+                total: 0,
+                truncated: false,
+            });
         }
         let indexing = project.index.status().indexing;
-        let files = project.index.files_with_extensions(&extensions, 20_001);
-        if files.len() > 20_000 {
-            return Err(IdeError::unavailable("plugin navigation supports up to 20,000 matching files"));
-        }
+        let files = project.index.files_with_extensions(&extensions, usize::MAX);
         // A project window group's members are project scope: their files are
         // in the group's index (the group root holds none of them).
         let members = crate::project::workspace_member_roots(&project.root);
         let in_scope = |p: &PathBuf| p.starts_with(&project.root) || members.iter().any(|m| p.starts_with(m));
+        let (files, total) = first_in_scope(files, in_scope, MAX_NAVIGATION_FILES);
         Ok(NavigationFiles {
-            paths: files.into_iter().filter(in_scope).map(Into::into).collect(),
+            truncated: total > files.len(),
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            paths: files.into_iter().map(Into::into).collect(),
             indexing,
             extensions,
         })
@@ -40,9 +66,10 @@ pub async fn plugin_navigation_files(
     .await
 }
 
+#[command(trust = trusted)]
 pub fn plugin_navigation_invalidate(
     host: &crate::Host,
-    plugins: Arc<PluginHost>,
+    plugins: &Arc<PluginHost>,
     window: &str,
     paths: Option<Vec<PathBuf>>,
 ) -> IdeResult<()> {
@@ -51,9 +78,10 @@ pub fn plugin_navigation_invalidate(
     Ok(())
 }
 
+#[command(trust = trusted)]
 pub async fn plugin_navigation_index(
     host: &crate::Host,
-    plugins: Arc<PluginHost>,
+    plugins: &Arc<PluginHost>,
     window: &str,
     paths: Vec<PathBuf>,
     request: ide_core::RequestId,
@@ -61,6 +89,7 @@ pub async fn plugin_navigation_index(
     if paths.len() > 16 {
         return Err(IdeError::invalid("navigation batches are limited to 16 files"));
     }
+    let plugins = plugins.clone();
     let project = host.project(window)?;
     let cancel = host.begin_project_request(window, request);
     let client = window.to_owned();
@@ -140,24 +169,28 @@ pub async fn plugin_navigation_index(
     result
 }
 
-/// The HTTP routes `plugin_id` reports for this window's project.
+#[command(trust = trusted)]
 pub async fn plugin_endpoints(
     host: &crate::Host,
-    plugins: Arc<PluginHost>,
+    plugins: &Arc<PluginHost>,
     window: &str,
     plugin_id: String,
 ) -> IdeResult<Vec<crate::plugins::endpoints::PluginEndpoint>> {
+    // The HTTP routes `plugin_id` reports for this window's project.
+    let plugins = plugins.clone();
     let project = host.project(window)?;
     blocking(move || Ok(plugins.endpoints(&plugin_id, &project.root)?.as_ref().clone())).await
 }
 
+#[command(trust = trusted)]
 pub async fn plugin_navigation_goto(
     host: &crate::Host,
-    plugins: Arc<PluginHost>,
+    plugins: &Arc<PluginHost>,
     window: &str,
     doc: ide_core::DocId,
     pos: ide_core::Pos,
 ) -> IdeResult<Option<crate::plugins::navigation::NavigationResult>> {
+    let plugins = plugins.clone();
     let project = host.project(window)?;
     let client = window.to_owned();
     blocking(move || {
@@ -169,15 +202,17 @@ pub async fn plugin_navigation_goto(
     .await
 }
 
+#[command(trust = trusted)]
 pub async fn plugin_navigation_markers(
     host: &crate::Host,
-    plugins: Arc<PluginHost>,
+    plugins: &Arc<PluginHost>,
     window: &str,
     paths: Vec<PathBuf>,
 ) -> IdeResult<Vec<crate::plugins::navigation::FileMarkers>> {
     if paths.len() > 64 {
         return Err(IdeError::invalid("marker batches are limited to 64 files"));
     }
+    let plugins = plugins.clone();
     let project = host.project(window)?;
     let client = window.to_owned();
     blocking(move || {
@@ -188,6 +223,28 @@ pub async fn plugin_navigation_markers(
     .await
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> IdeResult<T> + Send + 'static) -> IdeResult<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| IdeError::internal(e.to_string()))?
+ide_command::domain!(
+    plugins_index_ops:
+    plugin_endpoints,
+    plugin_navigation_files,
+    plugin_navigation_goto,
+    plugin_navigation_index,
+    plugin_navigation_invalidate,
+    plugin_navigation_markers,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_keeps_the_first_in_scope_files_and_counts_them_all() {
+        let files: Vec<PathBuf> = (0..7).map(|i| PathBuf::from(format!("/p/{}/f{i}.xml", i % 2))).collect();
+        let (kept, total) = first_in_scope(files, |p| p.starts_with("/p/0"), 3);
+        // Out-of-scope files neither take a slot nor count toward the total.
+        assert_eq!(total, 4);
+        assert_eq!(kept, ["/p/0/f0.xml", "/p/0/f2.xml", "/p/0/f4.xml"].map(PathBuf::from));
+        let (kept, total) = first_in_scope(kept, |_| true, 20_000);
+        assert_eq!((kept.len(), total), (3, 3));
+    }
 }

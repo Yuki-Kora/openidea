@@ -24,6 +24,16 @@ pub enum DockerEndpoint {
     Tcp { host: String, tls_cert_dir: Option<String> },
     /// A named `docker context`.
     Context { name: String },
+    /// A daemon on the host of an SSH configuration (Settings › Tools › SSH Configurations),
+    /// reached with the IDE's own SSH client and its saved credentials. The host resolves it to
+    /// a local [`DockerEndpoint::Tcp`] tunnel before running docker; unresolved, the CLI is
+    /// pointed at an address it rejects rather than at another daemon.
+    Ssh { config: String },
+}
+
+/// What an unresolved [`DockerEndpoint::Ssh`] gives the CLI: an error, never a fallback daemon.
+fn unresolved_ssh(config: &str) -> String {
+    format!("ssh-configuration://{}", config.trim())
 }
 
 impl DockerEndpoint {
@@ -55,6 +65,7 @@ impl DockerEndpoint {
                 args
             }
             Self::Context { name } => vec!["--context".into(), name.trim().to_owned()],
+            Self::Ssh { config } => vec!["--host".into(), unresolved_ssh(config)],
         }
     }
 
@@ -101,6 +112,11 @@ impl DockerEndpoint {
                 set("DOCKER_HOST", String::new());
                 set("DOCKER_TLS_VERIFY", String::new());
             }
+            Self::Ssh { config } => {
+                set("DOCKER_HOST", unresolved_ssh(config));
+                set("DOCKER_CONTEXT", String::new());
+                set("DOCKER_TLS_VERIFY", String::new());
+            }
         }
         env
     }
@@ -111,8 +127,13 @@ impl DockerEndpoint {
             Self::Socket { path } => path.trim().is_empty(),
             Self::Tcp { host, .. } => host.trim().is_empty(),
             Self::Context { name } => name.trim().is_empty() || name.trim().starts_with('-'),
+            Self::Ssh { config } => config.trim().is_empty(),
         };
-        if empty { Err(IdeError::invalid("the Docker connection needs a socket, host or context")) } else { Ok(()) }
+        if empty {
+            Err(IdeError::invalid("the Docker connection needs a socket, host, context or SSH configuration"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -122,6 +143,9 @@ pub struct DockerConnection {
     pub id: String,
     pub name: String,
     pub endpoint: DockerEndpoint,
+    /// Whether the user explicitly disconnected this connection in Services.
+    #[serde(default)]
+    pub disconnected: bool,
 }
 
 /// A registry to log in to (Docker Hub, GHCR, a private one). The password is stored separately.
@@ -326,6 +350,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unresolved_ssh_endpoint_never_falls_back_to_another_daemon() {
+        let ssh = DockerEndpoint::Ssh { config: "box".into() };
+        assert_eq!(ssh.global_args(), ["--host", "ssh-configuration://box"]);
+        let env = ssh.env_vars();
+        assert_eq!((env["DOCKER_HOST"].as_str(), env["DOCKER_CONTEXT"].as_str()), ("ssh-configuration://box", ""));
+        assert!(ssh.validate().is_ok());
+        assert!(DockerEndpoint::Ssh { config: " ".into() }.validate().is_err());
+        assert!(!crate::endpoint_is_local(&ssh).unwrap());
+    }
+
+    #[test]
     fn endpoint_args() {
         assert!(DockerEndpoint::Default.global_args().is_empty());
         assert_eq!(
@@ -382,6 +417,7 @@ mod tests {
                 id: "c1".into(),
                 name: "Build box".into(),
                 endpoint: DockerEndpoint::Tcp { host: "build:2376".into(), tls_cert_dir: None },
+                disconnected: true,
             }],
             registries: vec![DockerRegistry {
                 id: "r1".into(),
@@ -404,11 +440,33 @@ mod tests {
     }
 
     #[test]
+    fn connection_intent_defaults_to_connected_and_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"connections":[{"id":"box","name":"Box","endpoint":{"kind":"ssh","config":"build"}}]}"#,
+        )
+        .unwrap();
+        let mut settings = load_settings(dir);
+        assert!(!settings.connections[0].disconnected);
+        for disconnected in [true, false] {
+            settings.connections[0].disconnected = disconnected;
+            save_settings(dir, &settings).unwrap();
+            assert_eq!(load_settings(dir), settings);
+        }
+    }
+
+    #[test]
     fn load_drops_the_injected_default_connection() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let injected =
-            || DockerConnection { id: "default".into(), name: "Docker".into(), endpoint: DockerEndpoint::Default };
+        let injected = || DockerConnection {
+            id: "default".into(),
+            name: "Docker".into(),
+            endpoint: DockerEndpoint::Default,
+            disconnected: false,
+        };
         let registry =
             DockerRegistry { id: "r1".into(), name: "GHCR".into(), address: "ghcr.io".into(), username: "me".into() };
         // Saved untouched by an older version (e.g. along with a registry): dropped on load.

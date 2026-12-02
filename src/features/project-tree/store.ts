@@ -4,13 +4,21 @@
  * Kept outside React so actions (keyboard, Find Action, context menu) share it.
  */
 import { create } from "zustand";
-import type { UnityProjectInfo } from "@/bindings";
+import type { UnrealProjectInfo, UnityProjectInfo } from "@/bindings";
 import { call } from "@/platform/ipc";
 import { commands, type FileEntry, type OutlineItem } from "@/bindings";
 import { withDocument } from "@/editor/lsp/files";
 import { IpcError } from "@/platform/ipc";
 import { libraryEntryPaths } from "@/platform/virtualDocs";
+import { isIgnoredName } from "@/platform/ignoredNames";
+import { tx, txPart } from "@/platform/i18n";
+import { notifications } from "@/workbench/contributions";
+import { editorPrefs } from "@/platform/editorSettings";
+import { validateProjectStructure } from "@/platform/languageSettings";
+import { useProject } from "@/platform/project";
+import { isConfiguredLibraryDirectory } from "./addLibrary";
 import { ipcPath } from "@/platform/paths";
+import { projectLocation } from "@/platform/remote";
 import {
   DEFAULT_TREE_OPTIONS,
   GROUP_PREFIX,
@@ -29,21 +37,23 @@ import {
   mergeListing,
   planRefresh,
   visibleEntries,
+  visibleInfo,
   unityPathVisible,
+  unrealPathVisible,
   type Placeholder,
   type ProjectNode,
   type TreeModel,
   type TreeOptions,
 } from "./model";
 import { projectFs } from "./fs";
-import { PROJECT_TYPES, type ProjectType } from "./projectType";
+import { PROJECT_TYPES, type ProjectType } from "@/ui/projectType";
 import {
   projectViewRoots,
   useProjectViewRoots,
   type ProjectViewLead,
   type ProjectViewRootContribution,
 } from "@/workbench/contributions";
-import { ancestorsWithin, isSameOrInside, nameOf, type PackageKind } from "./paths";
+import { ancestorsWithin, insideAnyOf, isInside, isSameOrInside, nameOf, type PackageKind } from "./paths";
 
 export interface ViewOptions extends TreeOptions {
   /** Select the active editor's file in the tree (IDEA: Always Select Opened File). */
@@ -54,12 +64,16 @@ export interface ViewOptions extends TreeOptions {
   singleClickOpen: boolean;
   /** Single click on a folder row expands / collapses it. */
   singleClickExpand: boolean;
-  /** Single click shows files in the preview tab (IDEA's "Enable Preview Tab"). */
-  previewTab: boolean;
   /** Show a file's declarations as expandable rows below it. */
   showMembers: boolean;
   /** Show the location of each project root beside its name. */
   showRootPaths: boolean;
+  /** Show each file's size and modification date beside its name. */
+  showFileDetails: boolean;
+  /** List Scratches and Consoles below the project in the Project pane. */
+  showScratches: boolean;
+  /** Rows wider than the pane scroll sideways; off clips long names (VS Code's horizontal scrolling). */
+  horizontalScroll: boolean;
 }
 
 export const DEFAULT_VIEW_OPTIONS: ViewOptions = {
@@ -68,23 +82,35 @@ export const DEFAULT_VIEW_OPTIONS: ViewOptions = {
   autoscrollToSource: false,
   singleClickOpen: false,
   singleClickExpand: false,
-  // IDEA's "Enable Preview Tab" is off by default.
-  previewTab: false,
   showMembers: false,
   showRootPaths: true,
+  showFileDetails: false,
+  showScratches: true,
+  horizontalScroll: true,
 };
 
 function storedOptions(): ViewOptions {
   const options = { ...DEFAULT_VIEW_OPTIONS, ...readJson<Partial<ViewOptions>>(OPTIONS_KEY) };
+  // Former view-only switch, now the editor's preview tab setting (`previewTabEnabled`).
+  delete (options as { previewTab?: unknown }).previewTab;
   if (!["name", "type", "modified"].includes(options.sortBy)) options.sortBy = "name";
   return options;
 }
 
 /** IDEA's Project view panes ("Project ▾" in the tool window header). */
-export type ViewMode = "unity" | "project" | "projectFiles" | "openFiles" | "changedFiles" | "scratches";
+export type ViewMode =
+  | "unity"
+  | "unreal"
+  | "project"
+  | "projectFiles"
+  | "openFiles"
+  | "changedFiles"
+  | "scratches"
+  | "scope";
 
 export const VIEW_MODES: ReadonlyArray<[ViewMode, string]> = [
   ["unity", "Unity"],
+  ["unreal", "Unreal"],
   ["project", "Project"],
   ["projectFiles", "Project Files"],
   ["openFiles", "Open Files"],
@@ -93,7 +119,7 @@ export const VIEW_MODES: ReadonlyArray<[ViewMode, string]> = [
 ];
 
 /** Modes listing just some files (expanded as they appear). */
-export const isFilteredMode = (mode: ViewMode) => mode === "openFiles" || mode === "changedFiles";
+export const isFilteredMode = (mode: ViewMode) => mode === "openFiles" || mode === "changedFiles" || mode === "scope";
 
 export type Editing =
   | { kind: "new"; parent: string; nodeKind: "file" | "dir"; pkg?: PackageKind }
@@ -110,6 +136,7 @@ export interface Clipboard {
 
 interface ProjectTreeState {
   unity: UnityProjectInfo | null;
+  unreal: UnrealProjectInfo | null;
   root: string | null;
   name: string;
   members: readonly string[] | null;
@@ -122,7 +149,8 @@ interface ProjectTreeState {
   editing: Editing | null;
   clipboard: Clipboard | null;
   /** A path to select (and scroll to) once its row is visible. */
-  revealRequest: { path: string; focus: boolean; seq: number } | null;
+  /** `explain`: say which view option hides the path when only an ancestor can be selected. */
+  revealRequest: { path: string; focus: boolean; seq: number; explain?: boolean } | null;
   /** Folder key highlighted as drop target. */
   dropTarget: string | null;
   mode: ViewMode;
@@ -130,12 +158,21 @@ interface ProjectTreeState {
   openFiles: readonly string[];
   /** Files with VCS changes (All Changed Files mode). */
   changedFiles: readonly string[];
+  /** The user scope a "scope" pane shows (Settings › Scopes), by name. */
+  scope: string | null;
+  /** The files of `scope`. */
+  scopeFiles: readonly string[];
   /** Loaded document outlines per file path, for the "Show Members" rows (empty for unsupported files). */
   outlines: ReadonlyMap<string, readonly OutlineItem[]>;
+  /** Project/workspace roots whose directory cannot currently be read (unmounted volume, etc.). */
+  unavailableRoots: ReadonlySet<string>;
 }
+
+const EMPTY_UNAVAILABLE: ReadonlySet<string> = new Set();
 
 const OPTIONS_KEY = "openidea.projectTree.options";
 const MODE_KEY = "openidea.projectTree.mode";
+const SCOPE_KEY = "openidea.projectTree.scope";
 const expandedKey = (root: string) => `openidea.projectTree.expanded:${root}`;
 const MAX_PERSISTED = 3000;
 
@@ -158,6 +195,7 @@ function writeJson(key: string, value: unknown) {
 
 export const useProjectTree = create<ProjectTreeState>(() => ({
   unity: null,
+  unreal: null,
   root: null,
   name: "",
   members: null,
@@ -174,11 +212,15 @@ export const useProjectTree = create<ProjectTreeState>(() => ({
   mode: readMode(),
   openFiles: [],
   changedFiles: [],
+  scope: readJson<string>(SCOPE_KEY),
+  scopeFiles: [],
   outlines: new Map(),
+  unavailableRoots: EMPTY_UNAVAILABLE,
 }));
 
 function readMode(): ViewMode {
   const m = readJson<string>(MODE_KEY);
+  if (m === "scope" && readJson<string>(SCOPE_KEY)) return "scope";
   return VIEW_MODES.find(([id]) => id === m)?.[0] ?? "project";
 }
 
@@ -190,6 +232,7 @@ const set = (patch: Partial<ProjectTreeState>) => useProjectTree.setState(patch)
 
 let memo: {
   unity: UnityProjectInfo | null;
+  unreal: UnrealProjectInfo | null;
   root: string | null;
   name: string;
   members: readonly string[] | null;
@@ -206,10 +249,18 @@ let memo: {
 const EMPTY_MODEL: TreeModel = { roots: [], children: new Map(), byKey: new Map(), keyOfPath: new Map() };
 
 const filesOf = (s: ProjectTreeState) =>
-  s.mode === "openFiles" ? s.openFiles : s.mode === "changedFiles" ? s.changedFiles : null;
+  s.mode === "openFiles"
+    ? s.openFiles
+    : s.mode === "changedFiles"
+      ? s.changedFiles
+      : s.mode === "scope"
+        ? s.scopeFiles
+        : null;
 
 function treeOptions(s: ProjectTreeState): TreeOptions {
-  return s.mode === "unity" && s.unity && s.root ? { ...s.options, compact: false, unityRoot: s.root } : s.options;
+  if (s.mode === "unity" && s.unity && s.root) return { ...s.options, compact: false, unityRoot: s.root };
+  if (s.mode === "unreal" && s.unreal && s.root) return { ...s.options, compact: false, unrealRoot: s.root };
+  return s.options;
 }
 
 export function selectModel(s: ProjectTreeState): TreeModel {
@@ -217,6 +268,7 @@ export function selectModel(s: ProjectTreeState): TreeModel {
   if (
     memo &&
     memo.unity === s.unity &&
+    memo.unreal === s.unreal &&
     memo.root === s.root &&
     memo.name === s.name &&
     memo.members === s.members &&
@@ -274,16 +326,32 @@ export function selectModel(s: ProjectTreeState): TreeModel {
         files,
         s.options.foldersFirst,
       );
-    else model = withExtraRoots(project(), contributed, s.listings, options, placeholder);
+    else
+      model = withExtraRoots(
+        project(),
+        s.options.showScratches ? contributed : contributed.filter((r) => r.scope !== "scratches"),
+        s.listings,
+        options,
+        placeholder,
+      );
     if (s.unity && s.mode === "unity" && model.roots[0])
       model.roots[0].detail = s.unity.editorVersion ? `Unity ${s.unity.editorVersion}` : "Unity";
+    if (s.unreal && s.mode === "unreal" && model.roots[0])
+      model.roots[0].detail = s.unreal.engine ? `Unreal ${s.unreal.engine.id}` : "Unreal · engine not found";
+    const configured = validateProjectStructure(useProject.getState().settings?.projectStructure).libraries;
     const libraries = extraFolders(contributed).flatMap((r) =>
-      r.readOnly && r.path !== undefined && isSameOrInside(r.path, s.root!) ? [r.path] : [],
+      r.readOnly &&
+      r.path !== undefined &&
+      isSameOrInside(r.path, s.root!) &&
+      !isConfiguredLibraryDirectory(r.path, s.root!, configured)
+        ? [r.path]
+        : [],
     );
     model = withReadOnlyFolders(model, libraries);
   }
   memo = {
     unity: s.unity,
+    unreal: s.unreal,
     root: s.root,
     name: s.name,
     members: s.members,
@@ -305,8 +373,61 @@ export const currentModel = () => selectModel(get());
 // Lifecycle
 
 let generation = 0;
-const inflight = new Map<string, Promise<void>>();
+interface Expansion {
+  paths: Set<string>;
+  opened: Map<string, string | null>;
+  cancel: () => void;
+}
+let activeExpansion: Expansion | undefined;
+const inflight = new Map<string, { promise: Promise<void>; batch?: ListingBatch; expansion?: Expansion }>();
+type ListingBatch = "reload" | "visible";
+/** Listings read by a batch and not applied yet; `reload` marks folders that were loaded when read. */
+const pending = new Map<
+  string,
+  { entries: readonly FileEntry[]; reload: boolean; batch: ListingBatch; expansion?: Expansion; recovered?: boolean }
+>();
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
+let visibleFlush: number | undefined;
+
+function projectRootsOf(s: Pick<ProjectTreeState, "root" | "members">): readonly string[] {
+  return s.members?.length ? s.members : s.root ? [s.root] : [];
+}
+
+function isProjectRoot(path: string, s: Pick<ProjectTreeState, "root" | "members">): boolean {
+  return projectRootsOf(s).includes(path);
+}
+
+/** Whether `path` is an unavailable root or lies inside one. O(1) fast path when all roots are available. */
+export function isPathUnavailable(path: string, unavailable: ReadonlySet<string>): boolean {
+  if (unavailable.size === 0) return false;
+  for (const root of unavailable) if (isSameOrInside(path, root)) return true;
+  return false;
+}
+
+/** Whether `path` lies inside a currently unavailable project root. */
+export function isUnavailablePath(path: string): boolean {
+  return isPathUnavailable(path, get().unavailableRoots);
+}
+
+function markRootUnavailable(root: string) {
+  const { unavailableRoots } = get();
+  if (unavailableRoots.has(root)) return;
+  const next = new Set(unavailableRoots);
+  next.add(root);
+  set({ unavailableRoots: next });
+}
+
+function clearRootUnavailable(root: string) {
+  const { unavailableRoots } = get();
+  if (!unavailableRoots.has(root)) return;
+  if (unavailableRoots.size === 1) {
+    set({ unavailableRoots: EMPTY_UNAVAILABLE });
+    return;
+  }
+  const next = new Set(unavailableRoots);
+  next.delete(root);
+  set({ unavailableRoots: next });
+}
 
 /** Resets the view for a newly opened project, restoring its expansion state. */
 export function initProjectTree(
@@ -314,17 +435,27 @@ export function initProjectTree(
   name = "",
   members: readonly string[] | null = null,
   unity: UnityProjectInfo | null = null,
+  unreal: UnrealProjectInfo | null = null,
 ) {
+  cancelExpansion();
   generation++;
   inflight.clear();
+  pending.clear();
+  if (visibleFlush !== undefined) cancelAnimationFrame(visibleFlush);
+  visibleFlush = undefined;
   outlineInflight.clear();
   clearTimeout(persistTimer);
   modeExpanded.clear();
   autoExpanded.clear();
   const previous = get();
   const previousMode = previous.mode;
+  const engineMode: ViewMode | null = unreal ? "unreal" : unity ? "unity" : null;
   const mode =
-    unity && previousMode === "project" ? "unity" : !unity && previousMode === "unity" ? "project" : previousMode;
+    engineMode && previousMode === "project"
+      ? engineMode
+      : !engineMode && (previousMode === "unity" || previousMode === "unreal")
+        ? "project"
+        : previousMode;
   // Keep the remaining members' types visible while the workspace is rescanned.
   const projectTypes = new Map<string, ProjectType>();
   if (root === previous.root && members) {
@@ -335,6 +466,7 @@ export function initProjectTree(
   }
   set({
     unity,
+    unreal,
     mode,
     root,
     name,
@@ -349,6 +481,7 @@ export function initProjectTree(
     revealRequest: null,
     dropTarget: null,
     outlines: new Map(),
+    unavailableRoots: EMPTY_UNAVAILABLE,
   });
 }
 
@@ -369,18 +502,22 @@ function initialExpanded(root: string | null, mode: ViewMode, members = get().me
   // The tree as the user left it, like IDEA: a collapsed project root stays collapsed, and
   // nodes outside it (content roots, contributed roots) stay open.
   // Keys of nodes that no longer exist are inert. Only a first open expands the roots.
-  const persisted = mode === "project" || mode === "unity" ? readJson<string[]>(expandedKey(root)) : null;
+  const scope = projectLocation(root) ?? root;
+  const persisted =
+    mode === "project" || mode === "unity" || mode === "unreal"
+      ? (readJson<string[]>(expandedKey(scope)) ?? (scope !== root ? readJson<string[]>(expandedKey(root)) : null))
+      : null;
   if (persisted) return new Set(persisted);
   return new Set(members ?? [root]);
 }
 
 function persistExpanded() {
-  if (get().mode !== "project" && get().mode !== "unity") return;
+  if (get().mode !== "project" && get().mode !== "unity" && get().mode !== "unreal") return;
   clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
     const { root, expanded, mode } = get();
-    if (root && (mode === "project" || mode === "unity"))
-      writeJson(expandedKey(root), [...expanded].slice(0, MAX_PERSISTED));
+    if (root && (mode === "project" || mode === "unity" || mode === "unreal"))
+      writeJson(expandedKey(projectLocation(root) ?? root), [...expanded].slice(0, MAX_PERSISTED));
   }, 300);
 }
 
@@ -388,7 +525,9 @@ function persistExpanded() {
 export function setViewMode(mode: ViewMode) {
   const s = get();
   if (mode === "unity" && !s.unity) return;
+  if (mode === "unreal" && !s.unreal) return;
   if (s.mode === mode) return;
+  cancelExpansion();
   modeExpanded.set(s.mode, s.expanded);
   autoExpanded.clear();
   writeJson(MODE_KEY, mode);
@@ -420,12 +559,32 @@ export function setOpenFiles(paths: readonly string[]) {
   if (prev.length !== paths.length || prev.some((p, i) => p !== paths[i])) set({ openFiles: [...paths] });
 }
 
+/** Shows the user scope `name` as a pane of the Project view (IDEA's scope views). */
+export function setScopeView(name: string) {
+  const s = get();
+  if (s.mode === "scope" && s.scope === name) return;
+  writeJson(SCOPE_KEY, name);
+  if (s.mode === "scope") {
+    autoExpanded.clear();
+    set({ scope: name, scopeFiles: [], expanded: new Set(), selected: new Set(), lead: null, editing: null });
+    return;
+  }
+  set({ scope: name, scopeFiles: [] });
+  setViewMode("scope");
+}
+
+export function setScopeFiles(paths: readonly string[]) {
+  const prev = get().scopeFiles;
+  if (prev.length !== paths.length || prev.some((p, i) => p !== paths[i])) set({ scopeFiles: [...paths] });
+}
+
 export function setChangedFiles(paths: readonly string[]) {
   const prev = get().changedFiles;
   if (prev.length !== paths.length || prev.some((p, i) => p !== paths[i])) set({ changedFiles: [...paths] });
 }
 
 export function setExpanded(expanded: ReadonlySet<string>) {
+  cancelExpansion();
   set({ expanded });
   persistExpanded();
 }
@@ -459,6 +618,22 @@ export function setViewOption<K extends keyof ViewOptions>(key: K, value: ViewOp
   writeJson(OPTIONS_KEY, options);
 }
 
+/** Single click shows files in the preview tab: IDEA's "Enable Preview Tab" is the editor's own setting. */
+export const previewTabEnabled = () => editorPrefs().tabs.previewTab;
+
+export async function setPreviewTabEnabled(on: boolean): Promise<void> {
+  try {
+    const settings = await call(commands.settingsSet("global", "editor.tabs.previewTab", JSON.stringify(on)));
+    useProject.setState({ settings });
+  } catch (e) {
+    notifications().notify({
+      level: "error",
+      title: "Cannot change the setting",
+      body: e instanceof Error ? e.message : String(e),
+    });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Loading
 
@@ -469,30 +644,140 @@ function putListing(path: string, entries: readonly FileEntry[]) {
   set({ listings: new Map(listings).set(path, merged) });
 }
 
+/** Folder reads a batch runs at once; a checkout can change thousands of folders. */
+const READ_SLOTS = 8;
+let readsRunning = 0;
+const readQueue: (() => void)[] = [];
+
+async function withReadSlot<T>(read: () => Promise<T>): Promise<T> {
+  if (readsRunning < READ_SLOTS) readsRunning++;
+  else await new Promise<void>((resolve) => readQueue.push(resolve));
+  try {
+    return await read();
+  } finally {
+    const next = readQueue.shift();
+    if (next) next();
+    else readsRunning--;
+  }
+}
+
+function flushPending(batch: ListingBatch) {
+  const { listings, expanded } = get();
+  let next: Map<string, readonly FileEntry[]> | undefined;
+  let recovered: string[] | undefined;
+  for (const [path, result] of pending) {
+    if (result.batch !== batch) continue;
+    pending.delete(path);
+    if (result.expansion && result.expansion !== activeExpansion) continue;
+    // A folder dropped while the batch was reading stays dropped.
+    if (result.reload && !listings.has(path)) continue;
+    const merged = mergeListing(listings.get(path), result.entries);
+    if (merged !== listings.get(path)) (next ??= new Map(listings)).set(path, merged);
+    if (result.recovered) (recovered ??= []).push(path);
+  }
+  let opened: Set<string> | undefined;
+  if (batch === "visible" && activeExpansion) {
+    for (const [key, path] of activeExpansion.opened) {
+      if (!expanded.has(key) && (path === null || (next ?? listings).has(path)))
+        (opened ??= new Set(expanded)).add(key);
+    }
+    activeExpansion.opened.clear();
+  }
+  if (next || opened) set({ listings: next ?? listings, expanded: opened ?? expanded });
+  if (opened) persistExpanded();
+  if (recovered) for (const root of recovered) void reloadLoadedUnder(root);
+}
+
+function scheduleVisibleListings() {
+  visibleFlush ??= requestAnimationFrame(flushVisibleListings);
+}
+
+function flushVisibleListings() {
+  if (visibleFlush === undefined) return;
+  cancelAnimationFrame(visibleFlush);
+  visibleFlush = undefined;
+  flushPending("visible");
+}
+
 /** Loads (or reloads) one folder. Concurrent calls for the same folder share a request. */
 export function loadDir(path: string, force = false): Promise<void> {
-  const { root, listings } = get();
+  return load(path, force);
+}
+
+/** Loads the expanded folders currently waiting for their children. */
+export function loadVisibleDirs(paths: readonly string[]) {
+  const batch = paths.length > 1 ? "visible" : undefined;
+  for (const path of paths) if (!activeExpansion?.paths.has(path)) void load(path, false, batch);
+}
+
+function load(path: string, force: boolean, batch?: ListingBatch, expansion?: Expansion): Promise<void> {
+  const s = get();
+  const { root, listings, unavailableRoots } = s;
   if (!root || isGroupKey(path)) return Promise.resolve();
+  if (!force && unavailableRoots.size > 0 && !isProjectRoot(path, s) && isPathUnavailable(path, unavailableRoots))
+    return Promise.resolve();
   if (!force && listings.has(path)) return Promise.resolve();
-  const running = inflight.get(path);
-  if (running) return running;
   const gen = generation;
-  const p = (async () => {
+  const running = inflight.get(path);
+  if (running) {
+    if (running.expansion) {
+      running.expansion = expansion;
+      running.batch = batch;
+    }
+    if (batch) return running.promise;
+    return running.promise.then(() => {
+      if (gen === generation && pending.get(path)?.batch === "visible") flushVisibleListings();
+    });
+  }
+  const buffered = pending.get(path);
+  if (!force && buffered && (!buffered.expansion || buffered.expansion === activeExpansion)) {
+    if (batch) return Promise.resolve();
+    if (buffered.batch === "visible") {
+      buffered.expansion = undefined;
+      flushVisibleListings();
+      return Promise.resolve();
+    }
+  }
+  const reload = listings.has(path);
+  const request = { promise: Promise.resolve(), batch, expansion };
+  const isCurrent = () => gen === generation && (!request.expansion || request.expansion === activeExpansion);
+  request.promise = (async () => {
     try {
-      const entries = await projectFs(root).readDir(path);
-      if (gen !== generation) return;
-      putListing(path, entries);
+      const read = () => (isCurrent() ? projectFs(root).readDir(path) : Promise.resolve(null));
+      const entries = await (batch === "reload" || expansion ? withReadSlot(read) : read());
+      if (!entries || !isCurrent()) return;
+      const recovered = get().unavailableRoots.has(path);
+      if (recovered) clearRootUnavailable(path);
+      if (request.batch) {
+        pending.set(path, { entries, reload, batch: request.batch, expansion: request.expansion, recovered });
+        // Restoring many expanded folders yields several replies in one frame
+        if (request.batch === "visible") scheduleVisibleListings();
+      } else {
+        pending.delete(path);
+        putListing(path, entries);
+        if (recovered) void reloadLoadedUnder(path);
+      }
       // Compact Middle Packages needs to look one level down a single-folder chain.
       const s = get();
-      if (treeOptions(s).compact) {
+      if (!request.expansion && treeOptions(s).compact) {
         const visible = visibleEntries(entries, treeOptions(s));
         const only = visible.length === 1 ? visible[0]! : null;
-        if (only && isDirEntry(only) && !only.ignored && !s.listings.has(only.path)) void loadDir(only.path);
+        if (only && isRecursiveFolder(only) && !s.listings.has(only.path) && !activeExpansion?.paths.has(only.path)) {
+          const next = load(only.path, false, request.batch);
+          if (request.batch === "reload") await next;
+        }
       }
     } catch (e) {
-      if (gen !== generation) return;
+      if (!isCurrent()) return;
+      pending.delete(path);
       const s = get();
       if (e instanceof IpcError && (e.kind === "notFound" || e.kind === "invalidInput")) {
+        if (isProjectRoot(path, s)) {
+          markRootUnavailable(path);
+          if (!s.listings.has(path)) set({ listings: new Map(s.listings).set(path, []) });
+          return;
+        }
+        if (isPathUnavailable(path, s.unavailableRoots)) return;
         const listings = new Map(s.listings);
         dropListings(listings, [path]);
         const expanded = new Set([...s.expanded].filter((k) => !isSameOrInside(pathOfKey(k), path) || k === s.root));
@@ -506,8 +791,33 @@ export function loadDir(path: string, force = false): Promise<void> {
       if (gen === generation) inflight.delete(path);
     }
   })();
-  inflight.set(path, p);
-  return p;
+  inflight.set(path, request);
+  return request.promise;
+}
+
+function isRecursiveFolder(entry: FileEntry): boolean {
+  return entry.kind === "dir" && !entry.ignored && !entry.excluded;
+}
+
+/** Re-reads `paths` as one batch: project roots first so unavailable roots protect cached children, then readable subfolders. */
+async function reloadDirs(paths: readonly string[]) {
+  if (!paths.length) return;
+  const gen = generation;
+  const projectRoots = projectRootsOf(get());
+  const roots: string[] = [];
+  const children: string[] = [];
+  for (const p of paths) {
+    if (projectRoots.includes(p)) roots.push(p);
+    else children.push(p);
+  }
+  if (roots.length) {
+    await Promise.all(roots.map((p) => load(p, true, "reload")));
+    if (gen !== generation) return;
+  }
+  const unavailable = get().unavailableRoots;
+  const readable = unavailable.size > 0 ? children.filter((p) => !isPathUnavailable(p, unavailable)) : children;
+  if (readable.length) await Promise.all(readable.map((p) => load(p, true, "reload")));
+  if (gen === generation) flushPending("reload");
 }
 
 /** Applies a backend `fsChanged` event: reloads affected loaded folders only. */
@@ -517,13 +827,60 @@ export async function applyFsChange(event: {
   removed: string[];
   ignoreRules?: string[];
 }) {
+  flushVisibleListings();
   const s = get();
   if (!s.root) return;
   const plan = planRefresh(event, new Set(s.listings.keys()));
-  if (plan.drop.length) {
+  let drop = plan.drop;
+  let reload = plan.reload;
+  let removedEvents = event.removed;
+  let savedDropped: Map<string, readonly FileEntry[]> | undefined;
+  let prevSelected: ReadonlySet<string> | undefined;
+  let prevLead: string | null | undefined;
+
+  if (s.unavailableRoots.size > 0 || plan.drop.length > 0) {
+    let recheck: Set<string> | undefined;
+    if (s.unavailableRoots.size > 0) {
+      for (const r of s.unavailableRoots) {
+        if (event.created.some((p) => isSameOrInside(p, r)) || event.modified.some((p) => isSameOrInside(p, r))) {
+          (recheck ??= new Set()).add(r);
+          if (!reload.includes(r)) reload = reload === plan.reload ? [...reload, r] : (reload.push(r), reload);
+        }
+      }
+    }
+    if (plan.drop.length > 0) {
+      const dropSet = new Set(plan.drop);
+      let nextUnavailable: Set<string> | undefined;
+      for (const r of projectRootsOf(s)) {
+        if (dropSet.has(r) && !s.unavailableRoots.has(r)) {
+          (nextUnavailable ??= new Set(s.unavailableRoots)).add(r);
+        }
+      }
+      if (nextUnavailable) set({ unavailableRoots: nextUnavailable });
+    }
+    const unavailable = get().unavailableRoots;
+    if (unavailable.size > 0) {
+      drop = plan.drop.filter((p) => !isPathUnavailable(p, unavailable));
+      reload = reload.filter((p) => recheck?.has(p) || !isPathUnavailable(p, unavailable));
+      removedEvents = event.removed.filter((p) => !isPathUnavailable(p, unavailable));
+    }
+    const roots = projectRootsOf(s);
+    if (drop.length > 0 && reload.some((p) => roots.includes(p) && !unavailable.has(p))) {
+      savedDropped = new Map();
+      for (const k of drop) {
+        const entries = s.listings.get(k);
+        if (entries) savedDropped.set(k, entries);
+      }
+      prevSelected = s.selected;
+      prevLead = s.lead;
+    }
+  }
+
+  if (drop.length) {
     const listings = new Map(s.listings);
-    dropListings(listings, plan.drop);
-    const gone = (k: string) => plan.drop.some((d) => isSameOrInside(pathOfKey(k), d));
+    dropListings(listings, drop);
+    const dropped = insideAnyOf(drop);
+    const gone = (k: string) => dropped(pathOfKey(k));
     const selected = [...s.selected].filter((k) => !gone(k));
     set({
       listings,
@@ -532,9 +889,9 @@ export async function applyFsChange(event: {
     });
   }
   // Removed files: drop them from the selection too.
-  if (event.removed.length) {
+  if (removedEvents.length) {
     const cur = get();
-    const removed = new Set(event.removed);
+    const removed = new Set(removedEvents);
     const isRemoved = (k: string) => removed.has(pathOfKey(k));
     if ([...cur.selected].some(isRemoved)) {
       set({
@@ -543,32 +900,105 @@ export async function applyFsChange(event: {
       });
     }
   }
-  await Promise.all(plan.reload.map((p) => loadDir(p, true)));
+  await reloadDirs(reload);
+  const nowUnavailable = get().unavailableRoots;
+  if (savedDropped && savedDropped.size > 0 && nowUnavailable.size > 0) {
+    const cur = get();
+    let restored: Map<string, readonly FileEntry[]> | undefined;
+    for (const [k, entries] of savedDropped) {
+      if (isPathUnavailable(k, nowUnavailable) && !cur.listings.has(k)) {
+        (restored ??= new Map(cur.listings)).set(k, entries);
+      }
+    }
+    let restoredSelected: Set<string> | undefined;
+    if (prevSelected) {
+      for (const k of prevSelected) {
+        if (!cur.selected.has(k) && isPathUnavailable(pathOfKey(k), nowUnavailable)) {
+          (restoredSelected ??= new Set(cur.selected)).add(k);
+        }
+      }
+    }
+    const restoredLead =
+      !cur.lead && prevLead && isPathUnavailable(pathOfKey(prevLead), nowUnavailable) ? prevLead : cur.lead;
+    if (restored || restoredSelected || restoredLead !== cur.lead) {
+      set({
+        ...(restored && { listings: restored }),
+        ...(restoredSelected && { selected: restoredSelected }),
+        ...(restoredLead !== cur.lead && { lead: restoredLead }),
+      });
+    }
+  }
   // Member rows go stale when the file changes on disk: drop and refetch.
   if (event.modified.length) dropOutlines(event.modified);
-  if (event.removed.length) {
+  const outlineRemoved =
+    nowUnavailable.size > 0 ? removedEvents.filter((p) => !isPathUnavailable(p, nowUnavailable)) : removedEvents;
+  if (outlineRemoved.length) {
     const outlines = new Map(get().outlines);
+    const inRemoved = insideAnyOf(outlineRemoved);
     let changed = false;
-    for (const p of event.removed)
-      for (const key of [...outlines.keys()])
-        if (isSameOrInside(key, p)) {
-          outlines.delete(key);
-          changed = true;
-        }
+    for (const key of [...outlines.keys()])
+      if (inRemoved(key)) {
+        outlines.delete(key);
+        changed = true;
+      }
     if (changed) set({ outlines });
   }
 }
 
+async function reloadLoadedUnder(root: string) {
+  flushVisibleListings();
+  const { listings } = get();
+  const children = [...listings.keys()].filter((p) => p !== root && isInside(p, root));
+  if (children.length) await reloadDirs(children);
+}
+
+/** Re-reads any currently unavailable roots so a reconnected volume recovers cleanly. */
+export async function reloadUnavailableRoots() {
+  flushVisibleListings();
+  const roots = [...get().unavailableRoots];
+  if (roots.length) await reloadDirs(roots);
+}
+
 /** Re-reads the folders among `dirs` the tree has loaded; the rest stay unread. */
 export async function reloadLoadedDirs(dirs: readonly string[]) {
+  flushVisibleListings();
+  const { listings, unavailableRoots } = get();
+  const targets = new Set<string>();
+  for (const p of dirs) {
+    if (listings.has(p) && (unavailableRoots.has(p) || !isPathUnavailable(p, unavailableRoots))) {
+      targets.add(p);
+    }
+    if (unavailableRoots.size > 0) {
+      for (const r of unavailableRoots) {
+        if (isSameOrInside(p, r) && listings.has(r)) targets.add(r);
+      }
+    }
+  }
+  await reloadDirs([...targets]);
+}
+
+/**
+ * Re-reads the loaded folders inside archives (`<archive>!…`): a build tool sync may have replaced
+ * a library jar in place (a SNAPSHOT installed again), which no file watcher reports.
+ */
+export async function reloadArchiveDirs() {
+  flushVisibleListings();
   const { listings } = get();
-  await Promise.all(dirs.filter((p) => listings.has(p)).map((p) => loadDir(p, true)));
+  const inArchive = (p: string) => p.endsWith("!") || p.includes("!/") || p.includes("!\\");
+  await reloadDirs([...listings.keys()].filter(inArchive));
 }
 
 /** Re-reads every loaded folder (View › Reload from Disk). */
 export async function reloadAll() {
-  const { listings } = get();
-  await Promise.all([...listings.keys()].map((p) => loadDir(p, true)));
+  flushVisibleListings();
+  const { listings, unavailableRoots } = get();
+  if (unavailableRoots.size === 0) {
+    await reloadDirs([...listings.keys()]);
+    return;
+  }
+  await reloadDirs(
+    [...listings.keys()].filter((p) => unavailableRoots.has(p) || !isPathUnavailable(p, unavailableRoots)),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -581,6 +1011,7 @@ const outlineInflight = new Map<string, { promise: Promise<void> }>();
  * support, binary, …) cache an empty list so the chevron collapses away.
  */
 export function loadOutline(path: string, force = false): Promise<void> {
+  if (isUnavailablePath(path)) return Promise.resolve();
   const { outlines } = get();
   if (!force && outlines.has(path)) return Promise.resolve();
   const running = outlineInflight.get(path);
@@ -624,11 +1055,9 @@ export function dropOutlines(paths: readonly string[]) {
 
 let revealSeq = 0;
 
-/** Expands the ancestors of `path` and selects it once visible. */
-export function revealPath(requested: string, focus = false) {
-  const { expanded } = get();
+function resolveRevealTarget(requested: string): { path: string; root: string } | null {
   const project = get().root;
-  if (!project) return false;
+  if (!project) return null;
   // Registered archive roots by their `/`-separated form, which candidate paths use.
   const archiveRoots = new Map(
     extraFolders(projectViewRoots(useProjectViewRoots.getState().roots)).flatMap((r) =>
@@ -643,12 +1072,26 @@ export function revealPath(requested: string, focus = false) {
   };
   // Library documents (`jdt://`, `jar:` URIs) are shown as entries of their archive under External Libraries.
   const path = [requested, ...libraryEntryPaths(requested, archives)].find((p) => rootOf(p) !== null);
-  if (!path) return false;
-  const root = rootOf(path)!;
+  return path ? { path, root: rootOf(path)! } : null;
+}
+
+/** Whether `requested` lies inside any root the Project tree can show. */
+export function canRevealInProjectTree(requested: string): boolean {
+  return resolveRevealTarget(requested) !== null;
+}
+
+/** Expands the ancestors of `path` (and `path` itself when `expand` is true) and selects it once visible. */
+export function revealPath(requested: string, focus = false, explain = false, expand = false) {
+  const resolved = resolveRevealTarget(requested);
+  if (!resolved) return false;
+  const { path, root } = resolved;
+  const { expanded } = get();
+  const project = get().root!;
   // Library folders sit below group nodes (External Libraries › SDK), keyed in their own namespace.
   const model = currentModel();
   const rootKey = root === project ? root : (model.keyOfPath.get(root) ?? root);
-  const folders = ancestorsWithin(root, path);
+  const baseFolders = ancestorsWithin(root, path);
+  const folders = expand && !baseFolders.includes(path) ? [...baseFolders, path] : baseFolders;
   const ancestors = [...groupAncestors(model, rootKey), ...folders.map((a) => keyLike(rootKey, a))];
   const next = new Set(expanded);
   let changed = false;
@@ -658,7 +1101,7 @@ export function revealPath(requested: string, focus = false) {
       changed = true;
     }
   if (changed) setExpanded(next);
-  set({ revealRequest: { path, focus, seq: ++revealSeq } });
+  set({ revealRequest: { path, focus, seq: ++revealSeq, ...(explain ? { explain } : {}) } });
   for (const a of folders) void loadDir(a);
   return true;
 }
@@ -680,29 +1123,45 @@ export function extraRootOf(path: string): string | null {
   return null;
 }
 
-/** Whether the current pane can show `path` (Select In switches to "Project" otherwise). */
-export function modeShows(path: string): boolean {
-  const { mode, root } = get();
-  if (!root) return false;
+const inScratches = (path: string) =>
+  projectViewRoots(useProjectViewRoots.getState().roots).some(
+    (r) => r.scope === "scratches" && r.path !== undefined && isSameOrInside(path, r.path),
+  );
+
+/** A scratch the Project pane leaves out (Show Scratches and Consoles off); ones inside the project stay. */
+const hiddenScratch = (path: string, { options, root }: ProjectTreeState) =>
+  !options.showScratches && inScratches(path) && memberRootOf(path) === null && !isSameOrInside(path, root!);
+
+/** Whether a pane can show `path`. */
+export function modeShows(path: string, mode = get().mode): boolean {
+  const state = get();
+  if (!state.root) return false;
   switch (mode) {
     case "unity":
-      return unityPathVisible(path, treeOptions(get()));
+      return !!state.unity && unityPathVisible(path, treeOptions({ ...state, mode })) && !hiddenScratch(path, state);
+    case "unreal":
+      return !!state.unreal && unrealPathVisible(path, treeOptions({ ...state, mode })) && !hiddenScratch(path, state);
     case "project":
-      return true;
+      return !hiddenScratch(path, state);
     case "projectFiles":
-      return memberRootOf(path) !== null || (!get().members && isSameOrInside(path, root));
+      return memberRootOf(path) !== null || (!state.members && isSameOrInside(path, state.root));
     case "scratches":
-      return projectViewRoots(useProjectViewRoots.getState().roots).some(
-        (r) => r.scope === "scratches" && r.path !== undefined && isSameOrInside(path, r.path),
-      );
-    default:
-      return currentModel().keyOfPath.has(path);
+      return inScratches(path);
+    default: {
+      if (mode === state.mode) return currentModel().keyOfPath.has(path);
+      const pane = { ...state, mode };
+      const files = filesOf(pane);
+      if (files?.includes(path)) return true;
+      // Only a folder that contains a listed file needs a tree lookup.
+      return !!files?.some((file) => isInside(file, path)) && selectModel(pane).keyOfPath.has(path);
+    }
   }
 }
 
-/** Whether `path` lies in read-only library sources. */
+/** Whether `path` lies in read-only library sources or an unavailable root. */
 export function isReadOnlyPath(path: string): boolean {
   if (isGroupKey(path) || isLibKey(path)) return true;
+  if (isPathUnavailable(path, get().unavailableRoots)) return true;
   return extraFolders(projectViewRoots(useProjectViewRoots.getState().roots)).some(
     (r) => r.readOnly && r.path !== undefined && isSameOrInside(path, r.path),
   );
@@ -722,6 +1181,45 @@ function groupAncestors(model: TreeModel, key: string): string[] {
     out.unshift(parent);
     child = parent;
   }
+}
+
+/**
+ * The view option that hides `path` below its shown ancestor `shown`: a hidden name
+ * (Show Hidden Files) or an excluded entry (Show Excluded Files). Null when no option does.
+ */
+export function hidingOption(path: string, shown: string): "showHidden" | "showExcluded" | null {
+  const { listings, options } = get();
+  if (!isSameOrInside(path, shown) || path === shown) return null;
+  let dir = shown;
+  for (const name of path.slice(shown.length + 1).split("/")) {
+    if (isIgnoredName(name)) return options.showHidden ? null : "showHidden";
+    if (listings.get(dir)?.find((e) => e.name === name)?.excluded) return options.showExcluded ? null : "showExcluded";
+    dir = `${dir}/${name}`;
+  }
+  return null;
+}
+
+const OPTION_TITLES = { showHidden: "Show Hidden Files", showExcluded: "Show Excluded Files" } as const;
+
+/** Select Opened File reached only `shown`: say which option hides `path`, offering to turn it on. */
+export function explainHiddenPath(path: string, shown: string) {
+  const option = hidingOption(path, shown);
+  if (!option) return;
+  const title = OPTION_TITLES[option];
+  notifications().notify({
+    level: "info",
+    key: "project.hiddenPath",
+    title: tx`${nameOf(path)} is hidden because ${txPart(title)} is off`,
+    actions: [
+      {
+        label: tx(title),
+        run: () => {
+          setViewOption(option, true);
+          revealPath(path, true);
+        },
+      },
+    ],
+  });
 }
 
 export function clearRevealRequest(seq: number) {
@@ -749,6 +1247,7 @@ export async function expandAll(from?: string, limit = 400) {
       continue;
     }
     const path = pathOfKey(dir);
+    // oxlint-disable-next-line no-await-in-loop -- breadth-first walk loads one folder at a time; generation is checked before enqueuing children
     await loadDir(path);
     if (gen !== generation) return;
     const s = get();
@@ -758,9 +1257,95 @@ export async function expandAll(from?: string, limit = 400) {
   setExpanded(toExpand);
 }
 
+export function hasVisibleSelection(state = get()): boolean {
+  if (!state.selected.size) return false;
+  const { visible } = visibleInfo(selectModel(state), state.expanded);
+  for (const key of state.selected) if (visible.has(key)) return true;
+  return false;
+}
+
+/** Opens the selected subtrees as their directory listings become available. */
+export function expandSelected(): Promise<void> {
+  const { expanded, mode, selected } = get();
+  const model = currentModel();
+  const { visible } = visibleInfo(model, expanded);
+  const roots = [...selected].filter((key) => visible.has(key) && isExpandableFolder(model.byKey.get(key)));
+  if (!roots.length) return Promise.resolve();
+  cancelExpansion();
+
+  if (isFilteredMode(mode)) {
+    const keys = new Set(roots);
+    for (const key of keys) for (const child of model.children.get(key) ?? []) if (child.dir) keys.add(child.key);
+    setExpanded(new Set([...expanded, ...keys]));
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    const expansion: Expansion = { paths: new Set(), opened: new Map(), cancel: resolve };
+    activeExpansion = expansion;
+    const queue: string[] = [];
+    const visited = new Set<string>();
+    let cursor = 0;
+    let running = 0;
+
+    const enqueue = (key: string) => {
+      if (visited.has(key)) return;
+      visited.add(key);
+      queue.push(key);
+      if (!isGroupKey(key)) expansion.paths.add(pathOfKey(key));
+    };
+
+    const visit = async (key: string) => {
+      if (isGroupKey(key)) {
+        for (const child of model.children.get(key) ?? []) if (isExpandableFolder(child)) enqueue(child.key);
+        expansion.opened.set(key, null);
+      } else {
+        const path = pathOfKey(key);
+        await load(path, false, "visible", expansion);
+        if (activeExpansion !== expansion) return;
+        const state = get();
+        const entries = pending.get(path)?.entries ?? state.listings.get(path);
+        if (!entries) return;
+        for (const child of visibleEntries(entries, treeOptions(state)))
+          if (isRecursiveFolder(child)) enqueue(keyLike(key, child.path));
+        expansion.opened.set(key, path);
+      }
+      scheduleVisibleListings();
+    };
+
+    const pump = () => {
+      if (activeExpansion !== expansion) return;
+      while (running < READ_SLOTS && cursor < queue.length) {
+        running++;
+        void visit(queue[cursor++]!).finally(() => {
+          running--;
+          pump();
+        });
+      }
+      if (running) return;
+      flushVisibleListings();
+      if (activeExpansion === expansion) activeExpansion = undefined;
+      resolve();
+    };
+
+    for (const key of roots) enqueue(key);
+    pump();
+  });
+}
+
+function isExpandableFolder(node: ProjectNode | undefined): boolean {
+  return !!node?.dir && !node.placeholder && !node.ignored && !node.excluded && !node.symlink;
+}
+
+function cancelExpansion() {
+  const expansion = activeExpansion;
+  if (!expansion) return;
+  activeExpansion = undefined;
+  expansion.cancel();
+}
+
 export function collapseAll() {
-  const { root, mode } = get();
-  if (root) setExpanded(new Set(mode === "project" || mode === "projectFiles" ? [root] : []));
+  if (get().root) setExpanded(new Set());
 }
 
 // ---------------------------------------------------------------------------

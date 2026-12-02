@@ -32,23 +32,30 @@ function frameLocation(line: string): TestLocation | null {
 
 /**
  * Test events of the init script's messages. Tests are `[class, method]`, named as in the XML reports
- * (`add(int, int)[1]` → `add`); `outcomes` keeps each test's failure or skip until it finishes.
+ * (`add(int, int)` → `add`), and an invocation of a parameterized, repeated or dynamic test is
+ * `[class, method, "[1] a"]` (its `invocation`, the display name); `outcomes` keeps each test's
+ * failure or skip until it finishes.
  */
 function initScriptEvents({ kind, attrs }: ServiceMessage, outcomes: Map<string, "failed" | "skipped">): TestEvent[] {
-  if (!attrs.className || !attrs.name) return [];
+  if (!attrs.className) return [];
+  const printed = (path: string[]): TestEvent[] => {
+    const text = (attrs.out ?? "").replace(/\r?\n$/, "");
+    return text ? text.split(/\r?\n/).map((line) => ({ type: "output", path, line })) : [];
+  };
+  // A class's own output (`@BeforeAll`, `@AfterAll`) belongs to the class.
+  if (!attrs.name) return kind === "testStdOut" || kind === "testStdErr" ? printed([attrs.className]) : [];
   const path = [attrs.className, attrs.name.split("(")[0]!.trim() || attrs.name];
+  if (attrs.invocation) path.push(attrs.invocation);
   const key = path.join("\0");
-  // A parameterized method's invocations share its node: one failure fails the method.
+  // Invocations without a name of their own share the method's node: one failure fails the method.
   const failed = outcomes.get(key) === "failed";
   switch (kind) {
     case "testStarted":
       if (!failed) outcomes.delete(key);
       return [{ type: "start", path }];
     case "testStdOut":
-    case "testStdErr": {
-      const text = (attrs.out ?? "").replace(/\r?\n$/, "");
-      return text ? text.split(/\r?\n/).map((line) => ({ type: "output", path, line })) : [];
-    }
+    case "testStdErr":
+      return printed(path);
     case "testFailed": {
       outcomes.set(key, "failed");
       const lines = (attrs.details || attrs.message || "").split("\n");

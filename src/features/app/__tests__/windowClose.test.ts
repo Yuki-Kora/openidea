@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as ipc from "@/platform/ipc";
 import { useProject } from "@/platform/project";
+import { disableRemote, enableRemote } from "@/platform/remote";
 import * as services from "@/workbench/contributions";
-import { installCloseGuard, type CloseDeps } from "../closeGuard";
+import type { MessageRequest as PromptRequest } from "@/workbench/messages";
+import { installCloseGuard, quitApp, type CloseDeps } from "../closeGuard";
 
 const native = vi.hoisted(() => ({
   close: undefined as ((event: { preventDefault: () => void }) => Promise<void>) | undefined,
+  order: [] as string[],
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getAllWindows: async () => [],
@@ -16,6 +19,9 @@ vi.mock("@tauri-apps/api/window", () => ({
       native.close = callback;
       return () => {};
     },
+    unminimize: async () => void native.order.push("unminimize"),
+    show: async () => void native.order.push("show"),
+    setFocus: async () => void native.order.push("setFocus"),
   }),
 }));
 
@@ -24,17 +30,28 @@ let uninstall: (() => void) | undefined;
 let deps: CloseDeps;
 const forget = vi.fn();
 const keep = vi.fn();
+const flushSession = vi.fn();
 
 beforeEach(() => {
   vi.spyOn(ipc, "isTauri").mockReturnValue(true);
   vi.spyOn(ipc, "onIdeEvent").mockReturnValue(() => {});
-  vi.spyOn(ipc.commands, "windowCloseContext").mockResolvedValue({ quitting: false, windows: 1 });
+  vi.spyOn(ipc.commands, "windowCloseContext").mockResolvedValue({
+    quitting: false,
+    windows: 1,
+    hasDocumentWindows: false,
+    batch: false,
+  });
+  vi.spyOn(ipc.commands, "windowBeginPrompt").mockResolvedValue(true);
+  vi.spyOn(ipc.commands, "windowEndPrompt").mockResolvedValue(undefined);
+  vi.spyOn(ipc.commands, "windowReadyToClose").mockResolvedValue(true);
   vi.spyOn(ipc.commands, "windowGroupCancelClose").mockResolvedValue(undefined);
   vi.spyOn(ipc.commands, "appCancelQuit").mockResolvedValue(undefined);
   vi.spyOn(ipc.commands, "closeProject").mockResolvedValue(undefined);
+  vi.spyOn(ipc.commands, "remoteStopBackend").mockResolvedValue({ status: "ok", data: null });
   vi.spyOn(services, "maybeEditorService").mockReturnValue({
     forgetSavedTabs: forget,
     keepSavedTabs: keep,
+    flushSession,
     dirtyDocumentIds: () => [],
     cancelClose: vi.fn(),
   } as never);
@@ -52,15 +69,16 @@ afterEach(() => {
   uninstall?.();
   uninstall = undefined;
   native.close = undefined;
+  disableRemote();
   useProject.setState(initialProject, true);
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
-async function close(general: Record<string, boolean>, lightEdit = false) {
+async function close(general: Record<string, boolean>, lightEdit = false, welcome = false) {
   useProject.setState({
-    project: lightEdit ? null : { root: "/project", name: "project" },
-    lightEdit,
+    project: welcome || lightEdit ? null : { root: "/project", name: "project" },
+    lightEdit: !welcome && lightEdit,
     settings: { general },
   } as never);
   uninstall = installCloseGuard(deps);
@@ -79,7 +97,12 @@ describe("native window close", () => {
   });
 
   it.each([1, 2])("closes one of %s windows when opted in", async (windows) => {
-    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({ quitting: false, windows });
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: false,
+      windows,
+      hasDocumentWindows: false,
+      batch: false,
+    });
     const prevented = await close({ closeWithoutWelcome: true, closeTabsWithWindow: true });
     expect(prevented).not.toHaveBeenCalled();
     expect(ipc.commands.closeProject).not.toHaveBeenCalled();
@@ -87,11 +110,38 @@ describe("native window close", () => {
   });
 
   it("closes a nonlast window with defaults and keeps its saved tabs", async () => {
-    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({ quitting: false, windows: 2 });
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: false,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: false,
+    });
     const prevented = await close({});
     expect(prevented).not.toHaveBeenCalled();
     expect(ipc.commands.closeProject).not.toHaveBeenCalled();
     expect(forget).not.toHaveBeenCalled();
+  });
+
+  it("closes the Welcome window without the exit prompt when confirm exit is on", async () => {
+    const prevented = await close({ confirmExit: true }, false, true);
+    expect(prevented).not.toHaveBeenCalled();
+    expect(deps.ask).not.toHaveBeenCalled();
+    expect(ipc.commands.windowReadyToClose).toHaveBeenCalledOnce();
+  });
+
+  it("still asks to confirm the exit when the last project window closes instead of showing Welcome", async () => {
+    deps.ask = vi.fn(async () => ({ button: "cancel", checked: false }));
+    const prevented = await close({ confirmExit: true, closeWithoutWelcome: true });
+    expect(prevented).toHaveBeenCalledOnce();
+    expect(deps.ask).toHaveBeenCalledOnce();
+    expect(ipc.commands.closeProject).not.toHaveBeenCalled();
+  });
+
+  it("still asks to confirm the exit when a LightEdit window closes instead of showing Welcome", async () => {
+    deps.ask = vi.fn(async () => ({ button: "cancel", checked: false }));
+    const prevented = await close({ confirmExit: true, closeWithoutWelcome: true }, true);
+    expect(prevented).toHaveBeenCalledOnce();
+    expect(deps.ask).toHaveBeenCalledOnce();
   });
 
   it.each([false, true])("keeps tabs after cancelling unsaved changes (close window=%s)", async (closeWindow) => {
@@ -115,6 +165,28 @@ describe("native window close", () => {
     expect(forget).not.toHaveBeenCalled();
   });
 
+  it("stays open when an untitled buffer's Save As is cancelled", async () => {
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: false,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: false,
+    });
+    vi.mocked(services.maybeEditorService).mockReturnValue({
+      forgetSavedTabs: forget,
+      keepSavedTabs: keep,
+      dirtyDocumentIds: () => [],
+      untitledDirtyDocumentIds: () => ["untitled:1"],
+      cancelClose: vi.fn(),
+    } as never);
+    deps.prepareClose = async () => ({ dirty: 1, discard: vi.fn(), commit: vi.fn(), cancel: vi.fn() });
+    deps.ask = async () => ({ button: "save", checked: false });
+    const prevented = await close({});
+    expect(deps.saveAll).toHaveBeenCalledOnce();
+    expect(prevented).toHaveBeenCalledOnce();
+    expect(ipc.commands.windowGroupCancelClose).toHaveBeenCalled();
+  });
+
   it("restores saved tabs if returning to Welcome fails", async () => {
     vi.mocked(ipc.commands.closeProject).mockRejectedValue(new Error("close failed"));
     const prevented = await close({ closeTabsWithWindow: true });
@@ -122,5 +194,274 @@ describe("native window close", () => {
     expect(forget).toHaveBeenCalledOnce();
     expect(keep).toHaveBeenCalledOnce();
     expect(deps.onSaveFailed).toHaveBeenCalledOnce();
+  });
+
+  it("flushes saved editor tabs and leaves remote processes running when closing a remote window", async () => {
+    enableRemote({
+      target: { kind: "ssh", config: "devbox" },
+      root: "/project",
+      host: "coder@devbox:22",
+      os: "linux",
+      commands: [],
+    });
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: false,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: false,
+    });
+    vi.mocked(deps.ask).mockResolvedValueOnce({ button: "keep", checked: false });
+    const terminate = vi.fn(async () => {});
+    deps.runningProcesses = vi.fn(async () => ["docker compose up"]);
+    deps.terminate = terminate;
+
+    const prevented = await close({});
+    expect(prevented).not.toHaveBeenCalled();
+    expect(deps.runningProcesses).not.toHaveBeenCalled();
+    expect(terminate).not.toHaveBeenCalled();
+    expect(ipc.commands.remoteStopBackend).not.toHaveBeenCalled();
+    expect(flushSession).toHaveBeenCalledOnce();
+  });
+});
+
+// A quit can start outside the window (Dock, logout, another window): its prompts are drawn
+// inside the window, so it has to come forward before asking.
+describe("quitting from outside the window", () => {
+  function recordingDeps(button: string) {
+    const asked: PromptRequest[] = [];
+    const d: CloseDeps = {
+      ...deps,
+      ask: async (r: PromptRequest) => {
+        native.order.push("ask");
+        asked.push(r);
+        return { button, checked: false };
+      },
+    };
+    return { d, asked };
+  }
+
+  beforeEach(() => {
+    native.order = [];
+    vi.spyOn(ipc.commands, "appQuit").mockResolvedValue(undefined);
+  });
+
+  it("raises the window before asking to confirm the quit", async () => {
+    useProject.setState({
+      project: { root: "/project", name: "project" },
+      lightEdit: false,
+      settings: { general: { confirmExit: true } },
+    } as never);
+    const { d, asked } = recordingDeps("exit");
+    await quitApp(d);
+    expect(asked).toHaveLength(1);
+    expect(native.order).toEqual(["unminimize", "show", "setFocus", "ask"]);
+    expect(ipc.commands.appQuit).toHaveBeenCalledOnce();
+  });
+
+  it("does not touch the window when the confirmation is off", async () => {
+    useProject.setState({
+      project: { root: "/project", name: "project" },
+      lightEdit: false,
+      settings: { general: { confirmExit: false } },
+    } as never);
+    const { d } = recordingDeps("exit");
+    await quitApp(d);
+    expect(native.order).toEqual([]);
+    expect(ipc.commands.appQuit).toHaveBeenCalledOnce();
+  });
+
+  it("quits without asking when only the Welcome screen is open", async () => {
+    useProject.setState({
+      project: null,
+      lightEdit: false,
+      settings: { general: { confirmExit: true } },
+    } as never);
+    const { d, asked } = recordingDeps("exit");
+    await quitApp(d);
+    expect(asked).toEqual([]);
+    expect(native.order).toEqual([]);
+    expect(ipc.commands.appQuit).toHaveBeenCalledOnce();
+  });
+
+  it("still asks to confirm the quit from the Welcome screen while project windows are open", async () => {
+    useProject.setState({
+      project: null,
+      lightEdit: false,
+      settings: { general: { confirmExit: true } },
+    } as never);
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValueOnce({
+      quitting: false,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: false,
+    });
+    const { d, asked } = recordingDeps("cancel");
+    await quitApp(d);
+    expect(asked).toHaveLength(1);
+    expect(ipc.commands.appQuit).not.toHaveBeenCalled();
+  });
+
+  it("still asks to confirm the quit from a LightEdit window", async () => {
+    useProject.setState({
+      project: null,
+      lightEdit: true,
+      settings: { general: { confirmExit: true } },
+    } as never);
+    const { d, asked } = recordingDeps("cancel");
+    await quitApp(d);
+    expect(asked).toHaveLength(1);
+    expect(ipc.commands.appQuit).not.toHaveBeenCalled();
+  });
+
+  it("leaves a window with nothing to ask where it is while the app quits", async () => {
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: true,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: true,
+    });
+    deps.runningProcesses = async () => [];
+    const { d, asked } = recordingDeps("cancel");
+    useProject.setState({
+      project: { root: "/project", name: "project" },
+      lightEdit: false,
+      settings: { general: {} },
+    } as never);
+    uninstall = installCloseGuard(d);
+    await vi.waitFor(() => expect(native.close).toBeDefined());
+    await native.close!({ preventDefault: vi.fn() });
+    expect(asked).toEqual([]);
+    expect(native.order).toEqual([]);
+    expect(ipc.commands.windowBeginPrompt).not.toHaveBeenCalled();
+    expect(ipc.commands.windowReadyToClose).toHaveBeenCalledOnce();
+  });
+
+  it("raises each window before the prompts a quit makes it show", async () => {
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: true,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: true,
+    });
+    deps.runningProcesses = async () => ["server.js"];
+    const { d } = recordingDeps("cancel");
+    useProject.setState({
+      project: { root: "/project", name: "project" },
+      lightEdit: false,
+      settings: { general: {} },
+    } as never);
+    uninstall = installCloseGuard(d);
+    await vi.waitFor(() => expect(native.close).toBeDefined());
+    await native.close!({ preventDefault: vi.fn() });
+    expect(native.order.slice(0, 4)).toEqual(["unminimize", "show", "setFocus", "ask"]);
+    expect(ipc.commands.windowBeginPrompt).toHaveBeenCalledOnce();
+    expect(ipc.commands.windowEndPrompt).toHaveBeenCalledOnce();
+    expect(ipc.commands.appCancelQuit).toHaveBeenCalledOnce();
+  });
+
+  it("restores saved tabs and stays open when a peer cancels the batch at the close barrier", async () => {
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: true,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: true,
+    });
+    vi.mocked(ipc.commands.windowReadyToClose).mockResolvedValueOnce(false);
+    const prevented = await close({ closeTabsWithWindow: true });
+    expect(prevented).toHaveBeenCalledOnce();
+    expect(forget).toHaveBeenCalledOnce();
+    expect(keep).toHaveBeenCalledOnce();
+    expect(ipc.commands.appCancelQuit).not.toHaveBeenCalled();
+  });
+
+  it("skips prompting when a peer already cancelled the batch while waiting for the prompt turn", async () => {
+    vi.mocked(ipc.commands.windowCloseContext).mockResolvedValue({
+      quitting: true,
+      windows: 2,
+      hasDocumentWindows: false,
+      batch: true,
+    });
+    vi.mocked(ipc.commands.windowBeginPrompt).mockResolvedValueOnce(false);
+    deps.runningProcesses = async () => ["server.js"];
+    const { d, asked } = recordingDeps("terminate");
+    useProject.setState({
+      project: { root: "/project", name: "project" },
+      lightEdit: false,
+      settings: { general: {} },
+    } as never);
+    uninstall = installCloseGuard(d);
+    await vi.waitFor(() => expect(native.close).toBeDefined());
+    const preventDefault = vi.fn();
+    await native.close!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(asked).toEqual([]);
+    expect(native.order).toEqual([]);
+    expect(ipc.commands.appCancelQuit).not.toHaveBeenCalled();
+  });
+
+  it("prompts for active local agent tasks, supports Close & Auto-Resume, and rolls back if save is cancelled", async () => {
+    const armAutoResume = vi.fn(async () => {});
+    const disableConfirmAgents = vi.fn(async () => {});
+    deps.runningAgentTasks = async () => [{ id: "t1", title: "Refactor auth" }];
+    deps.armAutoResumeAgents = armAutoResume;
+    deps.disableConfirmTerminateAgents = disableConfirmAgents;
+
+    // 1. Choosing Close & Auto-Resume + Don't ask again, then cancelling Unsaved Changes rolls back armAutoResume!
+    const responses = [
+      { button: "resumeOnReopen", checked: true },
+      { button: "cancel", checked: false },
+    ];
+    deps.ask = vi.fn(async () => responses.shift() ?? { button: "cancel", checked: false });
+    deps.prepareClose = async () => ({ dirty: 1, discard: vi.fn(), commit: vi.fn(), cancel: vi.fn() });
+    const prevented1 = await close({ closeWithoutWelcome: true });
+    expect(prevented1).toHaveBeenCalledOnce();
+    expect(disableConfirmAgents).toHaveBeenCalledOnce();
+    expect(armAutoResume).toHaveBeenNthCalledWith(1, ["t1"], true);
+    expect(armAutoResume).toHaveBeenNthCalledWith(2, ["t1"], false);
+
+    // 2. Clean close with Close & Auto-Resume keeps armAutoResume armed.
+    uninstall?.();
+    armAutoResume.mockClear();
+    deps.prepareClose = undefined;
+    deps.ask = vi.fn(async () => ({ button: "resumeOnReopen", checked: false }));
+    const prevented2 = await close({ closeWithoutWelcome: true });
+    expect(prevented2).not.toHaveBeenCalled();
+    expect(armAutoResume).toHaveBeenCalledTimes(1);
+    expect(armAutoResume).toHaveBeenCalledWith(["t1"], true);
+  });
+
+  it("skips the agent pause prompt when keeping a remote backend running, and prompts when stopping it", async () => {
+    enableRemote({
+      target: { kind: "ssh", config: "devbox" },
+      root: "/srv/app",
+      host: "devbox",
+      os: "linux",
+      commands: [],
+    });
+    const runningAgentTasks = vi.fn(async () => [{ id: "r1", title: "Remote build" }]);
+    deps.runningAgentTasks = runningAgentTasks;
+
+    // Keep Backend Running: remote agents continue on the daemon, so no agent pause dialog is shown.
+    deps.ask = vi.fn(async () => ({ button: "keep", checked: false }));
+    await close({ closeWithoutWelcome: true });
+    expect(runningAgentTasks).not.toHaveBeenCalled();
+
+    // Stop Backend: stopping the remote daemon interrupts remote agents, so the agent pause dialog is shown.
+    uninstall?.();
+    const prompts: PromptRequest[] = [];
+    const answers = [
+      { button: "stop", checked: false },
+      { button: "pause", checked: false },
+    ];
+    deps.ask = vi.fn(async (req) => {
+      prompts.push(req);
+      return answers.shift() ?? { button: "cancel", checked: false };
+    });
+    await close({ closeWithoutWelcome: true });
+    expect(runningAgentTasks).toHaveBeenCalledOnce();
+    expect(prompts.map((p) => p.title)).toEqual([
+      "Close Remote Development Window",
+      "Agent Task 'Remote build' Is Running",
+    ]);
   });
 });

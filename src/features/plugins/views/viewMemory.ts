@@ -19,10 +19,14 @@ export async function viewMemory(plugin: string, view: string, slot: unknown, va
       const key = JSON.stringify([plugin, view, slot]);
       const request = value === undefined ? store.get(key) : store.put(value, key);
       let result: string | null = null;
-      request.onsuccess = () => { if (value === undefined && typeof request.result === "string") result = request.result; };
+      request.onsuccess = () => {
+        if (value === undefined && typeof request.result === "string") result = request.result;
+      };
       tx.oncomplete = () => resolve(result);
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error || new Error("storage transaction aborted"));
     });
-  } finally { db.close(); }
+  } finally {
+    db.close();
+  }
 }

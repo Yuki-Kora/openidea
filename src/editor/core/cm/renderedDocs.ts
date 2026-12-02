@@ -51,17 +51,17 @@ import {
   GutterMarker,
   ViewPlugin,
   WidgetType,
-  gutter,
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
 import { gutterIconMarkup } from "@/ui/icons";
-import { emptyGutterSpacer } from "@/editor/api";
+import { iconAreaSource } from "./iconArea";
 import { tx, useI18n } from "@/platform/i18n";
 import { loadMarkdown, markupToHtml } from "@/editor/lsp/markdown";
 import { hasContent, renderDoc, type DocComment, type DocStyle, type RenderedDoc } from "./docRender";
 import { LINE_INSET } from "./lineInset";
+import { SPACE, spaceWidth } from "./spaceWidth";
 
 /** The file's default: render its doc comments or not. */
 export const renderDocComments = Facet.define<boolean, boolean>({
@@ -112,6 +112,10 @@ function adjoins(state: EditorState, from: number, to: number): boolean {
  * block in every language that has them.
  */
 export function docComments(state: EditorState): DocComment[] {
+  // Languages without a CodeMirror grammar (Zig, GDScript…) have no syntax tree to walk.
+  // Find their doc comments from the text instead: a `///` / `//!` run or a `/** */` block
+  // that owns its lines, exactly as the tree walk below would.
+  if (!syntaxTree(state).length) return textDocComments(state);
   const out: DocComment[] = [];
   /** The block comment being assembled, until a node ends it with the closing marker. */
   let open: DocComment | null = null;
@@ -161,6 +165,59 @@ export function docComments(state: EditorState): DocComment[] {
       return false;
     },
   });
+  return out;
+}
+
+/**
+ * Doc comments of a document with no syntax tree, from its lines alone. Zig's `///` and
+ * `//!` and other unparsed languages' doc comments are recognized by the same markers as
+ * the tree walk; `finish` applies the same "owns its line" rule.
+ */
+function textDocComments(state: EditorState): DocComment[] {
+  // Only where the language's own comments use these markers: not plain text, logs or `#` languages.
+  const tokens = state.languageDataAt<{ line?: string; block?: { open: string } }>("commentTokens", 0)[0];
+  const lineDocs = tokens?.line === "//";
+  const blockDocs = tokens?.block?.open === "/*";
+  if (!lineDocs && !blockDocs) return [];
+  const out: DocComment[] = [];
+  const ws = (text: string) => /^[ \t]*/.exec(text)![0].length;
+  const finish = (comment: DocComment) => {
+    comment.text = state.doc.sliceString(comment.from, comment.to);
+    out.push(comment);
+  };
+  let open: DocComment | null = null;
+  for (let n = 1; n <= state.doc.lines; n++) {
+    const line = state.doc.line(n);
+    const indent = ws(line.text);
+    const text = line.text.slice(indent);
+    if (open) {
+      open.to = line.to;
+      if (text.trimEnd().endsWith("*/")) {
+        finish(open);
+        open = null;
+      }
+      continue;
+    }
+    const from = line.from + indent;
+    if (blockDocs && blockDocAt(text)) {
+      const comment: DocComment = { from, to: line.to, style: "block", text: "" };
+      if (text.length > 3 && text.trimEnd().endsWith("*/")) finish(comment);
+      else open = comment;
+      continue;
+    }
+    if (!lineDocs || !lineDocAt(text)) continue;
+    const previous = out.at(-1);
+    if (
+      previous?.style === "line" &&
+      state.doc.lineAt(previous.to).number === n - 1 &&
+      adjoins(state, previous.to, from)
+    ) {
+      previous.to = line.to;
+      previous.text = state.doc.sliceString(previous.from, line.to);
+      continue;
+    }
+    finish({ from, to: line.to, style: "line", text: "" });
+  }
   return out;
 }
 
@@ -264,9 +321,9 @@ class DocWidget extends WidgetType {
     const titles = doc.sections.map(sectionTitle);
     const dom = document.createElement("div");
     dom.className = "cm-openidea-renderedDoc";
-    // In the code's character width, which `docMetrics` keeps current: the DOM stays
-    // right through a font size change or zoom, which does not draw the widget again.
-    const left = `(${this.indent} * var(--openidea-doc-char, 1ch) + ${LINE_INSET}px)`;
+    // In columns of the code's font (`spaceWidth`): the DOM stays right through a font
+    // size change or zoom, which does not draw the widget again.
+    const left = `(${this.indent} * ${SPACE} + ${LINE_INSET}px)`;
     dom.style.marginLeft = `calc${left}`;
     // The content is as wide as its longest line; the comment wraps at the visible width instead.
     dom.style.maxWidth = `calc(var(--openidea-doc-width, 100%) - ${left} - ${DOC_RIGHT_GAP}px)`;
@@ -357,18 +414,6 @@ class ToggleMarker extends GutterMarker {
 function toggleMarker(rendered: boolean): ToggleMarker {
   return new ToggleMarker(rendered, tx("Toggle Rendered View"));
 }
-
-/** Reserves the toggles' width. Not a `ToggleMarker`: the spacer is in the DOM, hidden, and must not read as a button. */
-class ToggleSpacer extends GutterMarker {
-  override toDOM(): Node {
-    const el = document.createElement("span");
-    el.style.display = "inline-block";
-    el.style.width = "14px";
-    return el;
-  }
-}
-
-const toggleSpacer = new ToggleSpacer();
 
 /** A doc comment, with where its first line starts and its last line ends, and whether it is rendered now. */
 type PlacedComment = DocComment & { line: number; end: number; rendered: boolean };
@@ -658,8 +703,8 @@ const docsField = StateField.define<DocsView>({
   provide: (f) => EditorView.decorations.from(f, (v) => v.decorations),
 });
 
-const toggleGutter = gutter({
-  class: "cm-openidea-docToggles",
+const toggleSource = iconAreaSource.of({
+  order: 90,
   // Comments left as source: their first line is a text line, which reads these markers.
   // Asked again on every update, so the icon follows the mouse.
   markers: (view) => sourceToggle(view.state),
@@ -674,24 +719,21 @@ const toggleGutter = gutter({
   lineMarkerChange: (update) =>
     update.startState.field(hovered) !== update.state.field(hovered) ||
     update.transactions.some((tr) => tr.effects.some((e) => e.is(relabel))),
-  // A file without doc comments gets no column at all; one with them keeps its column
-  // while the icon comes and goes, so the text does not shift.
-  initialSpacer: (view) => (placedComments(view.state).length ? toggleSpacer : emptyGutterSpacer),
-  updateSpacer: (_spacer, update) => (placedComments(update.state).length ? toggleSpacer : emptyGutterSpacer),
-  domEventHandlers: {
-    mousedown(view, block, event) {
-      const target = event.target instanceof Element ? event.target.closest(".cm-openidea-docToggle") : null;
-      if ((event as MouseEvent).button !== 0 || !target) return false;
-      // A file that renders none may not have been scanned since its last edit: the flip
-      // must land on where its comment starts now.
-      const comment = active(view.state)
-        ? commentOverlapping(view.state, block.from, block.to)
-        : (placeComments(view.state).find((c) => block.from <= c.to && block.to >= c.line)?.from ?? null);
-      if (comment === null) return false;
-      event.preventDefault();
-      view.dispatch({ effects: toggleRenderedView.of(comment) });
-      return true;
-    },
+  // A file with doc comments keeps an icon's width while the icon comes and goes, so the
+  // text does not shift; it shares the icon area with the run and inheritance icons.
+  reserve: (state) => placedComments(state).length > 0,
+  mousedown(view, block, event) {
+    const target = event.target instanceof Element ? event.target.closest(".cm-openidea-docToggle") : null;
+    if (event.button !== 0 || !target) return false;
+    // A file that renders none may not have been scanned since its last edit: the flip
+    // must land on where its comment starts now.
+    const comment = active(view.state)
+      ? commentOverlapping(view.state, block.from, block.to)
+      : (placeComments(view.state).find((c) => block.from <= c.to && block.to >= c.line)?.from ?? null);
+    if (comment === null) return false;
+    event.preventDefault();
+    view.dispatch({ effects: toggleRenderedView.of(comment) });
+    return true;
   },
 });
 
@@ -786,12 +828,10 @@ export function toggleRenderedViewAtCaret(view: EditorView): boolean {
 const DOC_RIGHT_GAP = 24;
 
 /**
- * Publishes on the content the visible width of the text area, `--openidea-doc-width`,
- * and the code's character width, `--openidea-doc-char`. A block widget is as wide as
- * the content, which without soft wraps is as wide as the longest line, so a rendered
- * comment needs the first to wrap where the reader can see, as IDEA's does; it indents
- * by the second, which a font size change or zoom changes. Horizontal scrolling leaves
- * both unchanged.
+ * Publishes on the content the visible width of the text area, `--openidea-doc-width`.
+ * A block widget is as wide as the content, which without soft wraps is as wide as the
+ * longest line, so a rendered comment needs it to wrap where the reader can see.
+ * Scrolling leaves it unchanged, so lines are not restyled while scrolling.
  */
 const docMetrics = ViewPlugin.fromClass(
   class {
@@ -804,18 +844,12 @@ const docMetrics = ViewPlugin.fromClass(
     measure() {
       this.view.requestMeasure({
         key: this,
-        read: (view) => ({
-          width: view.scrollDOM.clientWidth - view.contentDOM.offsetLeft,
-          char: view.defaultCharacterWidth,
-        }),
-        write: ({ width, char }, view) => {
+        read: (view) => view.scrollDOM.clientWidth - view.contentDOM.offsetLeft,
+        write: (width, view) => {
           const style = view.contentDOM.style;
-          const widthValue = `${Math.max(0, Math.floor(width))}px`;
-          if (style.getPropertyValue("--openidea-doc-width") !== widthValue)
-            style.setProperty("--openidea-doc-width", widthValue);
-          const charValue = `${char}px`;
-          if (style.getPropertyValue("--openidea-doc-char") !== charValue)
-            style.setProperty("--openidea-doc-char", charValue);
+          const value = `${Math.max(0, Math.floor(width))}px`;
+          if (style.getPropertyValue("--openidea-doc-width") !== value)
+            style.setProperty("--openidea-doc-width", value);
         },
       });
     }
@@ -874,15 +908,15 @@ const docsTheme = EditorView.theme({
   ".cm-openidea-renderedDocSections dt": { color: "var(--syn-doc-comment)" },
   ".cm-openidea-renderedDocSections dd": { margin: "0" },
   ".cm-openidea-renderedDocText p": { display: "inline", margin: "0" },
-  ".cm-openidea-docToggles .cm-gutterElement": {
-    display: "flex",
-    alignItems: "flex-start",
-    justifyContent: "center",
-    padding: "0 2px",
-  },
   ".cm-openidea-docToggle": {
+    // At the comment's first line, at the right of the icon area (IDEA aligns it right).
+    alignSelf: "flex-start",
+    marginLeft: "auto",
     display: "inline-flex",
     alignItems: "center",
+    justifyContent: "center",
+    // An icon's width, like the other icons of the area, so showing it doesn't widen the area.
+    width: "var(--openidea-gutter-icon-size, 14px)",
     height: "var(--openidea-editor-line-height, var(--lh-code))",
     padding: "0",
     border: "none",
@@ -902,9 +936,10 @@ export const renderedDocsExtension: Extension = [
   hovered,
   hoverTracker,
   showSourceAtCaret,
-  toggleGutter,
+  toggleSource,
   markdownReady,
   languageWatcher,
   docMetrics,
+  spaceWidth,
   docsTheme,
 ];

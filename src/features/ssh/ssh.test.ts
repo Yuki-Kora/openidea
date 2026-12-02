@@ -1,7 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as ipc from "@/platform/ipc";
 import { DEFAULT_SSH_CONFIG, type SshConfigValid } from "@/platform/remoteSettings";
-import { answerAskpass, askpassAnswer, dropAskpass, enqueueAskpass, useAskpass } from "./askpass";
+import * as contributions from "@/workbench/contributions";
+import * as messages from "@/workbench/messages";
+import { answerAskpass, askpassAnswer, askpassTitle, dropAskpass, enqueueAskpass, useAskpass } from "./askpass";
+import { startPasswordMigrationNotice } from "./passwordMigration";
 import { type ConnectDeps, openSshTerminal, sessionItems, sshRemedy } from "./session";
+
+it("offers recovery for legacy plaintext but never removes it without confirmation", async () => {
+  vi.spyOn(ipc, "isTauri").mockReturnValue(true);
+  const migrate = vi.spyOn(ipc.commands, "sshLegacyPasswords").mockResolvedValue({ status: "ok", data: "locked" });
+  const confirm = vi.spyOn(messages, "confirm").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const notify = vi.fn<contributions.NotificationService["notify"]>();
+  vi.spyOn(contributions, "notifications").mockReturnValue({ notify });
+  const dispose = startPasswordMigrationNotice();
+  try {
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+    const actions = notify.mock.calls[0]![0].actions!;
+    actions.find((a) => a.label === "Remove plaintext copy")!.run();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    expect(migrate.mock.calls).toEqual([["check"]]);
+    actions.find((a) => a.label === "Retry migration")!.run();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(2));
+    migrate.mockResolvedValue({ status: "ok", data: null });
+    actions.find((a) => a.label === "Remove plaintext copy")!.run();
+    await vi.waitFor(() => expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ level: "info" })));
+    expect(migrate.mock.calls).toEqual([["check"], ["retry"], ["removePlaintext"]]);
+  } finally {
+    dispose();
+    vi.restoreAllMocks();
+  }
+});
 
 describe("askpass queue", () => {
   beforeEach(() => useAskpass.setState({ queue: [] }));
@@ -37,6 +66,27 @@ describe("askpass queue", () => {
     expect(askpassAnswer("confirm", { confirm: false })).toBe("no");
     expect(askpassAnswer("secret", null)).toBeNull();
     expect(askpassAnswer("confirm", null)).toBeNull();
+  });
+});
+
+describe("askpass title", () => {
+  it("names git HTTPS credentials without calling them SSH", () => {
+    expect(askpassTitle({ kind: "secret", prompt: "Password for 'https://cnb@cnb.cool': " })).toBe("Password");
+    expect(askpassTitle({ kind: "text", prompt: "Username for 'https://cnb.cool': " })).toBe("Username");
+  });
+
+  it("keeps the SSH titles for ssh prompts", () => {
+    expect(askpassTitle({ kind: "secret", prompt: "dev@host's password: " })).toBe("SSH Password");
+    expect(askpassTitle({ kind: "text", prompt: "Enter passphrase for key '/home/u/.ssh/id_ed25519': " })).toBe("SSH");
+    // svn's own prompts share the dialog.
+    const realm = "(<svn://host:3690> Project)";
+    expect(askpassTitle({ kind: "secret", prompt: `Subversion password for 'ann' ${realm}:` })).toBe("Password");
+    expect(askpassTitle({ kind: "text", prompt: `Subversion username ${realm}:` })).toBe("Username");
+    // Linux svn without a keyring asks before storing a password in plain text.
+    const plaintext = `ATTENTION!  Your password for authentication realm:\n\n   <svn://host:3690> Project\n\ncan only be stored to disk unencrypted!\n\nStore the password unencrypted?`;
+    expect(askpassTitle({ kind: "confirm", prompt: plaintext })).toBe("Subversion");
+    const certificate = "Error validating server certificate for 'https://host':\n - Unknown issuer\n\nTrust it?";
+    expect(askpassTitle({ kind: "confirm", prompt: certificate })).toBe("Subversion");
   });
 });
 

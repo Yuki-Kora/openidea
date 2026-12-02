@@ -1,5 +1,7 @@
 import { expect, test } from "./fixtures";
 import type { AgentQuestion, AgentTask } from "../src/bindings";
+import type * as AgentStore from "../src/features/agents/store";
+import type * as Ipc from "../src/platform/ipc";
 
 const task: AgentTask = {
   id: "questions",
@@ -43,6 +45,89 @@ const questions: AgentQuestion[] = [
     options: [{ label: "Today", description: "After the checks pass", preview: null }],
   },
 ];
+
+for (const status of ["running", "ready"] as const) {
+  test(`answers an asynchronous Codex question when ${status}`, async ({ workbench: page }) => {
+    const key = JSON.stringify(["request_user_input_async", "call-1", 0]);
+    await page.evaluate(
+      async ({ task, status, key }) => {
+        // Keep the workbench imports in the browser's Vite realm.
+        const storePath = "/src/features/agents/store.ts";
+        const ipcPath = "/src/platform/ipc.ts";
+        const store: typeof AgentStore = await import(storePath);
+        const { commands }: typeof Ipc = await import(ipcPath);
+        commands.agentAnswerQuestion = async (id, question, answer) => {
+          document.documentElement.dataset.asyncAnswer = JSON.stringify({ id, question, answer });
+          const entries = store.useAgents.getState().entries.get(id)!;
+          store.useAgents.setState({
+            entries: new Map([
+              [
+                id,
+                entries.map((entry) =>
+                  entry.type === "question" ? { ...entry, chosen: "Read latest content" } : entry,
+                ),
+              ],
+            ]),
+          });
+          return { status: "ok", data: null };
+        };
+        store.useAgents.setState({
+          loaded: true,
+          tasks: new Map([[task.id, { ...task, status }]]),
+          entries: new Map([
+            [
+              task.id,
+              [
+                { type: "agent", text: "I can keep working while you decide." },
+                {
+                  type: "question",
+                  id: "call-1",
+                  title: "Should Retry read the latest content?",
+                  chosen: null,
+                  questions: [
+                    {
+                      answerKey: key,
+                      header: "",
+                      question: "Should Retry read the latest content?",
+                      multiSelect: false,
+                      options: [
+                        { label: "Read latest content (Recommended)", description: "", preview: null },
+                        { label: "Keep the original snapshot", description: "", preview: null },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            ],
+          ]),
+        });
+        store.openTaskInEditorLocation(task.id);
+      },
+      { task, status, key },
+    );
+    const card = page.getByRole("form", { name: "Should Retry read the latest content?" });
+    await expect(card).toBeVisible();
+    await card.getByRole("radio", { name: /^Read latest content/ }).check();
+    if (status === "running") {
+      await page.evaluate(async (id) => {
+        const storePath = "/src/features/agents/store.ts";
+        const { useAgents }: typeof AgentStore = await import(storePath);
+        useAgents.setState((s) => ({ tasks: new Map(s.tasks).set(id, { ...s.tasks.get(id)!, status: "ready" }) }));
+      }, task.id);
+      await expect(card.getByRole("radio", { name: /^Read latest content/ })).toBeChecked();
+    }
+    await card.getByRole("button", { name: "Submit", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-async-answer",
+      JSON.stringify({
+        id: task.id,
+        question: "call-1",
+        answer: JSON.stringify({ [key]: ["Read latest content (Recommended)"] }),
+      }),
+    );
+    await expect(card).toHaveCount(0);
+  });
+}
 
 for (const theme of ["dark", "light"] as const) {
   for (const width of [760, 1400]) {
@@ -139,7 +224,8 @@ for (const theme of ["dark", "light"] as const) {
         await page.keyboard.press("Tab");
         await expect(card.getByRole("tabpanel", { name: "Layout" })).toBeFocused();
         await page.keyboard.press("1");
-        await expect(card.getByRole("radio", { name: /^Table/ })).toBeChecked();
+        // Picking an option answers the single-select question: the next one opens, focused.
+        await expect(card.getByRole("tabpanel", { name: "Checks" })).toBeFocused();
         await expect(submit).toBeEnabled();
         expect((await card.boundingBox())!.height).toBeCloseTo(initial!.height, 0);
         await submit.focus();
@@ -156,3 +242,51 @@ for (const theme of ["dark", "light"] as const) {
     }
   }
 }
+
+test("a long agent form scrolls above the composer instead of being cut off", async ({ workbench: page }) => {
+  await page.setViewportSize({ width: 1000, height: 520 });
+  const fields = Array.from({ length: 5 }, (_, q) => ({
+    name: `q${q + 1}`,
+    title: `Question ${q + 1}`,
+    kind: "choice" as const,
+    required: true,
+    options: Array.from({ length: 4 }, (_, o) => ({ value: `a${o + 1}`, label: `Answer ${q + 1}.${o + 1}` })),
+  }));
+  await page.evaluate(
+    async ({ task, fields }) => {
+      const storePath = "/src/features/agents/store.ts";
+      const store: typeof AgentStore = await import(storePath);
+      store.useAgents.setState({
+        loaded: true,
+        tasks: new Map([[task.id, task]]),
+        entries: new Map([
+          [
+            task.id,
+            [{ type: "permission", id: 1, title: "Plan the change", options: [], chosen: null, form: { fields } }],
+          ],
+        ]),
+      });
+      store.openTaskInEditorLocation(task.id);
+    },
+    { task, fields },
+  );
+  const card = page.getByRole("form", { name: "Plan the change" });
+  await expect(card).toBeVisible();
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect(composer).toBeInViewport();
+  for (let q = 1; q <= 5; q++) {
+    const last = card.getByRole("radio", { name: `Answer ${q}.4` });
+    await last.scrollIntoViewIfNeeded();
+    const box = (await last.boundingBox())!;
+    const hit = await page.evaluate(
+      ({ x, y }) => document.elementFromPoint(x, y)?.closest("label")?.textContent ?? null,
+      { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+    );
+    expect(hit).toContain(`Answer ${q}.4`);
+    await last.check();
+  }
+  const submit = card.getByRole("button", { name: "Submit", exact: true });
+  await submit.scrollIntoViewIfNeeded();
+  await expect(submit).toBeInViewport({ ratio: 1 });
+  await expect(submit).toBeEnabled();
+});

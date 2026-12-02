@@ -1,7 +1,7 @@
 use ide_core::{CancellationToken, IdeError, IdeResult, Pos, TextEdit};
 use ide_search::{
-    ReplaceEvent, ReplaceHost, ReplaceTarget, SearchQuery, SearchScope, preserve_case, preview, replace_files,
-    replacement_edits,
+    LiteralKind, LiteralRange, ReplaceEvent, ReplaceHost, ReplaceTarget, SearchQuery, SearchScope, preserve_case,
+    preview, replace_files, replace_files_in_context, replacement_edits,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ fn query(pattern: &str) -> SearchQuery {
         scope: SearchScope::Project,
         max_matches: 0,
         context: Default::default(),
+        include_excluded: false,
+        skip_large_files: false,
     }
 }
 
@@ -49,7 +51,11 @@ impl FakeDocs {
 }
 
 impl ReplaceHost for FakeDocs {
-    fn edit_file(&self, path: &Path, compute: &mut dyn FnMut(&str) -> IdeResult<Vec<TextEdit>>) -> IdeResult<u32> {
+    fn edit_file(
+        &self,
+        path: &Path,
+        compute: &mut dyn FnMut(&str) -> IdeResult<Vec<TextEdit>>,
+    ) -> IdeResult<(u32, bool)> {
         let mut files = self.files.lock().unwrap();
         let text = files.get(path).cloned().ok_or_else(|| IdeError::not_found("no such file"))?;
         let edits = compute(&text)?;
@@ -60,12 +66,12 @@ impl ReplaceHost for FakeDocs {
         if let Some(c) = &self.cancel_after_first {
             c.cancel();
         }
-        Ok(edits.len() as u32)
+        Ok((edits.len() as u32, false))
     }
 }
 
 fn targets(paths: &[&str]) -> Vec<ReplaceTarget> {
-    paths.iter().map(|p| ReplaceTarget { path: PathBuf::from(p).into(), only: None }).collect()
+    paths.iter().map(|p| ReplaceTarget { path: PathBuf::from(p).into(), only: None, skip: None }).collect()
 }
 
 #[test]
@@ -123,7 +129,10 @@ fn replace_files_one_step_per_file_with_progress() {
     assert_eq!(docs.text("a"), "bar bar");
     assert_eq!(docs.text("c"), "x bar");
     assert_eq!(*docs.steps.lock().unwrap(), vec![(PathBuf::from("a"), 2), (PathBuf::from("c"), 1)]);
-    assert_eq!((summary.files, summary.replacements, summary.failed, summary.cancelled), (2, 3, 1, false));
+    assert_eq!(
+        (summary.files, summary.replacements, summary.failed, summary.unsaved, summary.cancelled),
+        (2, 3, 1, 0, false)
+    );
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 4);
     assert!(matches!(&events[0], ReplaceEvent::File { replacements: 2, done: 1, total: 4, .. }));
@@ -161,10 +170,53 @@ fn replace_files_runs_off_thread_and_can_be_cancelled_from_outside() {
 #[test]
 fn replace_files_respects_selected_matches_and_invalid_patterns() {
     let docs = FakeDocs::with(&[("a", "foo\nfoo\nfoo")]);
-    let t = vec![ReplaceTarget { path: "a".into(), only: Some(vec![Pos::new(1, 0)]) }];
+    let t = vec![ReplaceTarget { path: "a".into(), only: Some(vec![Pos::new(1, 0)]), skip: None }];
     let s = replace_files(&docs, &query("foo"), "x", false, &t, &CancellationToken::new(), &|_| {}).unwrap();
     assert_eq!(s.replacements, 1);
     assert_eq!(docs.text("a"), "foo\nx\nfoo");
     let err = replace_files(&docs, &regex("("), "x", false, &t, &CancellationToken::new(), &|_| {}).unwrap_err();
     assert_eq!(err.kind, ide_core::error::ErrorKind::InvalidInput);
+}
+
+/// `// …` comments and `"…"` strings of `.rs` files; other files have no syntax tree.
+fn toy_literals(path: &Path, text: &str) -> Option<Vec<LiteralRange>> {
+    if path.extension().is_none_or(|e| e != "rs") {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (i, _) in text.match_indices("//") {
+        let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+        out.push(LiteralRange { start: i, end, kind: LiteralKind::Comment });
+    }
+    let quotes: Vec<usize> = text.match_indices('"').map(|(i, _)| i).collect();
+    for pair in quotes.chunks(2) {
+        if let [a, b] = pair {
+            out.push(LiteralRange { start: *a, end: b + 1, kind: LiteralKind::String });
+        }
+    }
+    out.sort_by_key(|l| l.start);
+    Some(out)
+}
+
+#[test]
+fn replace_files_in_context_keeps_to_the_search_context() {
+    use ide_search::SearchContext as C;
+    let text = "foo(\"foo\"); // foo\nfoo\n";
+    let plain = "foo // foo\n";
+    let cases = [
+        (C::Any, "x(\"x\"); // x\nx\n", "x // x\n"),
+        (C::InComments, "foo(\"foo\"); // x\nfoo\n", plain),
+        (C::InStringLiterals, "foo(\"x\"); // foo\nfoo\n", plain),
+        (C::ExceptComments, "x(\"x\"); // foo\nx\n", "x // x\n"),
+        (C::ExceptStringLiterals, "x(\"foo\"); // x\nx\n", "x // x\n"),
+        (C::ExceptCommentsAndStringLiterals, "x(\"foo\"); // foo\nx\n", "x // x\n"),
+    ];
+    for (context, in_rs, in_txt) in cases {
+        let docs = FakeDocs::with(&[("a.rs", text), ("b.txt", plain)]);
+        let q = SearchQuery { context, ..query("foo") };
+        let t = targets(&["a.rs", "b.txt"]);
+        replace_files_in_context(&docs, &q, "x", false, &t, Some(&toy_literals), &CancellationToken::new(), &|_| {})
+            .unwrap();
+        assert_eq!((docs.text("a.rs").as_str(), docs.text("b.txt").as_str()), (in_rs, in_txt), "{context:?}");
+    }
 }

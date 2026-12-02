@@ -8,6 +8,7 @@ import { tx } from "@/platform/i18n";
 
 /** Adapters the tools installer can provide (adapter id → tool name). */
 const INSTALLABLE: Record<string, { tool: string; title: string }> = {
+  unity: { tool: "unity-debug", title: "Unity Debugger is not installed" },
   "kotlin-debug-adapter": { tool: "kotlin-debug-adapter", title: "The Kotlin debugger is not installed" },
   netcoredbg: { tool: "netcoredbg", title: "netcoredbg is not installed" },
   debugpy: { tool: "debugpy", title: "debugpy is not installed" },
@@ -25,6 +26,13 @@ const INSTALLABLE: Record<string, { tool: string; title: string }> = {
  * `go install github.com/go-delve/delve/cmd/dlv@latest`, so reinstalling updates it.
  */
 const DELVE_TOO_OLD = /Version of Delve is too old for Go version go([\d.]+)/;
+
+/**
+ * A C/C++ launch found neither lldb-dap, CodeLLDB nor a GDB with DAP on its host (ide-dap
+ * `native::NO_NATIVE_DEBUGGER`, typical of a Linux remote). CodeLLDB is the one OpenIDEA
+ * installs; the same launch then falls back to it.
+ */
+const NO_NATIVE_DEBUGGER = "No C/C++ debugger found";
 
 export interface MissingAdapter {
   tool: string;
@@ -46,6 +54,9 @@ export function missingAdapter(adapter: string, e: unknown): MissingAdapter | nu
         body: `${e.message}. Reinstalling Delve runs go install github.com/go-delve/delve/cmd/dlv@latest.`,
         action: "Reinstall and Debug",
       };
+  }
+  if (adapter === "lldb-dap" && e.kind === "unavailable" && e.message.startsWith(NO_NATIVE_DEBUGGER)) {
+    return { tool: "codelldb", title: NO_NATIVE_DEBUGGER, body: e.message, action: "Install CodeLLDB and Debug" };
   }
   const entry = INSTALLABLE[adapter];
   if (!entry || e.kind !== "unavailable") return null;

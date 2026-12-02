@@ -11,13 +11,21 @@ export function mapPerforceBlame(response: Response, text: string): BlameLine[] 
   const base = response.lines.map((line): BlameLine => {
     // p4 annotate reports the server's wall-clock time without a timezone.
     const match = /^(\d{4})\/(\d\d)\/(\d\d) (\d\d):(\d\d):(\d\d)$/.exec(line.time);
-    const timeMs = match ? new Date(+match[1]!, +match[2]! - 1, +match[3]!, +match[4]!, +match[5]!, +match[6]!).getTime() : 0;
-    return { commit: `p4:${line.change}`, author: line.user, timeMs, summary: `Perforce changelist ${line.change} (${line.time} server time)` };
+    const timeMs = match
+      ? new Date(+match[1]!, +match[2]! - 1, +match[3]!, +match[4]!, +match[5]!, +match[6]!).getTime()
+      : 0;
+    return {
+      commit: `p4:${line.change}`,
+      author: line.user,
+      timeMs,
+      summary: `Perforce changelist ${line.change} (${line.time} server time)`,
+    };
   });
   const mapped: BlameLine[] = [];
   let old = 0;
   for (const h of response.hunks) {
-    if (h.oldStart < old || h.oldStart > base.length || h.start !== mapped.length + h.oldStart - old) throw new Error("Invalid Perforce annotation mapping");
+    if (h.oldStart < old || h.oldStart > base.length || h.start !== mapped.length + h.oldStart - old)
+      throw new Error("Invalid Perforce annotation mapping");
     mapped.push(...base.slice(old, h.oldStart));
     for (let i = 0; i < h.lines; i++) mapped.push(uncommitted());
     old = h.oldStart + h.oldLines;

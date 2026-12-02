@@ -1,5 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { isVirtualUri, libraryEntryPaths, virtualContainer, virtualName, virtualParent } from "./virtualDocs";
+import { describe, expect, it, vi } from "vitest";
+import {
+  gitRevisionOf,
+  isVirtualUri,
+  libraryArchiveRoot,
+  libraryEntryPaths,
+  virtualContainer,
+  virtualName,
+  virtualDocument,
+  virtualParent,
+} from "./virtualDocs";
+import { commands } from "./ipc";
 import { basename, dirname, relativeDir, relativePath } from "./project";
 
 const JDT =
@@ -123,5 +133,44 @@ describe("libraryEntryPaths", () => {
         `${GRADLE}/binaryHash/a-1.0.jar`,
       ]),
     ).toEqual([`${SOURCES}!/org/x/Y.java`, `${GRADLE}/sourceHash/a-1.0.jar!/org/x/Y.class`]);
+  });
+
+  it("names the archive that contains a library document", () => {
+    expect(libraryArchiveRoot(JDT)).toBe("/m2/spring-boot-4.1.1.jar!");
+    expect(libraryArchiveRoot("untitled:Untitled-1")).toBeNull();
+  });
+});
+
+describe("Git revision URIs", () => {
+  const hex = (s: string) => Array.from(new TextEncoder().encode(s), (b) => b.toString(16).padStart(2, "0")).join("");
+  const target = { repo: "/p", revision: "c74989a1b5d1a53d357a9eee0cf16c599dc6e0a7", path: "web/src/app.ts" };
+  const uri = `git-revision:${hex(JSON.stringify(target))}/app.ts`;
+
+  it("shows the revision and folders instead of the encoded target", () => {
+    expect(gitRevisionOf(uri)).toEqual(target);
+    expect(virtualContainer(uri)).toBe("c74989a1 › web › src");
+    expect(virtualName(uri)).toBe("app.ts");
+    expect(gitRevisionOf("git-revision:zz/app.ts")).toBeNull();
+    expect(gitRevisionOf("jdt://contents/x.jar/a/B.class")).toBeNull();
+  });
+});
+
+describe("virtualDocument cache", () => {
+  it("keeps the most recently used documents and fetches an evicted one again", async () => {
+    const fetch = vi
+      .spyOn(commands, "lspVirtualDocument")
+      .mockImplementation(async (uri) => ({ status: "ok", data: { uri, text: uri } }) as never);
+    const uris = Array.from({ length: 33 }, (_, i) => `jdt://contents/a${i}.class`);
+    await virtualDocument(uris[0]!);
+    // oxlint-disable-next-line no-await-in-loop -- the order of use is what the test checks
+    for (const uri of uris.slice(1, 32)) await virtualDocument(uri);
+    await virtualDocument(uris[0]!);
+    expect(fetch).toHaveBeenCalledTimes(32);
+    await virtualDocument(uris[32]!);
+    await virtualDocument(uris[0]!);
+    expect(fetch).toHaveBeenCalledTimes(33);
+    await virtualDocument(uris[1]!);
+    expect(fetch).toHaveBeenCalledTimes(34);
+    fetch.mockRestore();
   });
 });

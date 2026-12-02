@@ -1,7 +1,7 @@
 /**
  * Anchored popover: portal + flip/shift positioning, Escape / outside-click /
  * window-deactivation dismissal (top-most popup only for Escape), optional
- * focus trap and focus restore, optional resize from the right and bottom edges.
+ * focus trap and focus restore, optional title-bar dragging and edge resizing.
  */
 import {
   createContext,
@@ -25,6 +25,7 @@ import {
   shift,
   size as sizeMw,
   useFloating,
+  type Middleware,
   type Placement,
   type VirtualElement,
 } from "@floating-ui/react-dom";
@@ -36,7 +37,13 @@ import styles from "./Popup.module.css";
 /** Layer ids of the popups a component is rendered inside: a dialog opened there leaves them open. */
 export const PopupAncestry = createContext<readonly RefObject<number | null>[]>([]);
 
-export type PopupAnchor = Element | VirtualElement | RefObject<Element | null> | { x: number; y: number } | null;
+export type PopupAnchor =
+  | Element
+  | VirtualElement
+  | RefObject<Element | null>
+  | { x: number; y: number }
+  | "center"
+  | null;
 
 export interface PopupProps {
   open: boolean;
@@ -49,6 +56,7 @@ export interface PopupProps {
   style?: CSSProperties;
   role?: string;
   "aria-label"?: string;
+  "aria-describedby"?: string;
   /** Keep Tab inside the popup. */
   trapFocus?: boolean;
   /** Focus on open: `true` = first `[data-autofocus]`/focusable/the popup itself; `false` = leave focus. */
@@ -59,8 +67,12 @@ export interface PopupProps {
   closeOnDeactivate?: boolean;
   /** Match the anchor's width (dropdowns). */
   matchWidth?: boolean;
+  /** Limit an anchored popup to its anchor's width plus this many pixels. */
+  maxWidthOverAnchor?: number;
   /** Plain surface without border/shadow styling. */
   unstyled?: boolean;
+  /** Move by descendants marked `data-popup-drag`, except interactive controls. */
+  draggable?: boolean;
   /**
    * `both`: the right and bottom edges and their corner resize the popup (IDEA's resizable
    * popups); it keeps its anchored top-left corner. For a popup whose content doesn't scroll
@@ -69,7 +81,7 @@ export interface PopupProps {
   resizable?: "both";
   minWidth?: number;
   minHeight?: number;
-  /** Size to open at, such as one remembered from `onResized`. */
+  /** Size to open at, such as one remembered from `onResized`. While a size applies the popup has `data-resized`. */
   initialSize?: { w: number; h: number } | null;
   /** The size a resize ended at. */
   onResized?: (size: { w: number; h: number }) => void;
@@ -78,8 +90,43 @@ export interface PopupProps {
 type ResizeEdge = "right" | "bottom" | "corner";
 const EDGE_CURSOR = { right: "ew-resize", bottom: "ns-resize", corner: "nwse-resize" } as const;
 
+const measureNaturalHeight: Middleware = {
+  name: "measureNaturalHeight",
+  fn({ elements, middlewareData }) {
+    // Keep the new cap through internal flip/size restarts, not through the next update.
+    if (middlewareData.measureNaturalHeight) return {};
+    const scrollTop = elements.floating.scrollTop;
+    elements.floating.style.removeProperty("overflow-y");
+    const previousLimit = elements.floating.style.removeProperty("max-height");
+    return { data: { scrollTop }, reset: previousLimit ? { rects: true } : undefined };
+  },
+};
+
+function watchPopupSize(reference: Element | VirtualElement, floating: HTMLElement, update: () => void) {
+  // Positioning writes the popup's size limits. Defer those writes outside the resize observer's delivery.
+  let frame = 0;
+  let placed = false;
+  const stop = autoUpdate(reference, floating, () => {
+    // The first placement runs at once, so the popup opens where it stays.
+    if (!placed) {
+      placed = true;
+      update();
+      return;
+    }
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      update();
+    });
+  });
+  return () => {
+    stop();
+    cancelAnimationFrame(frame);
+  };
+}
+
 function toReference(anchor: PopupAnchor): Element | VirtualElement | null {
-  if (!anchor) return null;
+  if (!anchor || anchor === "center") return null;
   if ("current" in anchor) return anchor.current;
   if ("getBoundingClientRect" in anchor) return anchor;
   const { x, y } = anchor;
@@ -108,7 +155,9 @@ function PopupInner({
   closeOnOutsideClick = true,
   closeOnDeactivate = true,
   matchWidth = false,
+  maxWidthOverAnchor,
   unstyled = false,
+  draggable = false,
   resizable,
   minWidth = 200,
   minHeight = 120,
@@ -116,31 +165,48 @@ function PopupInner({
   onResized,
   ...aria
 }: PopupProps) {
-  const reference = toReference(anchor);
+  const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
+  const moved = position !== null;
+  const centered = anchor === "center" && !moved;
+  const reference = toReference(position ?? anchor);
+  const hasInlineMaxHeight = style?.maxHeight != null && style.maxHeight !== "";
+  const atPoint = !!anchor && typeof anchor === "object" && "x" in anchor && !("getBoundingClientRect" in anchor);
   const middleware = useMemo(
     () => [
-      offsetMw(offset),
-      flip({ padding: 6 }),
-      shift({ padding: 6 }),
+      offsetMw(moved ? 0 : offset),
+      hasInlineMaxHeight ? null : measureNaturalHeight,
+      moved ? null : flip({ padding: 6 }),
+      // At a point (a context menu) nothing is covered by moving up: fit the screen before scrolling.
+      shift({ padding: 6, crossAxis: atPoint || moved }),
       sizeMw({
         padding: 6,
-        apply({ rects, elements, availableHeight, availableWidth }) {
-          elements.floating.style.maxHeight = `${Math.max(120, availableHeight)}px`;
-          const width = Math.max(0, availableWidth);
-          elements.floating.style.maxWidth = `${width}px`;
-          if (matchWidth) elements.floating.style.minWidth = `${Math.min(rects.reference.width, width)}px`;
+        apply({ rects, elements, availableHeight, availableWidth, middlewareData }) {
+          const floatingStyle = elements.floating.style;
+          const maxHeight = Math.max(120, availableHeight);
+          if (!hasInlineMaxHeight && (rects.floating.height > maxHeight || floatingStyle.maxHeight)) {
+            floatingStyle.maxHeight = `${maxHeight}px`;
+            // A popup as wide as its content: a scrollbar that only appears on overflow takes its
+            // width from the content (menu labels get cut). Always shown, it widens the popup instead.
+            if (rects.floating.height > maxHeight) floatingStyle.overflowY = "scroll";
+            const scrollTop = middlewareData.measureNaturalHeight?.scrollTop;
+            if (scrollTop) elements.floating.scrollTop = scrollTop;
+          }
+          const anchorLimit = maxWidthOverAnchor === undefined ? Infinity : rects.reference.width + maxWidthOverAnchor;
+          const width = Math.max(0, Math.min(availableWidth, anchorLimit));
+          floatingStyle.maxWidth = `${width}px`;
+          if (matchWidth) floatingStyle.minWidth = `${Math.min(rects.reference.width, width)}px`;
         },
       }),
     ],
-    [offset, matchWidth],
+    [hasInlineMaxHeight, offset, matchWidth, maxWidthOverAnchor, atPoint, moved],
   );
   const { refs, floatingStyles, isPositioned } = useFloating({
-    placement,
+    placement: moved ? "bottom-start" : placement,
     strategy: "fixed",
     transform: false,
     middleware,
     elements: { reference },
-    whileElementsMounted: autoUpdate,
+    whileElementsMounted: resizable || maxWidthOverAnchor !== undefined ? watchPopupSize : autoUpdate,
   });
   const elRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -153,6 +219,8 @@ function PopupInner({
   const outer = useContext(PopupAncestry);
   const ancestry = useMemo(() => [...outer, layerId], [outer]);
   const [size, setSize] = useState(() => (resizable && initialSize) || null);
+  const cancelDrag = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelDrag.current?.(), []);
 
   useEffect(() => {
     const layer = openLayer(() => elRef.current, closeOnDeactivate ? () => onCloseRef.current("outside") : undefined);
@@ -206,6 +274,42 @@ function PopupInner({
     target.focus({ preventScroll: true });
   }, [autoFocus]);
 
+  const drag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = elRef.current;
+    const target = e.target;
+    if (e.button !== 0 || !el || !(target instanceof Element) || !el.contains(target)) return;
+    if (
+      !target.closest("[data-popup-drag]") ||
+      target.closest('button, input, label, a, select, textarea, [contenteditable], [role="button"], [role="combobox"]')
+    )
+      return;
+    e.preventDefault();
+    cancelDrag.current?.();
+    const releaseCursor = lockDragCursor("move");
+    const start = { x: e.clientX, y: e.clientY };
+    const rect = el.getBoundingClientRect();
+    const move = (ev: PointerEvent) => {
+      if (!(ev.buttons & 1)) return up();
+      setPosition({
+        x: Math.max(6, Math.min(rect.left + ev.clientX - start.x, window.innerWidth - rect.width - 6)),
+        y: Math.max(6, Math.min(rect.top + ev.clientY - start.y, window.innerHeight - rect.height - 6)),
+      });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      window.removeEventListener("blur", up);
+      releaseCursor();
+      cancelDrag.current = null;
+    };
+    cancelDrag.current = up;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    window.addEventListener("blur", up);
+  };
+
   const resize = (edge: ResizeEdge) => (e: ReactPointerEvent<HTMLDivElement>) => {
     const el = elRef.current;
     if (e.button !== 0 || !el) return;
@@ -243,10 +347,13 @@ function PopupInner({
       data-popup=""
       role={role}
       aria-label={aria["aria-label"]}
+      aria-describedby={aria["aria-describedby"]}
       tabIndex={-1}
-      className={clsx(styles.popup, !unstyled && styles.surface, className)}
-      data-positioned={isPositioned || undefined}
-      style={{ ...floatingStyles, ...(size && { width: size.w, height: size.h }), ...style }}
+      onPointerDown={draggable ? drag : undefined}
+      className={clsx(styles.popup, centered && styles.centered, !unstyled && styles.surface, className)}
+      data-positioned={centered || isPositioned || undefined}
+      data-resized={size ? "" : undefined}
+      style={{ ...(!centered && floatingStyles), ...(size && { width: size.w, height: size.h }), ...style }}
     >
       <PopupAncestry.Provider value={ancestry}>{children}</PopupAncestry.Provider>
       {resizable && (

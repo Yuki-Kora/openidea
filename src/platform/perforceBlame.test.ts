@@ -9,20 +9,34 @@ const lines = [
 
 describe("Perforce blame mapping", () => {
   it("maps changed lines as uncommitted and preserves unchanged authors", () => {
-    const mapped = mapPerforceBlame({ lines, hunks: [{ kind: "modified", start: 1, lines: 1, oldStart: 1, oldLines: 1, oldText: "old\n" }] }, "a\nnew\nc\n");
+    const mapped = mapPerforceBlame(
+      { lines, hunks: [{ kind: "modified", start: 1, lines: 1, oldStart: 1, oldLines: 1, oldText: "old\n" }] },
+      "a\nnew\nc\n",
+    );
     expect(mapped.map((l) => l.commit)).toEqual(["p4:12", "00000000", "p4:16", "00000000"]);
     expect(mapped[0]?.author).toBe("alice");
   });
 
   it("maps insertions and deletions without assigning wrong authors", () => {
-    const mapped = mapPerforceBlame({ lines, hunks: [
-      { kind: "added", start: 1, lines: 1, oldStart: 1, oldLines: 0, oldText: "" },
-      { kind: "deleted", start: 3, lines: 0, oldStart: 2, oldLines: 1, oldText: "c\n" },
-    ] }, "a\nnew\nb");
+    const mapped = mapPerforceBlame(
+      {
+        lines,
+        hunks: [
+          { kind: "added", start: 1, lines: 1, oldStart: 1, oldLines: 0, oldText: "" },
+          { kind: "deleted", start: 3, lines: 0, oldStart: 2, oldLines: 1, oldText: "c\n" },
+        ],
+      },
+      "a\nnew\nb",
+    );
     expect(mapped.map((l) => l.commit)).toEqual(["p4:12", "00000000", "p4:15"]);
   });
 
   it("rejects inconsistent annotation offsets", () => {
-    expect(() => mapPerforceBlame({ lines, hunks: [{ kind: "deleted", start: 2, lines: 0, oldStart: 1, oldLines: 1, oldText: "" }] }, "a\nc")).toThrow();
+    expect(() =>
+      mapPerforceBlame(
+        { lines, hunks: [{ kind: "deleted", start: 2, lines: 0, oldStart: 1, oldLines: 1, oldText: "" }] },
+        "a\nc",
+      ),
+    ).toThrow();
   });
 });

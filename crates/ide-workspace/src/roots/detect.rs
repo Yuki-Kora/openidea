@@ -12,10 +12,35 @@ const MAX_DIRS: usize = 4000;
 
 const JVM_LANGS: &[&str] = &["java", "kotlin", "groovy", "scala"];
 const GRADLE_FILES: &[&str] = &["build.gradle.kts", "build.gradle"];
-const PYTHON_FILES: &[&str] = &["pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "requirements.txt"];
+/// Files that make a folder a Python project.
+pub const PYTHON_FILES: &[&str] = &["pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "requirements.txt"];
 /// Never walked into while looking for modules (outputs, dependencies, VCS).
 const SKIP_DIRS: &[&str] =
     &["node_modules", "target", "build", "dist", "out", "venv", "__pycache__", "vendor", "bower_components"];
+
+/// Skipped folders that are never a virtual environment: not probed for its markers.
+const NEVER_ENV_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".jj",
+    ".idea",
+    ".vscode",
+    ".gradle",
+    ".mvn",
+    ".github",
+    ".cache",
+    ".next",
+    ".nuxt",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "out",
+    "__pycache__",
+    "vendor",
+    "bower_components",
+];
 
 /// A Python virtual environment (`python -m venv`, virtualenv, uv) or conda environment,
 /// whatever it is named: its packages are dependencies, not modules of the project.
@@ -33,6 +58,7 @@ pub(crate) fn virtual_env_marker(dir: &Path) -> Option<&'static str> {
 /// Build files whose changes can change the detected roots.
 pub(crate) const BUILD_FILES: &[&str] = &[
     "pom.xml",
+    ".classpath",
     "build.gradle",
     "build.gradle.kts",
     "settings.gradle",
@@ -97,7 +123,34 @@ pub fn detect(root: &Path) -> Vec<SourceFolder> {
             break;
         }
         let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(&rel) };
-        if crate::unity::is_project(&dir) {
+        // The listing alone decides which markers to probe: on a network share every
+        // probe is a round trip, and most folders have none of them.
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut files: Vec<String> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(name.clone()),
+                Ok(t) if t.is_file() => files.push(name.clone()),
+                _ => {}
+            }
+            names.push(name);
+        }
+        let named = |n: &str| names.iter().any(|x| x == n);
+        // A virtual environment is excluded, not searched (its packages ship build files).
+        if !rel.is_empty()
+            && (named("pyvenv.cfg") || named("conda-meta"))
+            && let Some(marker) = virtual_env_marker(&dir)
+        {
+            if !out.iter().any(|r| r.path == rel) {
+                let from = join(&rel, marker);
+                out.push(SourceFolder { path: rel, kind: RootKind::Excluded, detected_from: Some(from) });
+            }
+            continue;
+        }
+        if named("Assets") && named("ProjectSettings") && crate::unity::is_project(&dir) {
             for (name, kind) in
                 [("Assets", RootKind::Source), ("Packages", RootKind::Source), ("ProjectSettings", RootKind::Resources)]
             {
@@ -120,17 +173,6 @@ pub fn detect(root: &Path) -> Vec<SourceFolder> {
             // Assets and PackageCache may contain arbitrary build files; they aren't nested modules.
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<String> = Vec::new();
-        let mut dirs: Vec<String> = Vec::new();
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            match e.file_type() {
-                Ok(t) if t.is_dir() => dirs.push(name),
-                Ok(t) if t.is_file() => files.push(name),
-                _ => {}
-            }
-        }
         dirs.sort();
         let before = out.len();
         module_roots(root, &rel, &files, &mut out);
@@ -139,16 +181,19 @@ pub fn detect(root: &Path) -> Vec<SourceFolder> {
         }
         let found: Vec<String> = out[before..].iter().map(|r| r.path.clone()).collect();
         for name in dirs {
-            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
-                continue;
-            }
             let child = join(&rel, &name);
             // Roots are not searched for nested modules (`src/main/java` can be huge).
             if found.iter().any(|f| *f == child || f.is_empty() && name == "src") {
                 continue;
             }
-            if let Some(marker) = virtual_env_marker(&root.join(&child)) {
-                if !out.iter().any(|r| r.path == child) {
+            // Skipping discovery is not an exclusion: marked hidden/conventional
+            // environments (`.venv`, `venv`) still need an explicit root for index and
+            // watcher filtering. Folders searched below are checked once listed.
+            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                if !NEVER_ENV_DIRS.contains(&name.as_str())
+                    && let Some(marker) = virtual_env_marker(&root.join(&child))
+                    && !out.iter().any(|r| r.path == child)
+                {
                     let from = join(&child, marker);
                     out.push(SourceFolder { path: child, kind: RootKind::Excluded, detected_from: Some(from) });
                 }
@@ -235,6 +280,20 @@ fn module_roots(root: &Path, rel: &str, files: &[String], out: &mut Vec<SourceFo
         add("test", RootKind::Test, file);
         for ex in [".venv", "venv", "__pycache__", "build", "dist"] {
             add(ex, RootKind::Excluded, file);
+        }
+    }
+
+    // An Eclipse project without Maven or Gradle: its `.classpath` is the source model.
+    if has(".classpath")
+        && !has("pom.xml")
+        && !GRADLE_FILES.iter().any(|f| has(f))
+        && let Some(cp) = super::eclipse::classpath(&dir)
+    {
+        for (sub, test) in &cp.sources {
+            add(sub, if *test { RootKind::Test } else { RootKind::Source }, ".classpath");
+        }
+        if let Some(output) = &cp.output {
+            add(output, RootKind::Excluded, ".classpath");
         }
     }
 
@@ -555,6 +614,102 @@ mod tests {
             ]
         );
         assert!(affects_roots(Path::new("code10/pyvenv.cfg")));
+    }
+
+    #[test]
+    fn marked_environments_are_detected_before_name_based_walk_skips() {
+        let dir = tree(&[
+            ".venv/pyvenv.cfg",
+            ".venv/Lib/site-packages/pkg/setup.py",
+            ".conda/conda-meta/history",
+            "venv/pyvenv.cfg",
+            "nested/.custom/pyvenv.cfg",
+            "nested/.custom/lib/pkg/pyproject.toml",
+            "build/business.go",
+            "bin/business.go",
+            "env/business.go",
+            "dist/business.go",
+            ".ordinary/setup.py",
+        ]);
+        assert_eq!(
+            summary(&detect(dir.path())),
+            vec![
+                ".conda=Excluded@.conda/conda-meta",
+                ".venv=Excluded@.venv/pyvenv.cfg",
+                "nested/.custom=Excluded@nested/.custom/pyvenv.cfg",
+                "venv=Excluded@venv/pyvenv.cfg",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_project_folder_itself_is_not_an_excluded_environment() {
+        let dir = tree(&["pyvenv.cfg", "requirements.txt", "pkg/pyvenv.cfg", "pkg/lib/setup.py"]);
+        assert_eq!(summary(&detect(dir.path())), vec!["=Source@requirements.txt", "pkg=Excluded@pkg/pyvenv.cfg"]);
+    }
+
+    #[test]
+    fn marked_environment_detection_preserves_source_roots_and_user_overrides() {
+        let dir = tree(&["Cargo.toml", "src/pyvenv.cfg", ".venv/pyvenv.cfg", ".conda/conda-meta/history"]);
+        let detected = detect(dir.path());
+        assert!(detected.iter().any(|r| r.path == ".venv" && r.kind == RootKind::Excluded));
+        assert!(detected.iter().any(|r| r.path == "src" && r.kind == RootKind::Source));
+        let settings = ide_core::settings::ProjectStructureSettings {
+            source_roots: vec![".venv".into()],
+            unmarked: vec![".conda".into()],
+            ..Default::default()
+        };
+        let effective = super::super::ProjectRoots::compute(detected, &settings);
+        assert!(effective.excluded_globs().is_empty());
+        assert_eq!(effective.root_for(".venv/app.py").unwrap().kind, RootKind::Source);
+    }
+
+    #[test]
+    fn environment_markers_require_the_expected_file_type_and_respect_walk_boundaries() {
+        let dir = tree(&[
+            "pyvenv.cfg",
+            "app.py",
+            ".not_venv/pyvenv.cfg/",
+            ".not_conda/conda-meta",
+            ".hidden/nested/pyvenv.cfg",
+            "a/b/c/d/e/f/g/pyvenv.cfg",
+            "at/b/c/d/e/f/pyvenv.cfg",
+        ]);
+        // An environment opened as the project remains browsable. Hidden parents and
+        // the existing depth budget are not traversed to discover more environments.
+        assert_eq!(summary(&detect(dir.path())), vec!["at/b/c/d/e/f=Excluded@at/b/c/d/e/f/pyvenv.cfg"]);
+    }
+
+    #[test]
+    fn detected_environment_roots_prune_vfs_walk_without_hiding_business_directories() {
+        let dir = tree(&[
+            ".venv/pyvenv.cfg",
+            ".venv/Lib/site-packages/pkg/setup.py",
+            "internal/build/build.go",
+            "env/business.go",
+            "bin/business.go",
+            "dist/business.go",
+            "service/go.mod",
+        ]);
+        for i in 0..128 {
+            fs::write(dir.path().join(format!(".venv/Lib/site-packages/pkg/dep{i}.py")), "").unwrap();
+        }
+        let walk = |excludes: &[String]| {
+            let files = std::sync::Mutex::new(Vec::new());
+            ide_vfs::walk_files(dir.path(), excludes, |path| {
+                files.lock().unwrap().push(path.strip_prefix(dir.path()).unwrap().to_owned());
+            });
+            let mut files = files.into_inner().unwrap();
+            files.sort();
+            files
+        };
+        let before = walk(&[]);
+        let roots = super::super::ProjectRoots::compute(detect(dir.path()), &Default::default());
+        let after = walk(&roots.excluded_globs());
+        assert_eq!(before.len(), 135);
+        assert_eq!(after.len(), 5);
+        assert_eq!(after, before.into_iter().filter(|p| !p.starts_with(".venv")).collect::<Vec<_>>());
+        assert_eq!(roots.root_for("service/go.mod").unwrap().kind, RootKind::Source);
     }
 
     #[test]

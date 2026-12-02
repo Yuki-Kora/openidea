@@ -9,14 +9,17 @@ it("isolates slots by plugin and view and rejects invalid or oversized writes", 
     close() {},
     transaction() {
       const tx = {
-        oncomplete: () => {}, onerror: () => {}, onabort: () => {},
+        oncomplete: () => {},
+        onerror: () => {},
+        onabort: () => {},
         objectStore() {
           const request = (key: string, value?: string) => {
             const r = { result: undefined as string | undefined, onsuccess: () => {} };
             queueMicrotask(() => {
               if (value !== undefined) values.set(key, value);
               else r.result = values.get(key);
-              r.onsuccess(); tx.oncomplete();
+              r.onsuccess();
+              tx.oncomplete();
             });
             return r;
           };
@@ -26,11 +29,19 @@ it("isolates slots by plugin and view and rejects invalid or oversized writes", 
       return tx;
     },
   };
-  vi.stubGlobal("indexedDB", { open() {
-    const request = { result: db, onsuccess: () => {}, onupgradeneeded: () => {}, onerror: () => {}, onblocked: () => {} };
-    queueMicrotask(() => request.onsuccess());
-    return request;
-  } });
+  vi.stubGlobal("indexedDB", {
+    open() {
+      const request = {
+        result: db,
+        onsuccess: () => {},
+        onupgradeneeded: () => {},
+        onerror: () => {},
+        onblocked: () => {},
+      };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  });
   await viewMemory("p1", "v", "state", "one");
   expect(await viewMemory("p1", "v", "state")).toBe("one");
   expect(await viewMemory("p2", "v", "state")).toBeNull();

@@ -40,7 +40,10 @@ vi.mock("@/editor/api", async (importOriginal) => ({
       text: () => working,
       lineEnding: () => workingEol,
       readOnly: false,
+      subscribeReadOnly: () => () => {},
+      subscribeExternalChanges: () => () => {},
       extension: [],
+      context: () => ({ doc: 1, path, language: "plaintext", uiMode: null, readOnly: false }),
       save: () => Promise.resolve(),
       release: () => {},
     }),
@@ -125,6 +128,20 @@ describe("Diff toolbar", () => {
     mounted.unmount();
     localStorage.removeItem("openidea.vcs.diffOptions");
   });
+  it("shows lines added to two texts as one block in the unified viewer, as a plugin's diff", async () => {
+    localStorage.setItem("openidea.vcs.diffOptions", JSON.stringify({ mode: "unified", highlight: "words" }));
+    const data = {
+      path: "plugin-diff:/Rules.java",
+      left: { type: "text", text: "class Rules {\n  int a;\n}\n", label: "Before" },
+      right: { type: "text", text: "class Rules {\n  int a;\n  void check() {\n    run();\n  }\n}\n", label: "After" },
+    };
+    const mounted = render(<DiffEditor input={{ ...input, data } as EditorInput} />);
+    await waitFor(() => expect(mounted.container.querySelectorAll(".cm-diffLine-inserted")).toHaveLength(3));
+    expect(mounted.container.querySelector(".cm-mergeView")).toBeNull();
+    expect(mounted.container.querySelector(".cm-changedText, .cm-deletedText, .cm-diffWord")).toBeNull();
+    mounted.unmount();
+    localStorage.removeItem("openidea.vcs.diffOptions");
+  });
   it("shows a binary notice for disk comparisons instead of identical empty text", async () => {
     probe.mockResolvedValue({ status: "ok", data: { size: 3, binary: true, tooLarge: false } });
     const binaryInput = {
@@ -182,6 +199,35 @@ describe("Diff toolbar", () => {
     );
     expect(await screen.findByText("Contents are identical")).toBeInTheDocument();
     expect(screen.queryByText("Contents differ only in line separators")).toBeNull();
+  });
+
+  it("gives the working-copy pane its document's navigation, and the revision pane none", async () => {
+    const { registerEditorContribution } = await import("@/editor/api");
+    const marked = EditorView.contentAttributes.of({ "data-diff-doc": "1" });
+    const diffExtensions = vi.fn(() => marked);
+    const off = registerEditorContribution({ id: "test.diffSide", extensions: () => [], diffExtensions });
+    texts.HEAD = "a\n";
+    working = "b\n";
+    const mounted = render(
+      <DiffEditor
+        input={diffInput({
+          path: "/p/a.ts",
+          left: { type: "rev", rev: "HEAD" },
+          right: { type: "worktree" },
+          mode: "split",
+        })}
+      />,
+    );
+    try {
+      await waitFor(() => expect(mounted.container.querySelectorAll(".cm-editor")).toHaveLength(2));
+      const [left, right] = mounted.container.querySelectorAll(".cm-content");
+      expect(left!.getAttribute("data-diff-doc")).toBeNull();
+      expect(right!.getAttribute("data-diff-doc")).toBe("1");
+      expect(diffExtensions).toHaveBeenCalledWith(expect.objectContaining({ doc: 1, path: "/p/a.ts" }));
+    } finally {
+      mounted.unmount();
+      off();
+    }
   });
 
   it("titles a revision with its short commit id, HEAD resolved, and the file's repository path", async () => {
@@ -560,6 +606,41 @@ describe("Jump to Source of a revision diff", () => {
     expect(await jumpFrom(0, 2)).toEqual(["/p/a.ts", { selection: { line: 5, col: 1 }, focus: true }]);
   });
 
+  it.each([{ key: "ArrowDown", metaKey: true }, { key: "F4" }])(
+    "jumps with $key when the working copy is found after the pane gains focus",
+    async (stroke) => {
+      setUp();
+      let finishProbe!: (result: unknown) => void;
+      probe.mockReturnValue(new Promise((resolve) => (finishProbe = resolve)));
+      const keymap = useKeymap.getState();
+      applyKeymapSettings("intellij-macos", {});
+      const unregister = registerCompareActions();
+      const uninstall = installKeyboardDispatcher(window);
+      const mounted = render(<DiffEditor input={input} />);
+      try {
+        const view = await pane(1);
+        view.dispatch({ selection: { anchor: view.state.doc.line(3).from + 1 } });
+        view.focus();
+        expect(view.contentDOM).toBe(document.activeElement);
+        expect(screen.queryByRole("button", { name: "Jump to Source" })).toBeNull();
+
+        finishProbe({ status: "ok", data: { size: working.length, binary: false, tooLarge: false } });
+        await screen.findByRole("button", { name: "Jump to Source" });
+        expect(view.contentDOM).toBe(document.activeElement);
+        fireEvent.keyDown(view.contentDOM, { ...stroke, code: stroke.key });
+        await waitFor(() =>
+          expect(openFile).toHaveBeenCalledExactlyOnceWith("/p/a.ts", { selection: { line: 3, col: 1 }, focus: true }),
+        );
+      } finally {
+        mounted.unmount();
+        setContext("diffEditorFocus", false);
+        uninstall();
+        unregister();
+        useKeymap.setState(keymap);
+      }
+    },
+  );
+
   it("jumps on ⌘↓ in the IntelliJ macOS keymap only while a diff pane has focus", async () => {
     setUp();
     const keymap = useKeymap.getState();
@@ -633,7 +714,7 @@ describe("Unified Revert", () => {
           await waitFor(() => expect(button).not.toBeDisabled());
           fireEvent.click(button);
         } else {
-          fireEvent.mouseDown(await screen.findByRole("button", { name: /^Revert$/ }));
+          fireEvent.click(await screen.findByRole("button", { name: /^Revert$/ }));
         }
         await waitFor(() => expect(view.state.doc.toString()).toBe(original));
       } finally {
@@ -679,7 +760,8 @@ describe("Diff navigation caret", () => {
     const { mounted, view } = await reveal(mode);
     try {
       const button = await screen.findByRole("button", { name: label });
-      if (fromEnd) view().dispatch({ selection: { anchor: view().state.doc.length } });
+      // The diff opens at its only difference: start before or after it.
+      view().dispatch({ selection: { anchor: fromEnd ? view().state.doc.length : 0 } });
       // A click leaves focus on the button, outside the panes.
       button.focus();
       expect(view().hasFocus).toBe(false);
@@ -691,9 +773,19 @@ describe("Diff navigation caret", () => {
     }
   });
 
+  it.each(["split", "unified"] as const)("opens the %s viewer at the first difference (#6427)", async (mode) => {
+    const { mounted, view } = await reveal(mode);
+    try {
+      await waitFor(() => expect(view().state.doc.lineAt(view().state.selection.main.head).number).toBe(2));
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   it.each(["split", "unified"] as const)("leaves the scrolling to the smooth scroll in the %s viewer", async (mode) => {
     const { mounted, view } = await reveal(mode);
     try {
+      view().dispatch({ selection: { anchor: 0 } });
       // A scrollIntoView in the same update sets scrollTop at once and cuts the animation off.
       let instant = false;
       view().dispatch({
@@ -720,6 +812,7 @@ describe("Diff navigation caret", () => {
     const { mounted, view } = await reveal("split");
     try {
       const next = await screen.findByRole("button", { name: "Next Difference" });
+      view().dispatch({ selection: { anchor: 0 } });
       next.focus();
       expect(view().hasFocus).toBe(false);
       next.dispatchEvent(new KeyboardEvent("keydown", { key: "F7", code: "F7", bubbles: true, cancelable: true }));

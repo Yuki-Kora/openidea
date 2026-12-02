@@ -2,13 +2,24 @@ import { readClipboardPlainText, writeClipboardText } from "@/platform/clipboard
 import { useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import { call, commands, isTauri, type RunConfig, type TomcatInstallation, type WebArtifact } from "@/platform/ipc";
+import { executeAction } from "@/platform/actions";
 import { usePlatform } from "@/platform/platformInfo";
+import { useProject } from "@/platform/project";
 import { useWorkflowSettings } from "@/platform/workflowSettings";
 import { isRemoteWindow } from "@/platform/remote";
 import { Button, Checkbox, Dialog, Icon, IconButton, Input, Menu, Select, Tabs, T, type MenuItem } from "@/ui";
 import { useTx } from "@/platform/i18n";
-import { tomcatBrowserUrl } from "./tomcat";
+import { BeforeLaunchTasks } from "./BeforeLaunchTasks";
+import {
+  TOMCAT_BUILD_TASK,
+  tomcatBrowserUrl,
+  tomcatDeployments,
+  withTomcatDeployments,
+  type TomcatDeployment,
+} from "./tomcat";
 import styles from "./Run.module.css";
+
+const NO_CONFIGS: readonly RunConfig[] = [];
 
 type TomcatTab = "server" | "deployment" | "logs" | "startup";
 type StartupRunnerId = "run" | "debug";
@@ -78,7 +89,15 @@ async function pickLocalPath(directory: boolean, defaultPath?: string): Promise<
 }
 
 /** Local installation validation, server profiles, and WAR artifact discovery. */
-export function TomcatSettings({ config, onChange }: { config: RunConfig; onChange: (config: RunConfig) => void }) {
+export function TomcatSettings({
+  config,
+  all = NO_CONFIGS,
+  onChange,
+}: {
+  config: RunConfig;
+  all?: readonly RunConfig[];
+  onChange: (config: RunConfig) => void;
+}) {
   const tx = useTx();
   const windows = usePlatform((state) => state.os === "windows");
   const openByDefault = useWorkflowSettings((settings) => settings.run.showOnStart);
@@ -96,6 +115,7 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
   const [startupRunner, setStartupRunner] = useState<StartupRunnerId>("run");
   const [selectedEnvIdx, setSelectedEnvIdx] = useState<number>(0);
   const [beforeLaunchOpen, setBeforeLaunchOpen] = useState(true);
+  const [selectedDeploymentIdx, setSelectedDeploymentIdx] = useState(0);
   const deployAddRef = useRef<HTMLButtonElement>(null);
   const jreBtnRef = useRef<HTMLButtonElement>(null);
   const latest = useRef({ config, onChange });
@@ -123,20 +143,21 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
     });
   };
 
-  const select = (artifact: WebArtifact) => {
-    const { config } = latest.current;
-    publish({
-      ...config,
-      cwd: artifact.module || null,
-      params: {
-        ...config.params,
-        deployment: "artifact",
-        artifact: artifact.id,
-        artifactName: artifact.name,
-        contextPath: config.params?.contextPath || `/${artifact.name}`,
-      },
-    });
+  const setDeployments = (list: TomcatDeployment[]) => publish(withTomcatDeployments(latest.current.config, list));
+  /** Adds `deployment` to the end of the list (IDEA's +) and selects it. */
+  const addDeployment = (deployment: TomcatDeployment) => {
+    const list = tomcatDeployments(latest.current.config);
+    setDeployments([...list, deployment]);
+    setSelectedDeploymentIdx(list.length);
   };
+  const artifactDeployment = (artifact: WebArtifact): TomcatDeployment => ({
+    deployment: "artifact",
+    artifact: artifact.id,
+    artifactName: artifact.name,
+    contextPath: `/${artifact.name}`,
+    ...(artifact.module ? { module: artifact.module } : {}),
+  });
+  const select = (artifact: WebArtifact) => addDeployment(artifactDeployment(artifact));
 
   useEffect(() => {
     let live = true;
@@ -175,6 +196,15 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
         })
         .catch(() => {});
     }
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  // Listed again when Project Structure › Artifacts changes (the warning's Fix opens it).
+  const structureArtifacts = useProject((s) => s.settings?.projectStructure?.artifacts);
+  useEffect(() => {
+    let live = true;
     void call(commands.runTomcatArtifacts())
       .then((items) => {
         if (!live) return;
@@ -188,7 +218,7 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
     return () => {
       live = false;
     };
-  }, []);
+  }, [structureArtifacts]);
 
   const home = config.params?.tomcatHome ?? "";
   useEffect(() => {
@@ -236,10 +266,32 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
     });
   }
 
-  const deploymentKind = config.params?.deployment ?? "artifact";
-  const noArtifactConfigured =
-    (deploymentKind === "artifact" && !config.params?.artifact) ||
-    (deploymentKind !== "artifact" && !config.params?.deploymentPath?.trim());
+  const deployments = tomcatDeployments(config);
+  const noArtifactConfigured = deployments.length === 0;
+  const selectedIdx = Math.min(selectedDeploymentIdx, Math.max(0, deployments.length - 1));
+  const selectedDeployment = deployments[selectedIdx];
+  const updateSelected = (patch: Partial<TomcatDeployment>) =>
+    setDeployments(deployments.map((d, i) => (i === selectedIdx ? { ...d, ...patch } : d)));
+  const moveSelected = (by: -1 | 1) => {
+    const to = selectedIdx + by;
+    if (to < 0 || to >= deployments.length) return;
+    const list = [...deployments];
+    [list[selectedIdx], list[to]] = [list[to]!, list[selectedIdx]!];
+    setDeployments(list);
+    setSelectedDeploymentIdx(to);
+  };
+  const contextOf = (d: TomcatDeployment) => d.contextPath || "/";
+  const duplicateContext =
+    !!selectedDeployment &&
+    deployments.some((d, i) => i !== selectedIdx && contextOf(d) === contextOf(selectedDeployment));
+  const deploymentLabel = (d: TomcatDeployment) =>
+    d.deployment === "artifact" ? `${d.artifactName || d.artifact}:war exploded` : (d.deploymentPath ?? "");
+  const buildsArtifacts = noArtifactConfigured || deployments.some((d) => d.deployment === "artifact");
+  const tasks = config.beforeLaunch ?? [];
+  const beforeLaunchTasks =
+    buildsArtifacts && config.params?.buildArtifact === "true" && !tasks.some((task) => task.kind === TOMCAT_BUILD_TASK)
+      ? [...tasks, { kind: TOMCAT_BUILD_TASK, target: "" }]
+      : tasks;
 
   const useDefaultStartup = config.params?.useDefaultStartup !== "false";
   const useDefaultShutdown = config.params?.useDefaultShutdown !== "false";
@@ -303,7 +355,7 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
               .split("/")
               .pop()
               ?.replace(/\.war$/i, "") || "app";
-          setParams({ deployment, deploymentPath: picked, contextPath: config.params?.contextPath || `/${name}` });
+          addDeployment({ deployment, deploymentPath: picked, contextPath: `/${name}` });
         });
       },
     })),
@@ -356,6 +408,7 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                   placeholder="Choose a detected Tomcat installation"
                   options={allServers.map((s) => ({
                     value: s.home,
+                    verbatim: true,
                     label: s.name || s.home,
                   }))}
                   onChange={(selectedHome) => {
@@ -627,7 +680,23 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                   iconSize={14}
                   title="Remove"
                   disabled={noArtifactConfigured}
-                  onClick={() => setParams({ artifact: "", artifactName: "", deploymentPath: "" })}
+                  onClick={() => setDeployments(deployments.filter((_, i) => i !== selectedIdx))}
+                />
+                <IconButton
+                  icon="arrow-up"
+                  size="small"
+                  iconSize={14}
+                  title="Move Up"
+                  disabled={selectedIdx === 0}
+                  onClick={() => moveSelected(-1)}
+                />
+                <IconButton
+                  icon="arrow-down"
+                  size="small"
+                  iconSize={14}
+                  title="Move Down"
+                  disabled={selectedIdx >= deployments.length - 1}
+                  onClick={() => moveSelected(1)}
                 />
               </div>
               {noArtifactConfigured ? (
@@ -635,21 +704,30 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                   <T>Nothing to deploy</T>
                 </div>
               ) : (
-                <div className={styles.appServersList}>
-                  <div className={clsx(styles.editItem, styles.editItemSelected)}>
-                    <Icon name="file-archive" size={13} className={styles.chooserIcon} />
-                    <span className={styles.chooserName}>
-                      {deploymentKind === "artifact"
-                        ? `${config.params?.artifactName || config.params?.artifact}:war exploded`
-                        : config.params?.deploymentPath}
-                    </span>
-                    <span className={styles.chooserMuted}>{config.params?.contextPath || "/"}</span>
-                  </div>
+                <div className={styles.appServersList} role="listbox" aria-label={tx("Deploy at the server startup")}>
+                  {deployments.map((d, i) => (
+                    <div
+                      // oxlint-disable-next-line react/no-array-index-key -- deployments are reordered and selected by position; position is the identity
+                      key={i}
+                      role="option"
+                      aria-selected={i === selectedIdx}
+                      className={clsx(styles.editItem, i === selectedIdx && styles.editItemSelected)}
+                      onMouseDown={() => setSelectedDeploymentIdx(i)}
+                    >
+                      <Icon
+                        name={d.deployment === "directory" ? "folder" : "file-archive"}
+                        size={13}
+                        className={styles.chooserIcon}
+                      />
+                      <span className={styles.chooserName}>{deploymentLabel(d)}</span>
+                      <span className={styles.chooserMuted}>{contextOf(d)}</span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
 
-            {!noArtifactConfigured && (
+            {selectedDeployment && (
               <>
                 <div className={styles.tomcatFormRow}>
                   <span className={styles.tomcatRowLabel}>
@@ -658,11 +736,17 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                   <Input
                     mono
                     aria-label="Context path"
-                    value={config.params?.contextPath ?? "/"}
+                    value={selectedDeployment.contextPath ?? "/"}
                     placeholder="/"
-                    onChange={(e) => setParams({ contextPath: e.target.value })}
+                    invalid={duplicateContext}
+                    onChange={(e) => updateSelected({ contextPath: e.target.value })}
                   />
                 </div>
+                {duplicateContext && (
+                  <div className={styles.tomcatFieldError} role="alert">
+                    <T>Another deployment uses this application context</T>
+                  </div>
+                )}
                 <div className={styles.tomcatFormRow}>
                   <span className={styles.tomcatRowLabel}>
                     <T>Context descriptor:</T>
@@ -671,9 +755,9 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                     <Input
                       mono
                       aria-label="Context descriptor"
-                      value={config.params?.contextDescriptor ?? ""}
+                      value={selectedDeployment.contextDescriptor ?? ""}
                       placeholder="META-INF/context.xml from application"
-                      onChange={(e) => setParams({ contextDescriptor: e.target.value })}
+                      onChange={(e) => updateSelected({ contextDescriptor: e.target.value })}
                     />
                     {isTauri() && !isRemoteWindow() && (
                       <IconButton
@@ -683,9 +767,11 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                         title="Browse…"
                         className={styles.tomcatInlineIconBtn}
                         onClick={() =>
-                          void pickLocalPath(false, config.params?.contextDescriptor || undefined).then((picked) => {
-                            if (picked) setParams({ contextDescriptor: picked });
-                          })
+                          void pickLocalPath(false, selectedDeployment.contextDescriptor || undefined).then(
+                            (picked) => {
+                              if (picked) updateSelected({ contextDescriptor: picked });
+                            },
+                          )
                         }
                       />
                     )}
@@ -925,6 +1011,7 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
                 <div className={styles.appServersList}>
                   {envRows.map((row, idx) => (
                     <div
+                      // oxlint-disable-next-line react/no-array-index-key -- row fields are edited in place; position is the identity
                       key={idx}
                       className={clsx(styles.tomcatEnvRow, idx === selectedEnvIdx && styles.tomcatEnvRowSelected)}
                       onClick={() => setSelectedEnvIdx(idx)}
@@ -982,37 +1069,24 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
           </div>
           {beforeLaunchOpen && (
             <>
-              {deploymentKind === "artifact" && (
-                <div className={clsx(styles.tomcatBoxPanel, styles.tomcatBoxSmall)}>
-                  <div className={styles.appServersToolbar} role="toolbar" aria-label={tx("Before launch tasks")}>
-                    <IconButton
-                      icon="plus"
-                      size="small"
-                      iconSize={14}
-                      title="Add"
-                      onClick={() => setParams({ buildArtifact: "true" })}
-                    />
-                    <IconButton
-                      icon="minus"
-                      size="small"
-                      iconSize={14}
-                      title="Remove"
-                      disabled={config.params?.buildArtifact !== "true"}
-                      onClick={() => setParams({ buildArtifact: "false" })}
-                    />
-                  </div>
-                  <div className={styles.appServersList}>
-                    {config.params?.buildArtifact === "true" && (
-                      <div className={styles.editItem}>
-                        <Icon name="build-project" size={13} className={styles.chooserIcon} />
-                        <span className={styles.chooserName}>
-                          <T>Build</T>
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+              <BeforeLaunchTasks
+                config={config}
+                all={all}
+                tasks={beforeLaunchTasks}
+                tomcatBuild={buildsArtifacts}
+                onChange={(beforeLaunch) => {
+                  const current = latest.current.config;
+                  const hasBuild = beforeLaunch.some((task) => task.kind === TOMCAT_BUILD_TASK);
+                  publish({
+                    ...current,
+                    beforeLaunch,
+                    params:
+                      buildsArtifacts || beforeLaunchTasks.some((task) => task.kind === TOMCAT_BUILD_TASK)
+                        ? { ...current.params, buildArtifact: String(hasBuild) }
+                        : current.params,
+                  });
+                }}
+              />
               <div className={styles.tomcatBeforeLaunchFooter}>
                 <Checkbox
                   checked={config.openToolWindow ?? openByDefault}
@@ -1041,8 +1115,9 @@ export function TomcatSettings({ config, onChange }: { config: RunConfig; onChan
             icon="bulb-fix"
             onClick={() => {
               setActiveTab("deployment");
+              // IDEA: with no artifact to deploy, Fix opens Project Structure › Artifacts.
               if (artifacts[0]) select(artifacts[0]);
-              else setParams({ deployment: "directory" });
+              else void executeAction("file.projectStructure", "artifacts");
             }}
           >
             <T>Fix</T>

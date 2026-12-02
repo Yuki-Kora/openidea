@@ -6,11 +6,16 @@ use ide_run::wrap::{self, program_name};
 use std::path::Path;
 
 const GRADLE_INIT: &str = r#"// Written by OpenIDEA for Run with Coverage.
-allprojects {
-    plugins.withId('java') {
-        apply plugin: 'jacoco'
-        tasks.withType(Test).configureEach { t -> t.finalizedBy(tasks.named('jacocoTestReport')) }
-        tasks.named('jacocoTestReport') { r -> r.reports { xml.required.set(true) } }
+import org.gradle.util.GradleVersion
+// `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.
+def each = { tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? tasks.configureEach(action) : tasks.all(action) }
+allprojects { p ->
+    p.plugins.withId('java') {
+        p.apply plugin: 'jacoco'
+        each(p.tasks.withType(Test)) { t -> t.finalizedBy('jacocoTestReport') }
+        def xml = p.tasks.getByName('jacocoTestReport').reports.xml
+        // `Report.required` is Gradle 6.1+, `enabled` is gone in 8.0.
+        if (xml.hasProperty('required')) xml.required.set(true) else xml.enabled = true
     }
 }
 "#;
@@ -56,6 +61,9 @@ fn ready(
 /// data; it must exist (the Gradle init script is written there). Probes tools,
 /// so call it from a blocking thread.
 pub fn prepare(root: &Path, config: &RunConfig, out: &Path) -> CoveragePrepared {
+    if config.kind == "xcode-test" {
+        return xcode(root, config, out);
+    }
     let dir = wrap::run_dir(root, config);
     let program = program_name(&config.command);
     let first = config.args.first().map(String::as_str).unwrap_or_default();
@@ -321,13 +329,28 @@ fn python(config: &RunConfig, dir: &Path, out: &Path, py: wrap::PythonCommand) -
     argv.extend(py.target.iter().cloned());
     let report = CoverageReportSpec::Exported {
         runner: s("coverage.py"),
-        argv: with(&["-m", "coverage", "lcov", "-o", &path(&lcov)]),
+        // `--fail-under=0`: a `[report] fail_under` the run misses must not lose its report.
+        argv: with(&["-m", "coverage", "lcov", "--fail-under=0", "-o", &path(&lcov)]),
         cwd: dir.to_path_buf().into(),
         env: config.env.clone(),
         lcov: lcov.into(),
     };
     let (command, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec())).unwrap_or_default();
     ready("coverage.py", &config, command, args, report)
+}
+
+/// `xcodebuild test` with coverage on, into a result bundle of its own (`xcode::prepare_test`
+/// adds it at launch).
+fn xcode(root: &Path, config: &RunConfig, out: &Path) -> CoveragePrepared {
+    let mut config = config.clone();
+    if let Some(at) = config.args.iter().position(|a| a == "-enableCodeCoverage") {
+        config.args.drain(at..(at + 2).min(config.args.len()));
+    }
+    config.args.extend([s("-enableCodeCoverage"), s("YES")]);
+    let bundle = out.join("coverage.xcresult");
+    config.extras.params.insert(s(ide_run::xcode::RESULT_BUNDLE_PARAM), path(&bundle));
+    let report = CoverageReportSpec::Xccov { bundle: bundle.into(), root: root.to_path_buf().into() };
+    ready("xccov", &config, config.command.clone(), config.args.clone(), report)
 }
 
 #[cfg(test)]
@@ -391,7 +414,10 @@ mod tests {
         let p = prepare(dir.path(), &cfg("gradle", "./gradlew", &[":app:test", "--tests", "*Calc"]), dir.path());
         let (l, report) = launch(&p);
         assert_eq!(l.args[0], "--init-script");
-        assert!(std::fs::read_to_string(&l.args[1]).unwrap().contains("jacoco"));
+        let script = std::fs::read_to_string(&l.args[1]).unwrap();
+        assert!(script.contains("p.apply plugin: 'jacoco'"), "{script}");
+        // `Report.required` is Gradle 6.1+, `configureEach` 4.9+ (#3864).
+        assert!(script.contains("else xml.enabled = true") && script.contains(": tasks.all(action)"), "{script}");
         assert!(matches!(report, CoverageReportSpec::Jacoco { .. }));
     }
 
@@ -524,6 +550,23 @@ mod tests {
         assert!(
             matches!(report, CoverageReportSpec::SimpleCov { path, .. } if (path.as_ref() as &Path).ends_with("coverage/.resultset.json"))
         );
+    }
+
+    #[test]
+    fn xcode_tests_turn_coverage_on_into_their_own_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = cfg("xcode-test", "xcodebuild", &["test", "-scheme", "App", "-enableCodeCoverage", "NO"]);
+        let p = prepare(dir.path(), &config, dir.path());
+        let (l, report) = launch(&p);
+        assert_eq!(l.args, ["test", "-scheme", "App", "-enableCodeCoverage", "YES"]);
+        let bundle = dir.path().join("coverage.xcresult");
+        assert_eq!(l.extras.params[ide_run::xcode::RESULT_BUNDLE_PARAM], bundle.to_string_lossy());
+        assert!(matches!(report, CoverageReportSpec::Xccov { bundle: b, .. } if (b.as_ref() as &Path) == bundle));
+
+        // A trailing flag without a value is replaced too.
+        let config = cfg("xcode-test", "xcodebuild", &["test", "-enableCodeCoverage"]);
+        let p = prepare(dir.path(), &config, dir.path());
+        assert_eq!(launch(&p).0.args, ["test", "-enableCodeCoverage", "YES"]);
     }
 
     #[test]

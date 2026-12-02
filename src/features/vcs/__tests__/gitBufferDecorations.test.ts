@@ -2,8 +2,14 @@ import { afterEach, expect, it } from "vitest";
 import { getFileDecoration, setFileDecorations } from "@/workbench/contributions";
 import { clearGitBufferStatus, setGitBufferStatus } from "../gitBufferDecorations";
 
-const first = {}, second = {}, path = "/project/a.ts";
-afterEach(() => { clearGitBufferStatus(first); clearGitBufferStatus(second); setFileDecorations("vcs", new Map()); });
+const first = {},
+  second = {},
+  path = "/project/a.ts";
+afterEach(() => {
+  clearGitBufferStatus(first);
+  clearGitBufferStatus(second);
+  setFileDecorations("vcs", new Map());
+});
 it("marks unsaved Git changes and preserves the mark while another view is changed", () => {
   setGitBufferStatus(first, path, true);
   setGitBufferStatus(second, path, false);

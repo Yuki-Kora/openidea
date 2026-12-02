@@ -1,9 +1,38 @@
+mod common;
+
 use ide_core::remote_settings::{SshAuth, SshConfiguration};
 use ide_core::{IdeEvent, SharedSink};
+use ide_docker::DockerEndpoint;
+use ide_host::ops::docker;
 use ide_host::{Host, HostConfig};
 use ide_ssh::{SshFiles, SshManager};
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+
+#[tokio::test]
+async fn a_failed_credential_save_warns_the_window_but_keeps_the_session_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = common::host_config(tmp.path());
+    std::fs::create_dir_all(config.data_dir.join("ssh-passwords.json")).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let host = Host::new(HostConfig {
+        sink_for: Box::new(move |_| {
+            let tx = tx.clone();
+            Arc::new(move |e| tx.send(e).unwrap())
+        }),
+        ..config
+    });
+    ide_host::ops::ssh::ssh_set_secret(&host, "main", "box".into(), Some("test-value".into()), true);
+    let warning = rx.try_iter().find_map(|e| match e {
+        IdeEvent::Notify { level: ide_core::event::NotifyLevel::Warning, body, .. } => body,
+        _ => None,
+    });
+    let warning = warning.expect("the window should be told saving failed");
+    assert!(warning.contains("session only"));
+    assert!(!warning.contains("test-value"));
+    assert_eq!(host.ssh.password("box").as_deref(), Some("test-value"));
+}
 
 fn read_until(rx: &mpsc::Receiver<String>, needle: &str) -> String {
     let mut all = String::new();
@@ -16,14 +45,12 @@ fn read_until(rx: &mpsc::Receiver<String>, needle: &str) -> String {
     all
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ssh_session_opens_a_shell_with_the_saved_password() {
-    let tmp = tempfile::tempdir().unwrap();
-    let port =
-        ide_ssh::testing::sshd(tmp.path().join("server"), Arc::new(|cmd| panic!("unexpected exec: {cmd}"))).await;
+/// A host whose SSH configuration `box` reaches an in-process server answering `exec`.
+async fn host_with_ssh_box(tmp: &Path, exec: ide_ssh::testing::ExecFn) -> (Arc<Host>, mpsc::Receiver<IdeEvent>) {
+    let port = ide_ssh::testing::sshd(tmp.join("server"), exec).await;
     let ssh = Arc::new(SshManager::with_files(
-        tmp.path().join("secrets.json"),
-        SshFiles { known_hosts: tmp.path().join("known_hosts"), config: None },
+        tmp.join("secrets.json"),
+        SshFiles { known_hosts: tmp.join("known_hosts"), config: None },
     ));
     ssh.set_configs(vec![SshConfiguration {
         id: "box".into(),
@@ -35,7 +62,8 @@ async fn ssh_session_opens_a_shell_with_the_saved_password() {
         save_secret: true,
         ..Default::default()
     }]);
-    ssh.set_secret("box", Some("secret".into()), true);
+    ide_ssh::secrets::testing::use_memory_store();
+    ssh.set_secret("box", Some("secret".into()), true).unwrap();
     assert!(ssh.session("box").await.is_err(), "unknown host key first");
     ssh.trust_host("box").await.unwrap();
 
@@ -44,19 +72,18 @@ async fn ssh_session_opens_a_shell_with_the_saved_password() {
     let sink: SharedSink = Arc::new(move |e: IdeEvent| {
         let _ = events_tx.lock().unwrap().send(e);
     });
-    let base = tmp.path().join("app");
-    let mut host = Arc::new(Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        local_data_dir: base.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(move |_| sink.clone()),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
-    }));
+    let base = tmp.join("app");
+    let mut host =
+        Arc::new(Host::new(HostConfig { sink_for: Box::new(move |_| sink.clone()), ..common::host_config(&base) }));
     Arc::get_mut(&mut host).unwrap().ssh = ssh;
+
+    (host, events)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_session_opens_a_shell_with_the_saved_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, events) = host_with_ssh_box(tmp.path(), Arc::new(|cmd| panic!("unexpected exec: {cmd}"))).await;
 
     let (tx, output) = mpsc::channel();
     let tx = Mutex::new(tx);
@@ -98,5 +125,57 @@ async fn ssh_session_opens_a_shell_with_the_saved_password() {
         }
     };
     assert_eq!(code, None);
+    host.shutdown().await;
+}
+
+/// Reads what a connection to the local end of a Docker tunnel gets back.
+async fn dial(port: u16) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut out = String::new();
+    socket.read_to_string(&mut out).await?;
+    Ok(out)
+}
+
+fn tunnel_port(endpoint: &DockerEndpoint) -> u16 {
+    let DockerEndpoint::Tcp { host, .. } = endpoint else { panic!("not a tunnel: {endpoint:?}") };
+    host.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnecting_a_docker_connection_closes_its_tunnel_and_unused_ssh_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, _events) = host_with_ssh_box(
+        tmp.path(),
+        Arc::new(|cmd| match cmd {
+            "docker version --format {{.Client.Version}}" => ("27.0.3\n".into(), 0),
+            "docker system dial-stdio" => ("daemon".into(), 0),
+            other => panic!("unexpected exec: {other}"),
+        }),
+    )
+    .await;
+    let ssh = DockerEndpoint::Ssh { config: "box".into() };
+
+    let port = tunnel_port(&docker::resolve(&host, ssh.clone()).await.unwrap());
+    assert_eq!(dial(port).await.unwrap(), "daemon");
+    assert_eq!(host.ssh.connected(), ["box"]);
+
+    docker::disconnect(&host, &ssh).await;
+    assert!(dial(port).await.is_err(), "the tunnel stopped listening");
+    assert!(host.ssh.connected().is_empty(), "nothing else used the SSH connection");
+
+    // Connecting again opens a new tunnel; a terminal on the same host keeps the session open.
+    let port = tunnel_port(&docker::resolve(&host, ssh.clone()).await.unwrap());
+    assert_eq!(dial(port).await.unwrap(), "daemon");
+    let terminal = host.ssh.session("box").await.unwrap();
+    docker::disconnect(&host, &ssh).await;
+    assert!(dial(port).await.is_err());
+    assert_eq!(host.ssh.connected(), ["box"]);
+    assert!(!terminal.is_closed());
+
+    // Nothing to close: a second disconnect and other endpoints are no-ops.
+    docker::disconnect(&host, &ssh).await;
+    docker::disconnect(&host, &DockerEndpoint::Default).await;
+    assert_eq!(host.ssh.connected(), ["box"]);
     host.shutdown().await;
 }

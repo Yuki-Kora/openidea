@@ -13,8 +13,12 @@ describe("Perforce tool window interactions", () => {
     useProjectVcs.setState({ root: "/project", choice: "perforce", provider: "perforce" });
     invoke.mockReset();
     invoke.mockImplementation((command: string) => {
-      if (command === "p4_info") return Promise.resolve({ client: "ws", user: "dev", root: "/project", server: "p4:1666" });
-      if (command === "p4_opened") return Promise.resolve([{ path: "/project/opened.ts", depot: "//depot/opened.ts", action: "edit", change: "default" }]);
+      if (command === "p4_info")
+        return Promise.resolve({ client: "ws", user: "dev", root: "/project", server: "p4:1666" });
+      if (command === "p4_opened")
+        return Promise.resolve([
+          { path: "/project/opened.ts", depot: "//depot/opened.ts", action: "edit", change: "default" },
+        ]);
       return Promise.resolve("");
     });
     useEditorRegistry.setState({ active: null } as never);
@@ -47,7 +51,9 @@ describe("Perforce tool window interactions", () => {
     expect(screen.getByText(/default changelist only/)).toBeTruthy();
     const checkbox = screen.getByRole("checkbox", { name: "Include /project/opened.ts in submit" });
     fireEvent.click(checkbox);
-    fireEvent.change(screen.getByRole("textbox", { name: "Submit description" }), { target: { value: "Change one file" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Submit description" }), {
+      target: { value: "Change one file" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Submit selected files" }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("/project/opened.ts"));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Numbered changelists"));
@@ -63,12 +69,14 @@ describe("Perforce tool window interactions", () => {
 
   it("clears the previous diff while changing files and never restores it after a failed diff", async () => {
     invoke.mockImplementation((command: string, args?: { path: string }) => {
-      if (command === "p4_info") return Promise.resolve({ client: "ws", user: "dev", root: "/project", server: "p4:1666" });
-      if (command === "p4_opened") return Promise.resolve([
-        { path: "/project/first.ts", depot: "//depot/first.ts", action: "edit", change: "default" },
-        { path: "/project/second.ts", depot: "//depot/second.ts", action: "edit", change: "default" },
-        { path: "/project/numbered.ts", depot: "//depot/numbered.ts", action: "edit", change: "123" },
-      ]);
+      if (command === "p4_info")
+        return Promise.resolve({ client: "ws", user: "dev", root: "/project", server: "p4:1666" });
+      if (command === "p4_opened")
+        return Promise.resolve([
+          { path: "/project/first.ts", depot: "//depot/first.ts", action: "edit", change: "default" },
+          { path: "/project/second.ts", depot: "//depot/second.ts", action: "edit", change: "default" },
+          { path: "/project/numbered.ts", depot: "//depot/numbered.ts", action: "edit", change: "123" },
+        ]);
       if (command === "p4_diff" && args?.path.endsWith("first.ts")) return Promise.resolve("old diff contents");
       if (command === "p4_diff") return Promise.reject({ message: "Diff unavailable" });
       return Promise.resolve("");

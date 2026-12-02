@@ -10,7 +10,15 @@ import {
   updateBreakpoint,
   useBreakpoints,
 } from "../breakpoints/store";
-import { adoptSession, useExecutionPoint, useDebug, handleDebugEvent, type DebugSession } from "../state";
+import {
+  adoptSession,
+  selectSession,
+  stopTarget,
+  useExecutionPoint,
+  useDebug,
+  handleDebugEvent,
+  type DebugSession,
+} from "../state";
 import { getContext } from "@/platform/context";
 import styles from "../editor/editor.module.css";
 
@@ -56,6 +64,28 @@ describe("breakpoint gutter", () => {
     updateBreakpoint(ctx.path, bp.id, { enabled: false });
     await flush();
     expect(view.dom.querySelector(`.${styles.disabled}`)?.textContent).toBe("4");
+  });
+});
+
+describe("unbound breakpoint hint", () => {
+  it("shows why the debugger couldn't bind a breakpoint on hover", async () => {
+    localStorage.clear();
+    loadBreakpoints("/proj");
+    const view = makeView("a\nb");
+    toggleBreakpoint(ctx.path, 0);
+    const id = breakpointsOf(ctx.path)[0]!.id;
+    useBreakpoints.setState({ status: { [id]: { verified: false, message: "No loaded code", line: 0 } } });
+    useDebug.setState({ sessions: { 9: { id: 9, status: "running" } as DebugSession } });
+    await flush();
+    const cell = view.dom.querySelector<HTMLElement>(`.cm-lineNumbers .${styles.bp}`)!;
+    const hover = () => cell.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    hover();
+    expect(cell.title).toBe("No loaded code");
+
+    useBreakpoints.setState({ status: { [id]: { verified: true, message: "No loaded code", line: 0 } } });
+    hover();
+    expect(cell.title).toBe("");
+    useDebug.setState({ sessions: {} });
   });
 });
 
@@ -312,6 +342,23 @@ describe("session events", () => {
     handleDebugEvent(77, { kind: "terminated" });
     expect(useDebug.getState().sessions[77]!.status).toBe("terminated");
     expect(getContext().debugSessionActive).toBe(false);
+  });
+
+  it("enables Stop for the selected session tab only (#4738)", () => {
+    adoptSession(80, { name: "server" });
+    adoptSession(81, { name: "client" });
+    selectSession(80);
+    expect(getContext().debugCanStop).toBe(true);
+    expect(stopTarget()?.id).toBe(80);
+    handleDebugEvent(81, { kind: "terminated" });
+    selectSession(81);
+    // The finished session's tab: Stop is off although the server still runs.
+    expect(getContext().debugSessionActive).toBe(true);
+    expect(getContext().debugCanStop).toBe(false);
+    expect(stopTarget()).toBeNull();
+    selectSession(80);
+    expect(getContext().debugCanStop).toBe(true);
+    handleDebugEvent(80, { kind: "terminated" });
   });
 
   it("ignores sessions this window did not start, but adopts children of its own", async () => {

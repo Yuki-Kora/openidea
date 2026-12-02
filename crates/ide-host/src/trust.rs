@@ -1,4 +1,5 @@
 //! User-owned project execution decisions. Project settings never grant trust.
+use crate::catalogue::TrustClass;
 use ide_core::{IdeError, IdeResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,21 @@ impl TrustStore {
 
     pub fn decisions(&self) -> IdeResult<TrustDecisions> {
         self.state.lock().clone()
+    }
+
+    /// Re-reads persisted `project-trust.json` from disk so trust revocations made by another
+    /// OpenIDEA process (e.g. desktop revoking trust while `--scheduler` or `--daemon` runs)
+    /// take effect immediately before scheduled execution.
+    pub fn reload(&self) -> IdeResult<()> {
+        let loaded = match std::fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| IdeError::invalid(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrustDecisions::default()),
+            Err(e) => Err(e.into()),
+        };
+        let mut state = self.state.lock();
+        let res = loaded.as_ref().map(|_| ()).map_err(Clone::clone);
+        *state = loaded;
+        res
     }
 
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
@@ -236,6 +252,38 @@ impl McpServerApprovals {
     }
 }
 
+/// Agent plugin capability approvals ([`ide_agent::plugins::capability_approval_key`]) the user
+/// granted on this machine. Kept out of settings: enablement lives in each harness's own
+/// configuration, and approving what a plugin runs is a per-machine decision.
+pub struct PluginCapabilityApprovals {
+    file: PathBuf,
+    approved: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl PluginCapabilityApprovals {
+    pub fn load(data: &Path) -> Self {
+        let file = data.join("agent-plugin-approvals.json");
+        let approved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { file, approved: Mutex::new(approved) }
+    }
+
+    pub fn snapshot(&self) -> std::collections::BTreeSet<String> {
+        self.approved.lock().clone()
+    }
+
+    pub fn approve(&self, key: String) -> IdeResult<()> {
+        let mut approved = self.approved.lock();
+        if approved.contains(&key) {
+            return Ok(());
+        }
+        let mut next = approved.clone();
+        next.insert(key);
+        persist(&self.file, &next)?;
+        *approved = next;
+        Ok(())
+    }
+}
+
 impl crate::Host {
     pub async fn set_project_trust(&self, path: &Path, trusted: bool, folder: bool) -> IdeResult<()> {
         self.trust.decide(path, trusted, folder)?;
@@ -243,11 +291,43 @@ impl crate::Host {
     }
 
     pub async fn refresh_project_trust(&self) -> IdeResult<()> {
+        // A background project that is being opened read the trust before this decision and
+        // is not among the projects yet: once its open is over, the loop below corrects it.
+        Self::in_place(|| self.mcp_background.wait_for_open());
         for project in self.projects().into_iter().filter(|p| !p.light) {
             let trusted = self.trust.window_trusted(&project.root).unwrap_or(false);
+            let roots = project.content_roots();
             let previous = project.trusted.swap(trusted, std::sync::atomic::Ordering::AcqRel);
+            // Notify workspace windows when an attached-only member's trust changes, even if the
+            // container window's own `window_trusted` boolean did not flip.
+            if let Ok(Some(workspace)) = ide_workspace::workspace::Workspace::load(&project.root) {
+                let mut known = project.member_trust.write();
+                let current_members: std::collections::BTreeSet<PathBuf> =
+                    workspace.projects.into_iter().filter(|m| m != &project.root).collect();
+                known.retain(|k, _| current_members.contains(k));
+                for member in current_members {
+                    let member_trusted = self.trust.trusted(&member).unwrap_or(false);
+                    if known.insert(member.clone(), member_trusted) != Some(member_trusted) {
+                        project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged {
+                            root: member.into(),
+                            trusted: member_trusted,
+                        });
+                    }
+                }
+            }
             if previous == trusted {
                 continue;
+            }
+            // Maven reactor modules outside the project are content roots of a trusted project only.
+            if project.content_roots() != roots {
+                project.refresh_index_scope();
+                let p = project.clone();
+                tokio::task::spawn_blocking(move || p.refresh_repositories());
+                project.sink.emit(ide_core::IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
+            } else if !project.vcs_providers.is_empty() {
+                // Non-Git working copies are found in a trusted project only: they show up (or go) now.
+                let p = project.clone();
+                tokio::task::spawn_blocking(move || p.refresh_backends());
             }
             if let Some(bridge) = &project.kotlin_bridge {
                 bridge.schedule();
@@ -255,22 +335,43 @@ impl crate::Host {
             if let Some(phpstan) = &project.phpstan {
                 phpstan.interrupt();
             }
+            if let Some(swiftlint) = &project.swiftlint {
+                let docs = project.documents.open_documents();
+                swiftlint.trust_changed(trusted, docs.into_iter().filter_map(|d| project.documents.snapshot(d).ok()));
+            }
+            if let Some(watch) = &project.tsc_watch {
+                watch.apply(&self.runtime);
+            }
             if !trusted {
                 if let Some(plugins) = self.plugin_host() {
                     plugins.withdraw_project_run_targets(&project.root);
                 }
                 project.lsp.set_execution_allowed(false);
             }
+            // Before anything runs `git` (a `/usr/bin` shim that follows `DEVELOPER_DIR`): set or cleared.
+            crate::xcode_env::apply(&project);
             project.repos();
             if trusted {
                 if let Some(cmd) = self.environment.project_opened(&project.root, &project.sink) {
                     self.environment.spawn_post_start(cmd, project.root.clone(), project.sink.clone());
                 }
+                self.environment.direnv_opened(&project.root, &project.sink);
+                {
+                    let p = project.clone();
+                    self.runtime.spawn_blocking(move || {
+                        crate::github_auth::apply_to_project(&p);
+                    });
+                }
                 project.lsp.set_execution_allowed(true);
                 project.lsp.prewarm_java_configuration();
             } else {
                 self.environment.project_closed();
+                self.environment.direnv_closed(&project.root);
+                crate::github_auth::clear_project_env(&project);
                 project.agents.shutdown();
+                project.flutter.stop();
+                project.devtools.stop();
+                project.widget_preview.stop();
                 self.processes.kill_project(&project.root);
                 project.notebooks.restrict().await;
                 let windows: Vec<_> = self
@@ -281,6 +382,7 @@ impl crate::Host {
                     .map(|(window, _)| window.clone())
                     .collect();
                 for window in windows {
+                    self.mcp_requests.withdraw(&window);
                     let requests = self.project_requests.write().remove(&window).unwrap_or_default();
                     for request in requests {
                         self.cancel_request(request);
@@ -289,257 +391,25 @@ impl crate::Host {
                 }
             }
             project.lsp.reconfigure().await;
+            crate::ops::sdk::container_python::ensure(self, &project);
             project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged { root: project.root.clone().into(), trusted });
         }
+        // Trust decides which projects are served without a window. The step waits for a
+        // background open under way and reads files: not on an async worker.
+        Self::in_place(|| self.apply_background_policy());
         Ok(())
     }
 }
 
-/// Commands which only inspect/edit source or operate user-owned application state.
-/// New execution commands are denied until deliberately classified here.
-pub fn restricted_command_allowed(cmd: &str) -> bool {
-    if [
-        "fs_",
-        "doc_",
-        "syntax_",
-        "search_",
-        "nav_",
-        "history_",
-        "spell_",
-        "analysis_",
-        "structural_",
-        "refactor_",
-        "bytes_",
-        "window_",
-        "window_group_",
-        "term_",
-        "settings_",
-        "project_trust_",
-        // New Project writes only where the user chose and runs no code of an open project.
-        "scaffold_",
-        "ssh_",
-        "git_credential",
-    ]
-    .iter()
-    .any(|p| cmd.starts_with(p))
-    {
-        return true;
-    }
-    matches!(
-        cmd,
-        "app_info"
-            | "app_build_info"
-            | "app_cli_install"
-            | "app_cli_uninstall"
-            | "app_log_location"
-            | "app_check_update"
-            | "app_update_window_ready"
-            | "app_update_status"
-            | "app_update_announcement"
-            | "app_install_update"
-            | "caches_schedule_invalidation"
-            | "clear_caches"
-            | "clipboard_file_list"
-            | "clipboard_has_files"
-            | "clipboard_image"
-            | "clipboard_set_file_list"
-            | "clipboard_write_text"
-            | "jdk_download_vendors"
-            | "jdk_download_releases"
-            | "jdk_download_location"
-            | "jdk_download"
-            | "jdtls_required_java"
-            | "run_system_env"
-            | "run_gradle_jvm_args_script"
-            | "proxy_check_connection"
-            | "docker_settings"
-            | "docker_save_settings"
-            | "docker_set_registry_password"
-            | "docker_run_env"
-            | "db_console_path"
-            | "db_export_file"
-            | "vcs_write_patch"
-            | "app_metrics"
-            | "app_quit"
-            | "app_cancel_quit"
-            | "app_restart"
-            | "languages"
-            | "menu_refresh"
-            | "menu_model"
-            | "menu_configure"
-            | "menu_set_disabled"
-            | "prepare_workspace_edit"
-            | "apply_workspace_edit"
-            | "undo_workspace_edit"
-            | "redo_workspace_edit"
-            | "lsp_servers"
-            | "lsp_resend_diagnostics"
-            | "recent_projects"
-            | "remove_recent_project"
-            | "recent_project_groups"
-            | "set_recent_project_groups"
-            | "open_project"
-            | "close_project"
-            | "project_current"
-            | "project_roots"
-            | "index_status"
-            | "index_file_extensions"
-            | "jvm_file_presentations"
-            | "deploy_coverage"
-            | "deploy_test_connection"
-            | "find_files"
-            | "find_files_named"
-            | "find_dirs"
-            | "find_symbols"
-            | "mark_recent"
-            | "remove_recent"
-            | "recent_files"
-            | "web_goto"
-            | "path_completions"
-            | "web_unresolved_references"
-            | "project_rename"
-            | "light_edit_open"
-            | "workspace_create"
-            | "workspace_discover_projects"
-            | "workspace_update"
-            | "workspace_attach"
-            | "cancel_request"
-            | "cancel_task"
-            | "log_frontend"
-            | "env_reload"
-            | "remote_invoke"
-            | "remote_current"
-            | "remote_disconnect"
-            | "remote_connect"
-            | "remote_trust_status"
-            | "remote_trust_set"
-            | "remote_bootstrap_list"
-            | "wsl_distros"
-            | "wsl_resolve"
-            | "remote_list"
-            | "remote_open"
-            | "remote_of"
-            | "web_browsers"
-            | "web_url"
-            | "web_open"
-            | "debug_attachable_processes"
-            | "agent_subscribe"
-            | "agent_entries"
-            | "agent_commands"
-            | "agent_unqueue"
-            | "agent_cancel"
-            | "agent_stop_background"
-            | "agent_archive"
-            | "agent_unarchive"
-            | "agent_registry_list"
-            | "agent_registry_install"
-            | "agent_registry_remove"
-            | "agent_mcp_list"
-            | "agent_mcp_save"
-            | "agent_mcp_set_enabled"
-            | "agent_mcp_remove"
-            | "agent_mcp_import"
-            | "coverage_import"
-            | "system_font_families"
-            | "user_font_data"
-            | "plugin_subscribe"
-            | "plugin_list"
-            | "plugin_set_active_file"
-            | "plugin_set_theme"
-            | "plugin_set_theme_frame"
-            | "plugin_catalog"
-            | "plugin_assets"
-            | "plugin_set_ui_locale"
-            | "plugin_market"
-            | "plugin_market_url"
-            | "plugin_set_market_url"
-            | "plugin_market_download"
-            | "plugin_unpack_package"
-            | "plugin_stage_package"
-            | "plugin_preview_install"
-            | "plugin_read_intellij_theme"
-            | "plugin_installed_intellij_themes"
-            | "notebook_open"
-            | "notebook_get"
-            | "notebook_edit"
-            | "notebook_save"
-            | "notebook_undo"
-            | "notebook_redo"
-            | "notebook_reload"
-            | "notebook_close"
-            | "notebook_interrupt"
-            | "run_stop"
-            | "run_list"
-            | "debug_stop"
-            | "debug_sessions"
-            | "vcs_clone"
-            | "vcs_init"
-            | "vcs_status"
-            | "vcs_roots"
-            | "vcs_branch_info"
-            | "vcs_line_hunks"
-            | "vcs_file_at"
-            | "vcs_blame"
-            | "vcs_block_history"
-            | "vcs_log"
-            | "vcs_log_refs"
-            | "vcs_log_users"
-            | "vcs_log_details"
-            | "vcs_log_details_batch"
-            | "vcs_revision_children"
-            | "vcs_revision_files"
-            | "vcs_open_external_log"
-            | "vcs_commit_files"
-            | "vcs_commits_changes"
-            | "vcs_branches"
-            | "vcs_stashes"
-            | "vcs_conflict_versions"
-            | "vcs_diff_text"
-            | "vcs_diff_hunks"
-            | "vcs_detected_git"
-            | "vcs_config_get"
-            | "vcs_tags"
-            | "vcs_remotes"
-            | "vcs_worktrees"
-            | "vcs_diff_with_worktree"
-            | "vcs_compare_scope"
-            | "vcs_compare_paths"
-            | "vcs_diff_revisions"
-            | "vcs_diff_numstat"
-            | "vcs_merge_base"
-            | "vcs_has_hook"
-            | "vcs_shelves"
-            | "vcs_shelf_patch"
-            | "vcs_changelists_load"
-    ) || cmd.starts_with("plugin:")
-}
-
-/// Commands that change which plugin code runs: allowed where no project is open (the
-/// welcome screen), otherwise only in a trusted project.
-pub fn projectless_command_allowed(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "plugin_install_dir"
-            | "plugin_uninstall"
-            | "plugin_set_enabled"
-            | "plugin_grant"
-            | "plugin_set_capability"
-            | "plugin_revoke_net_host"
-            | "plugin_choose_program"
-            | "plugin_program"
-            | "plugin_roll_back"
-            | "plugin_reload"
-    )
-}
-
 impl crate::Host {
-    pub fn authorize_command(&self, window: &str, command: &str) -> IdeResult<()> {
-        if restricted_command_allowed(command) {
+    /// Whether `window` may run a command of class `trust`.
+    pub fn authorize(&self, window: &str, trust: TrustClass) -> IdeResult<()> {
+        if trust == TrustClass::Always {
             return Ok(());
         }
         match self.project(window) {
             Ok(project) => project.require_trust(),
-            Err(_) if projectless_command_allowed(command) => Ok(()),
+            Err(_) if trust == TrustClass::OutsideRestricted => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -563,10 +433,6 @@ impl TrustStore {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn restricted_mode_allows_clipboard_write_text() {
-        assert!(super::restricted_command_allowed("clipboard_write_text"));
-    }
 
     #[test]
     fn remote_project_decisions_are_kept_on_this_machine() {

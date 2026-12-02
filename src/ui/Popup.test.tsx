@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { getContext, setContext } from "@/platform/context";
 import { registerAction } from "@/platform/actions";
+import { usePlatform } from "@/platform/platformInfo";
 import { Popup } from "./Popup";
 import { ContextMenuHost, Menu, MenuList, hideContextMenu, showContextMenu, useContextMenuStore } from "./Menu";
 import menuStyles from "./Menu.module.css";
@@ -114,6 +115,7 @@ describe("Popup", () => {
     );
     const popup = screen.getByRole("dialog", { name: "Branches" });
     expect([popup.style.width, popup.style.height]).toEqual(["400px", "300px"]);
+    expect(popup.hasAttribute("data-resized")).toBe(true);
     // jsdom lays nothing out: the popup measures what its style says, at the origin.
     popup.getBoundingClientRect = () =>
       new DOMRect(0, 0, parseFloat(popup.style.width), parseFloat(popup.style.height));
@@ -136,6 +138,7 @@ describe("Popup", () => {
       </Popup>,
     );
     expect(screen.getByRole("dialog", { name: "Menu" }).style.width).toBe("");
+    expect(screen.getByRole("dialog", { name: "Menu" }).hasAttribute("data-resized")).toBe(false);
     expect(screen.queryByRole("separator", { name: "Resize" })).toBeNull();
   });
 });
@@ -171,6 +174,30 @@ describe("Menu", () => {
     expect(onClose).toHaveBeenCalled();
     expect(actionRun).toHaveBeenCalled();
     dispose();
+  });
+});
+
+describe("Context menu selection", () => {
+  it("leaves the caret in a field the chosen row focused instead of restoring the page selection", async () => {
+    render(
+      <>
+        <p>quoted text</p>
+        <textarea aria-label="composer" />
+        <ContextMenuHost />
+      </>,
+    );
+    const field = screen.getByRole("textbox", { name: "composer" });
+    const range = document.createRange();
+    range.selectNodeContents(screen.getByText("quoted text"));
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+    act(() => showContextMenu({ x: 0, y: 0 }, [{ label: "Quote", run: () => field.focus() }]));
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole("menuitem", { name: "Quote" }), { key: "Enter" });
+      await Promise.resolve();
+    });
+    expect(field).toHaveFocus();
+    expect(document.getSelection()!.toString()).toBe("");
   });
 });
 
@@ -263,6 +290,32 @@ describe("Menu action enablement", () => {
     }
   });
 
+  it("runs an item's modifier action on ⌘-click (macOS) or Ctrl-click, and shows its hint", () => {
+    const os = usePlatform.getState().os;
+    try {
+      for (const [platform, mod] of [
+        ["macos", { metaKey: true }],
+        ["linux", { ctrlKey: true }],
+      ] as const) {
+        usePlatform.setState({ os: platform });
+        const run = vi.fn();
+        const only = vi.fn();
+        const items = [{ label: "frontend", run, runWithModifier: only, hint: "Only frontend" }];
+        const { unmount } = render(<MenuList items={items} onDone={() => {}} />);
+        const row = screen.getByRole("menuitem", { name: /frontend/ });
+        expect(row).toHaveAttribute("title", "Only frontend");
+        fireEvent.click(row);
+        expect(run).toHaveBeenCalledTimes(1);
+        fireEvent.click(row, mod);
+        expect(only).toHaveBeenCalledTimes(1);
+        expect(run).toHaveBeenCalledTimes(1);
+        unmount();
+      }
+    } finally {
+      usePlatform.setState({ os });
+    }
+  });
+
   it("highlights the row under the pointer without moving focus", () => {
     render(
       <MenuList
@@ -281,6 +334,17 @@ describe("Menu action enablement", () => {
     expect(save.className).toContain(menuStyles.active);
     expect(open.className).not.toContain(menuStyles.active);
     expect(open).toHaveFocus();
+  });
+
+  it("keeps a right-click in a menu from reaching the components behind it", () => {
+    const behind = vi.fn((e: { defaultPrevented: boolean }) => e.defaultPrevented);
+    render(
+      <div onContextMenu={(e) => behind(e)}>
+        <MenuList items={[{ label: "Recent", run: () => undefined }]} onDone={() => {}} />
+      </div>,
+    );
+    fireEvent.contextMenu(screen.getByRole("menuitem", { name: "Recent" }));
+    expect(behind).toHaveReturnedWith(true);
   });
 
   it("reports a hovered row once and lets the keyboard continue from it", () => {

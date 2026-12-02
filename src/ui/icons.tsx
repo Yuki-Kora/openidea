@@ -1,7 +1,8 @@
 /**
  * Icon set: JetBrains new-UI ("expui") icons from intellij-community / intellij-plugins
  * (Apache-2.0 / MIT, see THIRD_PARTY_LICENSES.md), vendored as-is under
- * `./expui/<group>/<name>.svg` with their `_dark` and `@20x20` variants. File types
+ * `./expui/<group>/<name>.svg` with their `_dark` and `@20x20` variants; `./expui/flutter/`
+ * holds the Flutter plugin's tool window icons (BSD-3-Clause). File types
  * whose JetBrains icons are not open source use OpenIDEA's own icons drawn in the same
  * style, under `./openidea/<group>/<name>.svg` (paths prefixed `openidea/`). Project type
  * logos under `./brands/` come from Simple Icons (CC0-1.0; see THIRD_PARTY_LICENSES.md). Names are the
@@ -20,7 +21,7 @@
  * - Element ids (clip paths) are made unique per instance: WebKit can't resolve
  *   references into `display: none` subtrees, so ids must never be shared.
  */
-import { useId, useMemo, type CSSProperties } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, type CSSProperties } from "react";
 import clsx from "clsx";
 import { create } from "zustand";
 import styles from "./icons.module.css";
@@ -40,7 +41,9 @@ const ICONS = {
   "project-dart": "brands/dart",
   "project-django": "brands/django",
   "project-dotnet": "brands/dotnet",
+  "project-electron": "brands/electron",
   "project-elixir": "brands/elixir",
+  "project-expo": "brands/expo",
   "project-express": "brands/express",
   "project-fastapi": "brands/fastapi",
   "project-flask": "brands/flask",
@@ -66,7 +69,11 @@ const ICONS = {
   "project-spring-boot": "brands/spring-boot",
   "project-sveltekit": "brands/sveltekit",
   "project-swift": "brands/swift",
+  "project-apple-app": "openidea/projects/appleApp",
+  "project-apple-framework": "openidea/projects/appleFramework",
   "project-symfony": "brands/symfony",
+  "project-vue": "brands/vue",
+  "project-xcode": "brands/xcode",
   "project-zig": "brands/zig",
   // Files & folders
   folder: "nodes/folder",
@@ -89,6 +96,7 @@ const ICONS = {
   exception: "nodes/exception",
   "jvm-test": "nodes/test",
   "runnable-mark": "nodes/runnableMark",
+  "symlink-mark": "nodes/symlink",
   "kotlin-object": "kotlin/objectKotlin",
   "spring-config": "openidea/runConfigurations/springBoot",
   "gradle-project": "gradle/gradle",
@@ -103,6 +111,8 @@ const ICONS = {
   "file-text": "fileTypes/text",
   "file-json": "fileTypes/json",
   "file-md": "fileTypes/markdown",
+  "file-word": "openidea/fileTypes/word",
+  "file-pdf": "openidea/fileTypes/pdf",
   "file-image": "fileTypes/image",
   paperclip: "openidea/general/paperclip",
   image: "openidea/general/image",
@@ -121,6 +131,7 @@ const ICONS = {
   "file-vue": "fileTypes/vue",
   "file-svelte": "openidea/fileTypes/svelte",
   "file-jsp": "openidea/fileTypes/jsp",
+  "file-freemarker": "openidea/fileTypes/freemarker",
   "file-astro": "fileTypes/astro",
   "file-yaml": "fileTypes/yaml",
   "file-toml": "fileTypes/toml",
@@ -165,6 +176,7 @@ const ICONS = {
   "file-fsharp": "openidea/fileTypes/fsharp",
   "file-swift": "fileTypes/swiftLang",
   "file-go": "openidea/fileTypes/go",
+  "file-go-test": "openidea/fileTypes/goTest",
   "file-gomod": "openidea/fileTypes/goMod",
   "file-gowork": "openidea/fileTypes/goWork",
   "file-rust": "fileTypes/rust",
@@ -177,8 +189,11 @@ const ICONS = {
   "file-godot": "openidea/fileTypes/godot",
   "file-gdshader": "openidea/fileTypes/gdshader",
   "file-asciidoc": "openidea/fileTypes/asciidoc",
+  "file-typst": "openidea/fileTypes/typst",
   "file-d": "openidea/fileTypes/d",
+  "file-gherkin": "openidea/fileTypes/gherkin",
   "file-prisma": "openidea/fileTypes/prisma",
+  "file-slint": "openidea/fileTypes/slint",
   "file-dart": "openidea/fileTypes/dart",
   "file-elixir": "openidea/fileTypes/elixir",
   "file-erlang": "openidea/fileTypes/erlang",
@@ -245,6 +260,7 @@ const ICONS = {
   "toolwindow-database": "openidea/toolwindows/database",
   "toolwindow-agents": "openidea/toolwindows/agents",
   "toolwindow-graphql": "openidea/toolwindows/graphql",
+  "toolwindow-sbt": "openidea/toolwindows/sbt",
   // Coding agents (logos via Paseo)
   "agent-claude": "openidea/agents/claude",
   "agent-codex": "openidea/agents/codex",
@@ -261,14 +277,48 @@ const ICONS = {
   "agent-kiro": "openidea/agents/kiro",
   "agent-vibe": "openidea/agents/vibe",
   "agent-omp": "openidea/agents/omp",
+  "agent-hermes": "openidea/agents/hermes",
+  "agent-deepseek-harness": "brands/deepseek",
+  "agent-agoragentic-acp": "openidea/agents/agoragentic-acp",
+  "agent-amp-acp": "openidea/agents/amp-acp",
+  "agent-antigravity-acp": "openidea/agents/antigravity-acp",
+  "agent-autohand": "openidea/agents/autohand",
+  "agent-bob": "openidea/agents/bob",
+  "agent-cline": "openidea/agents/cline",
+  "agent-codebuddy-code": "openidea/agents/codebuddy-code",
+  "agent-cortex-code": "openidea/agents/cortex-code",
+  "agent-corust-agent": "openidea/agents/corust-agent",
+  "agent-crow-cli": "openidea/agents/crow-cli",
+  "agent-deepagents": "openidea/agents/deepagents",
+  "agent-devin": "openidea/agents/devin",
+  "agent-dimcode": "openidea/agents/dimcode",
+  "agent-dirac": "openidea/agents/dirac",
+  "agent-factory-droid": "openidea/agents/factory-droid",
+  "agent-fast-agent": "openidea/agents/fast-agent",
+  "agent-glm-acp-agent": "openidea/agents/glm-acp-agent",
+  "agent-grok-build": "openidea/agents/grok-build",
+  "agent-harn": "openidea/agents/harn",
+  "agent-junie": "openidea/agents/junie",
+  "agent-kilo": "openidea/agents/kilo",
+  "agent-kimchi": "openidea/agents/kimchi",
+  "agent-minimax-code": "openidea/agents/minimax-code",
+  "agent-minion-code": "openidea/agents/minion-code",
+  "agent-muse-code": "openidea/agents/muse-code",
+  "agent-nova": "openidea/agents/nova",
+  "agent-pi-acp": "openidea/agents/pi-acp",
+  "agent-poolside": "openidea/agents/poolside",
+  "agent-sigit": "openidea/agents/sigit",
+  "agent-stakpak": "openidea/agents/stakpak",
+  "agent-vtcode": "openidea/agents/vtcode",
   "toolwindow-maven": "toolwindows/maven",
   "toolwindow-gradle": "toolwindows/gradle",
   "toolwindow-build": "toolwindows/build",
-  // Python environment sources: virtualenv / conda / uv / Poetry, and version managers (pyenv, mise, asdf).
+  // Python environment sources: virtualenv / conda / uv / Poetry / Hatch, and version managers (pyenv, mise, asdf).
   "python-venv": "openidea/python/venv",
   "python-conda": "openidea/python/conda",
   "python-uv": "openidea/python/uv",
   "python-poetry": "openidea/python/poetry",
+  "python-hatch": "openidea/python/hatch",
   "python-versions": "openidea/python/versions",
   // General UI
   "chevron-right": "general/chevronRight",
@@ -277,6 +327,8 @@ const ICONS = {
   "chevron-up": "general/chevronUp",
   "chevron-left": "general/chevronLeft",
   close: "general/close",
+  "project-tab-close": "general/windowClose",
+  "project-tab-close-hovered": "general/windowCloseHovered",
   plus: "general/add",
   minus: "general/remove",
   check: "actions/checked",
@@ -296,15 +348,19 @@ const ICONS = {
   refresh: "general/refresh",
   quote: "openidea/general/quote",
   settings: "general/settings",
+  "project-structure": "general/projectStructure",
   help: "openidea/general/help",
   "page-first": "openidea/general/pageFirst",
   "page-last": "openidea/general/pageLast",
   sliders: "openidea/general/sliders",
+  layers: "openidea/general/layers",
   "graphql-variables": "openidea/general/graphqlVariables",
   layout: "general/layout",
   split: "general/splitVertically",
   "split-horizontal": "general/splitHorizontally",
   "editor-only": "general/editorOnly",
+  "swap-panels": "actions/swapPanels",
+  "external-tools": "general/externalTools",
   "editor-preview": "general/editorPreview",
   "preview-details": "general/previewHorizontally",
   "preview-only": "general/previewOnly",
@@ -316,6 +372,7 @@ const ICONS = {
   "actual-size": "openidea/general/actualZoom",
   chessboard: "openidea/general/chessboard",
   eyedropper: "openidea/general/eyedropper",
+  archive: "openidea/general/archive",
   minimize: "general/openInToolWindow",
   "main-menu": "openidea/general/mainMenu",
   "window-minimize": "openidea/general/windowMinimize",
@@ -355,6 +412,7 @@ const ICONS = {
   keyboard: "general/keyboard",
   bulb: "codeInsight/intentionBulb",
   "bulb-fix": "codeInsight/quickfixBulb",
+  skills: "openidea/agents/skills",
   package: "nodes/package",
   plugin: "nodes/plugin",
   "soft-wrap": "general/softWrap",
@@ -372,6 +430,7 @@ const ICONS = {
   "db-foreign-key": "openidea/database/foreignKey",
   "db-index": "openidea/database/index",
   "db-schema": "openidea/database/schema",
+  "db-database": "openidea/database/database",
   "db-console": "openidea/database/console",
   "db-matview": "openidea/database/matview",
   "db-routine": "openidea/database/routine",
@@ -379,6 +438,7 @@ const ICONS = {
   "db-sequence": "openidea/database/sequence",
   "db-plan": "openidea/database/plan",
   "db-chart": "openidea/database/chart",
+  "db-in-editor-results": "openidea/database/inEditorResults",
   "db-sort": "openidea/database/sort",
   "db-folder": "openidea/database/folder",
   "db-add": "openidea/database/addDropdown",
@@ -387,6 +447,7 @@ const ICONS = {
   "db-sqlite": "openidea/database/sqlite",
   "db-postgres": "openidea/database/postgres",
   "db-clickhouse": "openidea/database/clickhouse",
+  "db-duckdb": "openidea/database/duckdb",
   "db-mysql": "openidea/database/mysql",
   "db-sqlserver": "openidea/database/sqlserver",
   "db-oracle": "openidea/database/oracle",
@@ -404,7 +465,10 @@ const ICONS = {
   "db-timescale": "openidea/database/timescale",
   "db-yugabyte": "openidea/database/yugabyte",
   export: "openidea/general/export",
+  artifact: "openidea/general/artifact",
   web: "openidea/general/web",
+  remote: "openidea/general/remote",
+  "file-new": "openidea/general/newFile",
   "browser-chrome": "openidea/browsers/chrome",
   "browser-chromium": "openidea/browsers/chromium",
   "browser-firefox": "openidea/browsers/firefox",
@@ -431,12 +495,19 @@ const ICONS = {
   "test-pending": "run/testNotRunYet",
   "test-show-passed": "run/showPassed",
   "test-show-ignored": "run/showIgnored",
+  "test-sort": "runConfigurations/sortByDuration",
   debug: "run/debug",
   "run-coverage": "run/runWithCoverage",
   profile: "run/profile",
   "toolwindow-coverage": "toolwindows/coverage",
   "toolwindow-profiler": "toolwindows/profiler",
   "toolwindow-logcat": "openidea/fileTypes/log",
+  "toolwindow-flutter-inspector": "flutter/inspector",
+  "toolwindow-flutter-devtools": "flutter/devTools",
+  "toolwindow-flutter-deep-links": "flutter/deepLinks",
+  "toolwindow-flutter-extensions": "flutter/extensions",
+  "toolwindow-flutter-property-editor": "flutter/propertyEditor",
+  "toolwindow-flutter-widget-preview": "flutter/widgetPreview",
   "gutter-navigate": "general/autoscrollToSource",
   "gutter-run": "gutter/run",
   "gutter-run-all": "actions/runAll",
@@ -450,13 +521,19 @@ const ICONS = {
   "gutter-javadoc-edit": "gutter/javadocEdit",
   stop: "run/stop",
   rerun: "run/rerun",
+  "rerun-automatically": "actions/rerunAutomatically",
   "hot-reload": "openidea/general/hotReload",
   "rerun-filled": "run/rerun_stroke",
   "restart-debug": "run/restartDebug",
   "restart-debug-filled": "run/restartDebug_stroke",
   "stop-filled": "run/stop_stroke",
   resume: "run/resume",
+  "agent-resume": "openidea/agents/resume",
   pause: "run/pause",
+  "thread-running": "openidea/debugger/threadRunning",
+  "thread-suspended": "openidea/debugger/threadSuspended",
+  "thread-breakpoint": "openidea/debugger/threadBreakpoint",
+  "thread-dump": "openidea/debugger/threadDump",
   "step-over": "run/stepOver",
   "step-into": "run/stepInto",
   "step-out": "run/stepOut",
@@ -478,6 +555,7 @@ const ICONS = {
   "mute-breakpoint": "run/muteBreakpoints",
   "view-breakpoints": "run/viewBreakpoints",
   "heap-snapshot": "actions/profileMemory",
+  "stream-trace": "openidea/general/streamTrace",
   // Build tools (Maven / Gradle tool windows)
   "maven-project": "maven/mavenProject",
   "maven-module": "maven/mavenModule",
@@ -510,6 +588,8 @@ const ICONS = {
   "vcs-outgoing": "vcs/changesPush@12x12",
   diff: "vcs/diff",
   revert: "vcs/revert",
+  patch: "vcs/patch",
+  "cherry-pick": "vcs/cherryPick",
   // The merge tool's own controls (IntelliJ's AllIcons.Diff)
   "diff-side-by-side": "diff/sideBySide",
   "diff-unified": "diff/unified",
@@ -532,6 +612,8 @@ const ICONS = {
   "star-outline": "openidea/vcs/notFavorite",
   tag: "openidea/vcs/tag",
   "current-branch": "openidea/vcs/currentBranch",
+  // A Subversion root: a central repository with two working copies (OpenIDEA's own drawing).
+  subversion: "openidea/vcs/subversion",
   // Code review / GitHub pull requests (collaboration-tools, GitHub plugin, DVCS)
   "branch-label": "vcs/branchLabel",
   "current-branch-label": "vcs/currentBranchLabel",
@@ -546,6 +628,8 @@ const ICONS = {
   "github-timeline": "github/timeline",
   "github-issue-open": "github/issueOpened",
   "github-issue-closed": "github/issueClosed",
+  "issue-open": "openidea/vcs/issueOpen",
+  "issue-closed": "openidea/vcs/issueClosed",
   "github-local-branch": "github/localBranch",
   "github-warning": "github/githubWarning",
   "add-emoji": "github/addEmoji",
@@ -705,13 +789,20 @@ export function setFileIconTheme(theme: FileIconTheme | null) {
   useFileIconRevision.setState((n) => n + 1, true);
 }
 
-/** The icon theme's icon for a plain folder, or null to keep the built-in one. */
+/** The icon theme's (or plugin path provider's) icon for a plain folder, or null to keep the built-in one. */
 export function themedFolderIconName(
   folderName: string,
   expanded = false,
   holdsOpenFile = false,
   path: string | null = null,
 ): IconName | null {
+  if (path) {
+    const normalized = path.replace(/\\/g, "/");
+    for (const provide of pathIconProviders) {
+      const icon = provide(normalized);
+      if (icon && iconPath(icon)) return icon as IconName;
+    }
+  }
   return (fileIconTheme?.folder(folderName, expanded, holdsOpenFile, path) ?? null) as IconName | null;
 }
 
@@ -806,10 +897,35 @@ const EMPTY: Prepared = { viewBox: "0 0 16 16", html: "", hasIds: false, mono: t
 
 const withIds = (p: Prepared, prefix: string) => (p.hasIds ? p.html.replace(/__ID__/g, prefix) : p.html);
 
+/** Parsed markup by source, cloned into each icon: a tree or list mounts dozens of the same icon
+ *  per frame, and parsing `innerHTML` for each one costs more than the rest of the row. */
+const parsed = new Map<string, SVGSVGElement>();
+
+function fillIcon(svg: SVGSVGElement, html: string, shared: boolean) {
+  let source = shared ? parsed.get(html) : undefined;
+  if (!source) {
+    source = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    source.innerHTML = html;
+    if (shared) parsed.set(html, source);
+  }
+  svg.replaceChildren(...Array.from(source.childNodes, (n) => n.cloneNode(true)));
+}
+
 // ---------------------------------------------------------------------------
 
+/** Largest `data:` image accepted as an icon (an avatar or a status badge a plugin fetched). */
+const MAX_IMAGE_ICON = 64 * 1024;
+
+/** A small raster image given as a `data:` URI (PNG, JPEG, GIF, WebP), shown in place of an icon. */
+function isImageIcon(name: string): boolean {
+  return name.length <= MAX_IMAGE_ICON && /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/.test(name);
+}
+
 export interface IconProps {
-  /** Icon name; unknown names render the generic file icon. `symbol-<kind>` renders a symbol node icon. */
+  /**
+   * Icon name; unknown names render the generic file icon. `symbol-<kind>` renders a symbol node icon,
+   * and a raster `data:` image URI (see `isImageIcon`) renders that image.
+   */
   name: IconName | (string & {});
   size?: number;
   className?: string;
@@ -818,17 +934,42 @@ export interface IconProps {
   label?: string;
 }
 
-export function Icon({ name, size = 16, className, style, label }: IconProps) {
+export function Icon(props: IconProps) {
+  return isImageIcon(props.name) ? <ImageIcon {...props} /> : <SvgIcon {...props} />;
+}
+
+function ImageIcon({ name, size = 16, className, style, label }: IconProps) {
+  return (
+    <img
+      className={clsx(styles.icon, styles.image, className)}
+      style={style}
+      src={name}
+      width={size}
+      height={size}
+      alt={label ?? ""}
+      aria-hidden={label ? undefined : true}
+      draggable={false}
+    />
+  );
+}
+
+function SvgIcon({ name, size = 16, className, style, label }: IconProps) {
   useFileIconRevision();
   const uid = useId();
   const path = iconPath(name);
   const p = (path && prepare(path, size >= 18)) || prepare(ICONS.file, size >= 18) || EMPTY;
   const html = useMemo(() => withIds(p, `i${uid.replace(/[^a-zA-Z0-9_-]/g, "")}-`), [p, uid]);
+  const ref = useRef<SVGSVGElement>(null);
+  useLayoutEffect(() => {
+    // Markup with per-instance ids is unique to this icon: nothing to share.
+    if (ref.current) fillIcon(ref.current, html, !p.hasIds);
+  }, [html, p.hasIds]);
   if (!path && name.startsWith("symbol-")) {
     return <SymbolBadge kind={name.slice(7)} className={className} style={style} />;
   }
   return (
     <svg
+      ref={ref}
       className={clsx(styles.icon, p.mono && styles.mono, className)}
       style={style}
       width={size}
@@ -839,7 +980,6 @@ export function Icon({ name, size = 16, className, style, label }: IconProps) {
       role={label ? "img" : undefined}
       aria-label={label}
       focusable="false"
-      dangerouslySetInnerHTML={{ __html: html }}
     />
   );
 }
@@ -982,7 +1122,7 @@ const FILE_NAMES = table({
   "file-makefile": "makefile gnumakefile bsdmakefile makefile.am makefile.in kbuild",
   "file-cmake": "cmakelists.txt cmakecache.txt",
   "file-perl": "makefile.pl build.pl cpanfile",
-  "file-git": ".gitattributes .gitmodules .gitconfig .git-blame-ignore-revs .mailmap",
+  "file-git": ".gitattributes .gitmodules .gitconfig .git-blame-ignore-revs .mailmap .worktreeinclude",
   "file-ignored":
     ".gitignore .gitignore_global .dockerignore .npmignore .prettierignore .eslintignore .stylelintignore .hgignore .ignore .rgignore " +
     ".fdignore .helmignore .vscodeignore .gcloudignore .slugignore .cfignore .bzrignore .containerignore",
@@ -1045,23 +1185,27 @@ const EXT_ICONS = table({
   "file-vue": "vue",
   "file-svelte": "svelte",
   "file-jsp": "jsp jspx jspf jsph tag tagf tagx",
+  "file-freemarker": "ftl ftlh ftlx",
   "file-astro": "astro",
-  "file-json": "json jsonc json5 jsonl ndjson geojson topojson webmanifest har avsc code-workspace code-snippets map",
+  "file-json":
+    "json jsonc json5 jsonl ndjson geojson topojson webmanifest har avsc code-workspace code-snippets map uproject uplugin xcstrings",
   "file-md": "md mdx markdown mdown mkd mkdn mdwn ronn workbook",
+  "file-word": "doc docx rtf odt",
+  "file-pdf": "pdf",
   "file-rst": "rst",
   "file-yaml": "yaml yml",
   "file-toml": "toml",
   "file-text": "txt text",
   "file-log": "log",
   "file-csv": "csv tsv",
-  "file-html": "html htm shtml html.tmpl djhtml",
+  "file-html": "html htm shtml html.tmpl djhtml jinja jinja2 j2",
   "file-xhtml": "xhtml",
   "file-css": "css pcss postcss",
   "file-less": "less",
   "file-sass": "sass",
   "file-scss": "scss",
   "file-xml":
-    "xml xsl xslt plist csproj fsproj vbproj props targets nuspec xaml axaml resx wsdl fxml iml jnlp rss atom " +
+    "xml xsl xslt plist entitlements xcprivacy csproj fsproj vbproj props targets nuspec xaml axaml resx wsdl fxml iml jnlp rss atom " +
     "xliff xlf storyboard xib tld pom",
   "file-xsd": "xsd",
   "file-shell": "sh bash zsh ksh ash dash bats fish command",
@@ -1072,11 +1216,11 @@ const EXT_ICONS = table({
   "file-proto": "proto",
   "file-image": "png jpg jpeg gif svg webp ico icns bmp tif tiff avif",
   "file-archive": "zip tar gz tgz bz2 xz zst 7z rar jar war whl egg",
-  "file-config": "ini cfg conf cnf inf reg url desktop service socket timer config",
+  "file-config": "ini cfg conf cnf inf reg url desktop service socket timer config xcconfig",
   "file-dotenv": "env",
   "file-lock": "lock lockb",
   "file-ignored": "dockerignore gitignore",
-  "file-properties": "properties prefs",
+  "file-properties": "properties prefs strings",
   "file-font": "ttf otf woff woff2",
   "file-patch": "patch diff rej",
   "file-java": "java",
@@ -1096,7 +1240,7 @@ const EXT_ICONS = table({
   "file-csharp": "cs csx",
   "file-fsharp": "fs fsi fsx",
   "file-swift": "swift swiftinterface",
-  "file-go": "go",
+  "file-go": "go gotmpl tmpl",
   "file-rust": "rs",
   "file-ruby": "rb rake gemspec ru rbi jbuilder podspec erb rhtml",
   "file-lua": "lua luau rockspec",
@@ -1105,8 +1249,11 @@ const EXT_ICONS = table({
   "file-godot": "tscn tres godot import",
   "file-gdshader": "gdshader gdshaderinc",
   "file-asciidoc": "adoc asciidoc",
+  "file-typst": "typ",
   "file-d": "d di",
+  "file-gherkin": "feature",
   "file-prisma": "prisma",
+  "file-slint": "slint",
   "file-dart": "dart",
   "file-elixir": "ex exs",
   "file-erlang": "erl hrl escript app.src",
@@ -1131,6 +1278,8 @@ const EXT_ICONS = table({
 
 /** Source files for languages without a file-type icon. */
 const CODE_EXT = new Set(["nim", "wit", "wat", "sol", "v", "sv"]);
+const JINJA_EXT = new Set(["jinja", "jinja2", "j2"]);
+const GENERIC_ICONS: ReadonlySet<IconName> = new Set(["file-text", "file-unknown", "file-code"]);
 
 let iconOverride: ((fileName: string) => IconName | null) | null = null;
 
@@ -1139,12 +1288,25 @@ export function setFileIconOverride(resolve: ((fileName: string) => IconName | n
   iconOverride = resolve;
 }
 
-/** Icons for particular files (plugin `fileIcons`), newest first: after the user's, before the icon theme's. */
+/** Icons for exact project paths (plugin `decorations.set-file-icon`), newest first: before filename globs. */
+let pathIconProviders: ReadonlyArray<(path: string) => string | null> = [];
+
+/** Icons for particular files (plugin `fileIcons`), newest first: after path providers, before the icon theme's. */
 let fileIconProviders: ReadonlyArray<(fileName: string, path: string | null) => string | null> = [];
 
 /** Bumps the file-icon revision so mounted trees and editor tabs re-resolve icons. */
 export function bumpFileIconRevision() {
   useFileIconRevision.setState((n) => n + 1, true);
+}
+
+/** Adds an exact-path icon provider for files and plain folders; the returned function removes it. */
+export function addPathIconProvider(resolve: (path: string) => string | null): () => void {
+  pathIconProviders = [resolve, ...pathIconProviders];
+  bumpFileIconRevision();
+  return () => {
+    pathIconProviders = pathIconProviders.filter((p) => p !== resolve);
+    bumpFileIconRevision();
+  };
 }
 
 /** Adds a file icon provider (an `ext:` or built-in icon name or null); the returned function removes it. */
@@ -1161,18 +1323,32 @@ export function addFileIconProvider(resolve: (fileName: string, path: string | n
 export function fileIconName(fileName: string, path: string | null = null): IconName {
   const custom = iconOverride?.(fileName);
   if (custom) return custom;
+  if (path) {
+    const normalized = path.replace(/\\/g, "/");
+    for (const provide of pathIconProviders) {
+      const icon = provide(normalized);
+      if (icon && iconPath(icon)) return icon as IconName;
+    }
+  }
   for (const provide of fileIconProviders) {
     const icon = provide(fileName, path);
     if (icon && iconPath(icon)) return icon as IconName;
   }
   const themed = fileIconTheme?.file(fileName, path);
   if (themed) return themed as IconName;
+  // A file `go test` builds as a test: the name is case-sensitive, and `_…` / `.…` files are ignored.
+  if (/^[^._].*_test\.go$/.test(fileName)) return "file-go-test";
   const lower = fileName.toLowerCase();
   const named = FILE_NAMES[lower] ?? NAME_PATTERNS.find(([re]) => re.test(lower))?.[1];
   if (named) return named;
   const dot = lower.lastIndexOf(".");
   if (dot <= 0) return "file-text";
   const ext = lower.slice(dot + 1);
+  // A Jinja2 template has the icon of what it renders (`nginx.conf.j2`); HTML when the name doesn't tell.
+  if (JINJA_EXT.has(ext)) {
+    const inner = fileIconName(fileName.slice(0, dot));
+    if (!GENERIC_ICONS.has(inner)) return inner;
+  }
   const prev = lower.lastIndexOf(".", dot - 1);
   const ext2 = prev > 0 ? lower.slice(prev + 1) : undefined;
   const icon = (ext2 && EXT_ICONS[ext2]) || EXT_ICONS[ext];

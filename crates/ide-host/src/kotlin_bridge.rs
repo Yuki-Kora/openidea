@@ -2,7 +2,7 @@
 
 use ide_build::kotlin_bridge::{self, Outcome, ProjectLibraries};
 use ide_core::event::NotifyLevel;
-use ide_core::{CancellationToken, Diagnostic, IdeEvent, Pos, Range, Severity, SharedSink};
+use ide_core::{CancellationToken, Diagnostic, IdeEvent, Pos, Range, Severity, SharedSink, TaskId};
 use ide_lsp::LspManager;
 use ide_workspace::SettingsStore;
 use ide_workspace::documents::DocumentObserver;
@@ -223,9 +223,15 @@ impl KotlinBridge {
             let staging = directory.clone();
             let root = self.root.clone();
             let token = cancel.clone();
-            let result =
-                tokio::task::spawn_blocking(move || kotlin_bridge::build(&root, &model, &bundle, &staging, &token))
-                    .await;
+            // The build runs Maven over the Kotlin modules, which can take a minute: it shows in
+            // the status bar and can be stopped there (the next saved change builds again).
+            let task = BuildTask::start(self.sink.clone(), &cancel);
+            let progress = task.reporter();
+            let result = tokio::task::spawn_blocking(move || {
+                kotlin_bridge::build(&root, &model, &bundle, &staging, &token, &progress)
+            })
+            .await;
+            drop(task);
             if !self.revision.lock().current(generation) || self.lifetime.is_cancelled() {
                 remove_directory(directory).await;
                 continue;
@@ -251,18 +257,12 @@ impl KotlinBridge {
                     }
                 }
                 other => {
-                    let text = match other {
-                        Ok(Ok(outcome)) => outcome
-                            .messages
-                            .iter()
-                            .filter(|m| m.severity == Severity::Error)
-                            .map(|m| m.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Ok(Err(error)) => error.message,
-                        Err(error) => error.to_string(),
+                    let (text, notify) = match other {
+                        Ok(Ok(outcome)) => failed_build(&outcome),
+                        Ok(Err(error)) => (error.message, true),
+                        Err(error) => (error.to_string(), true),
                     };
-                    self.failure(text, &mut diagnostics, &mut last_failure);
+                    self.report(text, notify, &mut diagnostics, &mut last_failure);
                     remove_directory(directory).await;
                 }
             }
@@ -276,6 +276,12 @@ impl KotlinBridge {
     }
 
     fn failure(&self, text: String, paths: &mut BTreeSet<PathBuf>, previous: &mut String) {
+        self.report(text, true, paths, previous);
+    }
+
+    /// Publishes a failed build in Problems (on `pom.xml`) and, when `notify`, as a
+    /// notification once per distinct message.
+    fn report(&self, text: String, notify: bool, paths: &mut BTreeSet<PathBuf>, previous: &mut String) {
         let text = if text.is_empty() { "Kotlin compilation failed".to_owned() } else { text };
         let text = format!("{text}\nJava temporarily uses the last successfully compiled Kotlin API.");
         self.clear_diagnostics(paths);
@@ -295,7 +301,7 @@ impl KotlinBridge {
                 deprecated: false,
             }],
         });
-        if previous != &text {
+        if notify && previous != &text {
             self.sink.emit(IdeEvent::Notify {
                 level: NotifyLevel::Error,
                 title: "Kotlin editor compilation failed".into(),
@@ -304,6 +310,67 @@ impl KotlinBridge {
             *previous = text;
         }
     }
+}
+
+/// The status bar's background task for one bridge build; ends when dropped.
+struct BuildTask {
+    id: TaskId,
+    sink: SharedSink,
+    _cancel: ide_core::task::CancelHandle,
+}
+
+impl BuildTask {
+    const TITLE: &str = "Compiling Kotlin for Java";
+
+    fn start(sink: SharedSink, cancel: &CancellationToken) -> Self {
+        let id = TaskId::next();
+        let cancel = cancel.clone();
+        let handle = ide_core::task::on_cancel(id, move || cancel.cancel());
+        let task = Self { id, sink, _cancel: handle };
+        task.emit(None, None, false);
+        task
+    }
+
+    fn emit(&self, message: Option<String>, fraction: Option<f32>, done: bool) {
+        self.sink.emit(IdeEvent::Task {
+            id: self.id,
+            title: Self::TITLE.into(),
+            message,
+            fraction,
+            done,
+            cancellable: !done,
+        });
+    }
+
+    /// Forwards Maven's progress to the task.
+    fn reporter(&self) -> impl Fn(&str, Option<f32>) + Send + Sync + 'static {
+        let (id, sink) = (self.id, self.sink.clone());
+        move |message: &str, fraction| {
+            sink.emit(IdeEvent::Task {
+                id,
+                title: Self::TITLE.into(),
+                message: Some(message.to_owned()),
+                fraction,
+                done: false,
+                cancellable: true,
+            })
+        }
+    }
+}
+
+impl Drop for BuildTask {
+    fn drop(&mut self) {
+        self.emit(None, None, true);
+    }
+}
+
+/// The error text of a failed bridge build, and whether to notify about it. Compiler errors
+/// in the user's own Kotlin already show in its editor and stay in Problems; only a build
+/// that failed without one (Maven itself, a missing plugin) is worth a notification.
+fn failed_build(outcome: &Outcome) -> (String, bool) {
+    let errors: Vec<_> = outcome.messages.iter().filter(|m| m.severity == Severity::Error).collect();
+    let text = errors.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+    (text, !errors.iter().any(|m| m.path.is_some()))
 }
 
 fn relevant_change(root: &Path, path: &Path, settings: &ide_core::settings::Settings) -> bool {
@@ -361,6 +428,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_build_shows_as_a_cancellable_background_task() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink: SharedSink = Arc::new({
+            let events = events.clone();
+            move |e: IdeEvent| events.lock().push(e)
+        });
+        let cancel = CancellationToken::new();
+        let task = BuildTask::start(sink, &cancel);
+        let progress = task.reporter();
+        progress("Building app 1.0 [2/3]", Some(0.5));
+        assert!(ide_core::task::cancel(task.id), "the status bar can stop it");
+        assert!(cancel.is_cancelled());
+        drop(task);
+        let seen: Vec<_> = events
+            .lock()
+            .iter()
+            .map(|e| match e {
+                IdeEvent::Task { title, message, fraction, done, cancellable, .. } => {
+                    assert_eq!(title, "Compiling Kotlin for Java");
+                    (message.clone(), *fraction, *done, *cancellable)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (None, None, false, true),
+                (Some("Building app 1.0 [2/3]".into()), Some(0.5), false, true),
+                (None, None, true, false),
+            ]
+        );
+    }
+
+    #[test]
     fn target_package_directory_does_not_trigger() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pom.xml"), "").unwrap();
@@ -381,6 +483,23 @@ mod tests {
         settings.project_structure.excluded.push("module/src/main/kotlin".into());
         assert!(!relevant_change(dir.path(), &path, &settings));
         assert!(!relevant_change(dir.path(), &dir.path().join("module/src/build/pkg"), &Default::default()));
+    }
+
+    #[test]
+    fn source_errors_stay_out_of_notifications() {
+        let message = |text: &str, path: Option<&str>| ide_build::compile::BuildMessage {
+            severity: Severity::Error,
+            text: text.into(),
+            path: path.map(|p| PathBuf::from(p).into()),
+            range: None,
+            code: None,
+        };
+        let outcome = |messages| Outcome { projects: Vec::new(), messages, success: false };
+        let (text, notify) = failed_build(&outcome(vec![message("No value passed", Some("/p/src/A.kt"))]));
+        assert_eq!((text.as_str(), notify), ("No value passed", false));
+        let (text, notify) = failed_build(&outcome(vec![message("Plugin not found", None)]));
+        assert_eq!((text.as_str(), notify), ("Plugin not found", true));
+        assert!(failed_build(&outcome(Vec::new())).1);
     }
 
     #[test]

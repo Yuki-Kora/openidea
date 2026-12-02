@@ -61,23 +61,37 @@ function dotnetRunParams(c: RunConfig): Record<string, string> | null {
   return { project: "", ...p };
 }
 
-/** Build the current project/framework, independently of the run's profile working directory. */
-export function dotnetBuildConfig(config: RunConfig): RunConfig {
-  const p = config.params ?? {};
+/** The configuration's project file as a path the Build tool window builds (its own project, not the profile's cwd). */
+export function dotnetProjectFile(config: RunConfig): string | null {
+  const project = config.params?.project?.trim();
+  if (!project) return null;
+  if (/^(?:[A-Za-z]:[\\/]|\/)/.test(project)) return project;
+  const root = useProject.getState().project?.root;
+  return root ? `${root}/${project}` : null;
+}
+
+/** An MSBuild project file of C#, F# or Visual Basic (not its `.csproj.user`). */
+export const isDotnetProjectFile = (path: string) => /\.(?:cs|fs|vb)proj$/i.test(path);
+
+/**
+ * "Run '<name>'" on a project file in the project view (Rider's project node): `dotnet run
+ * --project` without launch profiles — those are the launchSettings.json gutter's entries.
+ * Debugged by netcoredbg like the saved configurations of the type.
+ */
+export function dotnetProjectProduction(project: string): RunConfig {
   return {
-    ...config,
-    id: `dotnet-build:${config.id}`,
-    name: `dotnet build (${p.project || ""})`,
-    kind: "shell",
-    args: ["build", p.project || "", "--configuration", "Debug", ...(p.framework ? ["--framework", p.framework] : [])],
-    cwd: useProject.getState().project?.root ?? null,
+    id: `context:dotnet:${project}`,
+    name: project.replace(/^.*\//, "").replace(/\.(?:cs|fs|vb)proj$/i, ""),
+    kind: "dotnet",
+    command: "dotnet",
+    args: dotnetCommand({ project }).args,
+    cwd: null,
     env: {},
-    params: {},
+    detected: true,
     isTest: false,
-    debugAdapter: null,
-    beforeLaunch: [],
-    emulateTerminal: false,
-    stdinFile: undefined,
+    debugAdapter: "netcoredbg",
+    beforeLaunch: [{ kind: "dotnetBuild", target: "" }],
+    params: { project },
   };
 }
 
@@ -118,7 +132,13 @@ export const dotnetProjectType: RunConfigTypeContribution = {
         }
       },
     },
-    { key: "programArgs", label: "Program arguments", mono: true, hint: "Empty uses the launch profile's arguments" },
+    {
+      key: "programArgs",
+      label: "Program arguments",
+      control: "arguments",
+      mono: true,
+      hint: "Empty uses the launch profile's arguments",
+    },
     {
       key: "applicationUrl",
       label: "Application URL",

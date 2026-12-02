@@ -1,5 +1,6 @@
 //! Perforce commands scoped to the active project and its configured workspace.
 use crate::state::AppState;
+use ide_command::desktop_command;
 use ide_core::{IdeError, IdeResult};
 use serde::Serialize;
 use specta::Type;
@@ -138,16 +139,19 @@ async fn scoped<T: Send + 'static>(
     tokio::task::spawn_blocking(move || task(root)).await.map_err(|e| IdeError::internal(e.to_string()))?
 }
 
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_info(window: Window, state: State<'_, AppState>) -> IdeResult<P4Info> {
     scoped(window, state, |root| info(&root)).await
 }
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_opened(window: Window, state: State<'_, AppState>) -> IdeResult<Vec<P4Opened>> {
     scoped(window, state, |root| opened(&root)).await
 }
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_diff(window: Window, state: State<'_, AppState>, path: String) -> IdeResult<String> {
@@ -158,6 +162,7 @@ pub async fn p4_diff(window: Window, state: State<'_, AppState>, path: String) -
     .await
 }
 /// Compare the exact workspace #have revision with the editor buffer, never disk.
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_line_hunks(
@@ -196,6 +201,7 @@ fn compare_have(base: &[u8], text: &str) -> IdeResult<Vec<ide_vcs::LineHunk>> {
     Ok(ide_vcs::diff_hunks(base, text))
 }
 
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_blame(window: Window, state: State<'_, AppState>, path: String, text: String) -> IdeResult<P4Blame> {
@@ -239,6 +245,7 @@ pub async fn p4_blame(window: Window, state: State<'_, AppState>, path: String, 
     })
     .await
 }
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_edit(window: Window, state: State<'_, AppState>, path: String) -> IdeResult<()> {
@@ -250,6 +257,7 @@ pub async fn p4_edit(window: Window, state: State<'_, AppState>, path: String) -
     })
     .await
 }
+#[desktop_command(trust = trusted)]
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_submit(
@@ -318,3 +326,5 @@ mod tests {
         assert!(compare_have(&[0xff], "changed").is_err());
     }
 }
+
+ide_command::desktop_domain!(p4_info, p4_opened, p4_diff, p4_line_hunks, p4_blame, p4_edit, p4_submit);

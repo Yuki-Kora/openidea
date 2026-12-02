@@ -3,15 +3,17 @@
  * filters), an optional code preview and "Open in Find Window", which moves
  * the found usages to the Find Usages tool window.
  */
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { create } from "zustand";
 import clsx from "clsx";
 import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView } from "@codemirror/view";
 import { codePreviewExtensions } from "@/editor/api";
+import { disambiguateTitles } from "@/editor/core/model/tabTitles";
 import { basename } from "@/platform/project";
 import { shortcutLabel } from "@/platform/keymap";
 import { Icon, IconButton, List, Popup, Select, Spinner, fileIconName, listNavigate } from "@/ui";
+import { useRowHeight } from "@/ui/density";
 import { openLocation, readFileLines } from "./ipc";
 import {
   dismissUsagesPopup,
@@ -53,6 +55,30 @@ export function setUsagesPopupPreview(preview: boolean) {
   }
 }
 
+const SIZE_KEY = "openidea.usages.popupSize.v1";
+const MIN_WIDTH = 360;
+const MIN_HEIGHT = 160;
+
+/** The size the popup was last resized to, if any (IDEA remembers Show Usages' size). */
+function loadUsagesPopupSize(): { w: number; h: number } | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SIZE_KEY) ?? "null") as { w?: unknown; h?: unknown } | null;
+    return typeof saved?.w === "number" && typeof saved.h === "number" && Number.isFinite(saved.w + saved.h)
+      ? { w: Math.max(MIN_WIDTH, saved.w), h: Math.max(MIN_HEIGHT, saved.h) }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveUsagesPopupSize(size: { w: number; h: number }) {
+  try {
+    localStorage.setItem(SIZE_KEY, JSON.stringify(size));
+  } catch {
+    // storage unavailable: the size lasts while the popup is open
+  }
+}
+
 /** Usages whose file name or line text contains the typed text (case-insensitive). */
 export function filterUsages(items: readonly Usage[], filter: string): Usage[] {
   const q = filter.trim().toLowerCase();
@@ -83,7 +109,16 @@ const ROW = 24;
 function UsagesPopupInner() {
   const { anchor, symbol, groups, note, loading, scope } = useUsagesPopup();
   const preview = useUsagesPopupPreview((s) => s.preview);
+  const rowHeight = useRowHeight(ROW);
   const all = useMemo<Usage[]>(() => groups.flatMap((g) => g.usages), [groups]);
+  const directories = useMemo(
+    () =>
+      disambiguateTitles(
+        groups.map((g) => g.path),
+        basename,
+      ),
+    [groups],
+  );
   const [filter, setFilter] = useState("");
   const accessOptions = useUsageAccessOptions();
   const items = useMemo(
@@ -91,8 +126,10 @@ function UsagesPopupInner() {
     [all, filter, accessOptions],
   );
   const [active, setActive] = useState(0);
+  const [initialSize] = useState(loadUsagesPopupSize);
   const current = Math.min(active, items.length - 1);
   const total = usageCount(groups);
+  const rowCount = Math.max(1, Math.min(14, items.length));
   const pick = (u: Usage | undefined) => {
     if (!u) return;
     close();
@@ -145,7 +182,19 @@ function UsagesPopupInner() {
 
   const keys = shortcutLabel("find.usages");
   return (
-    <Popup open anchor={anchor} onClose={close} aria-label="Usages" className={styles.popup}>
+    <Popup
+      open
+      anchor={anchor}
+      onClose={close}
+      aria-label="Usages"
+      className={styles.popup}
+      draggable
+      resizable="both"
+      minWidth={MIN_WIDTH}
+      minHeight={MIN_HEIGHT}
+      initialSize={initialSize}
+      onResized={saveUsagesPopupSize}
+    >
       <div
         className={styles.focus}
         tabIndex={0}
@@ -156,56 +205,66 @@ function UsagesPopupInner() {
         data-scope={scope ?? undefined}
         onKeyDown={onKeyDown}
       >
-        <div className={styles.header}>
+        <div className={styles.header} data-popup-drag>
           <span className={styles.title}>
-            {symbol ? tx`Usages of ${symbol}` : tx("Usages")}{" "}
+            <span className={styles.titleLabel}>{symbol ? tx`Usages of ${symbol}` : tx("Usages")}</span>{" "}
             <span className={styles.count}>
               {filter || items.length !== total ? tx`${items.length} of ${total} found` : tx`${total} found`}
             </span>
           </span>
-          {scope && (
-            <Select<UsageScope>
-              variant="ghost"
-              aria-label={tx("Scope")}
-              className={styles.scope}
-              value={scope}
-              options={[
-                { value: "project", label: tx("Project Files") },
-                { value: "libraries", label: tx("Project and Libraries") },
-              ]}
-              onChange={setUsagesPopupScope}
+          <div className={styles.actions}>
+            <UsageAccessFilter items={all} />
+            {scope && (
+              <Select<UsageScope>
+                variant="ghost"
+                aria-label={tx("Scope")}
+                className={styles.scope}
+                value={scope}
+                options={[
+                  { value: "project", label: tx("Project Files") },
+                  { value: "libraries", label: tx("Project and Libraries") },
+                ]}
+                onChange={setUsagesPopupScope}
+              />
+            )}
+            {loading && (
+              <span className={styles.searching} role="status" aria-label={tx("Searching for more usages")}>
+                <Spinner size={16} variant="spokes" />
+              </span>
+            )}
+            {filter && (
+              <span className={clsx(styles.filter, !items.length && styles.noMatch)} role="status">
+                {filter}
+              </span>
+            )}
+            <IconButton
+              icon="preview-details"
+              size="small"
+              title="Show Preview"
+              pressed={preview}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setUsagesPopupPreview(!preview)}
             />
-          )}
-          {loading && (
-            <span className={styles.searching} role="status" aria-label={tx("Searching for more usages")}>
-              <Spinner size={16} variant="spokes" />
-            </span>
-          )}
-          {filter && (
-            <span className={clsx(styles.filter, !items.length && styles.noMatch)} role="status">
-              {filter}
-            </span>
-          )}
-          <IconButton
-            icon="preview-details"
-            size="small"
-            title="Show Preview"
-            pressed={preview}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setUsagesPopupPreview(!preview)}
-          />
-          <button type="button" className={styles.link} onClick={openInFindWindow}>
-            {tx("Open in Find Window")}
-            {keys ? ` ${keys}` : ""}
-          </button>
+            <button type="button" className={styles.link} onClick={openInFindWindow}>
+              {tx("Open in Find Window")}
+              {keys ? ` ${keys}` : ""}
+            </button>
+          </div>
         </div>
-        <UsageAccessFilter items={all} />
         {note && (
           <div className={styles.note} data-testid="usages-note">
             {note}
           </div>
         )}
-        <div className={styles.body} style={{ height: Math.max(1, Math.min(14, items.length)) * ROW }}>
+        <div
+          className={styles.body}
+          style={
+            {
+              "--usages-height": `${rowCount * rowHeight}px`,
+              "--usages-min-height": `min(${Math.min(rowCount, 3) * rowHeight}px, 18vh)`,
+            } as CSSProperties
+          }
+        >
           <List
             items={items}
             getKey={(u) =>
@@ -215,7 +274,7 @@ function UsagesPopupInner() {
             onActiveChange={setActive}
             focusable={false}
             hoverSelects
-            rowHeight={ROW}
+            rowHeight={rowHeight}
             aria-label="Usages"
             onActivate={pick}
             empty={
@@ -225,12 +284,13 @@ function UsagesPopupInner() {
             }
             renderItem={(u) => (
               <div className={styles.row} data-testid="usage-row" data-path={u.path} data-line={u.line}>
-                <Icon name={fileIconName(basename(u.path), u.path)} size={16} className={styles.icon} />
-                <UsagePreview usage={u} />
-                <span className={styles.spacer} />
-                <span className={styles.where}>
-                  {basename(u.path)}:{u.line + 1}
+                <span className={styles.file} title={u.path}>
+                  <Icon name={fileIconName(basename(u.path), u.path)} size={16} className={styles.icon} />
+                  <span className={styles.fileName}>{basename(u.path)}</span>
+                  {directories.has(u.path) && <span className={styles.directory}>{directories.get(u.path)}</span>}
                 </span>
+                <span className={styles.line}>{u.line + 1}</span>
+                <UsagePreview usage={u} />
               </div>
             )}
           />
