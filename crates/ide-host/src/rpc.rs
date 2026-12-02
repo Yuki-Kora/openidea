@@ -315,6 +315,7 @@ pub fn client_accepts(event: &IdeEvent) -> bool {
         | IdeEvent::ExcludedDirsChanged { .. }
         | IdeEvent::DocPatched { .. }
         | IdeEvent::DocDirty { .. }
+        | IdeEvent::DocReadOnly { .. }
         | IdeEvent::WorkspaceEditApplied { .. }
         | IdeEvent::DocLanguage { .. }
         | IdeEvent::Diagnostics { .. }

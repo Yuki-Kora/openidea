@@ -5867,6 +5867,8 @@ ignoreRules?: IpcPath[] } |
 workspaceEdit?: boolean } | 
 /**  A document's dirty flag changed (saved / modified externally). */
 { type: "docDirty"; doc: DocId; dirty: boolean } | 
+/**  The effective read-only state of an open document changed. */
+{ type: "docReadOnly"; doc: DocId; readOnly: boolean } | 
 /**  A complete workspace edit can be undone as one operation. */
 { type: "workspaceEditApplied"; id: number; paths: IpcPath[] } | 
 /**

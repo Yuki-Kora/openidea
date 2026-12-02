@@ -62,6 +62,7 @@ export interface DocBackend {
   uiModeOf?(path: string): Promise<string | null>;
   onPatched(handler: (e: DocPatchedEvent) => void): () => void;
   onDirty(handler: (e: { doc: DocId; dirty: boolean }) => void): () => void;
+  onReadOnly?(handler: (e: { doc: DocId; readOnly: boolean }) => void): () => void;
   /** Files changed on disk (used to refresh nothing but closed-file state). */
   onFsChanged?(handler: (e: { removed: string[] }) => void): () => void;
   /**
@@ -95,6 +96,7 @@ export const ipcBackend: DocBackend = {
   uiModeOf: (path) => call(commands.docUiMode(path)),
   onPatched: (h) => onIdeEvent("docPatched", (e) => h(e)),
   onDirty: (h) => onIdeEvent("docDirty", (e) => h(e)),
+  onReadOnly: (h) => onIdeEvent("docReadOnly", (e) => h(e)),
   onFsChanged: (h) => onIdeEvent("fsChanged", (e) => h(e)),
   onApplicationDeactivated: (h) => {
     if (!isTauri()) return () => {};

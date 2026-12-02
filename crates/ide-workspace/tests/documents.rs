@@ -837,6 +837,43 @@ fn toggling_the_writable_bit_updates_the_open_document() {
 }
 
 #[test]
+fn permission_changes_refresh_the_open_document_without_reloading() {
+    let f = fixture();
+    let path = f.root.join("checked-out.txt");
+    fs::write(&path, "hello").unwrap();
+    ide_vfs::set_writable(&path, false).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    assert!(info.read_only);
+
+    ide_vfs::set_writable(&path, true).unwrap();
+    f.docs.refresh_file_writability(&path).unwrap();
+    let after = f.docs.snapshot(info.id).unwrap();
+    assert!(!after.read_only);
+    assert_eq!(after.version, info.version);
+    assert_eq!(after.text, info.text);
+    let version = f.docs.edit(info.id, after.version, change(0, 0, "x")).unwrap();
+
+    ide_vfs::set_writable(&path, false).unwrap();
+    f.docs.sync_from_disk();
+    let locked = f.docs.snapshot(info.id).unwrap();
+    assert!(locked.read_only);
+    assert!(locked.dirty);
+    assert_eq!(locked.text, "xhello");
+    assert_eq!(locked.version, version);
+    let events = f.events.lock();
+    let changes: Vec<bool> = events
+        .iter()
+        .filter_map(|event| match event {
+            IdeEvent::DocReadOnly { doc, read_only } if *doc == info.id => Some(*read_only),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [false, true]);
+    assert!(!events.iter().any(|e| matches!(e, IdeEvent::DocPatched { .. } | IdeEvent::Notify { .. })));
+    ide_vfs::set_writable(&path, true).unwrap();
+}
+
+#[test]
 fn archive_entries_open_read_only_without_observers() {
     use std::io::Write;
     let f = fixture();

@@ -531,7 +531,7 @@ export class DocModel {
       readOnly,
       banner: readOnly
         ? (banner ?? (this.virtual ? null : "readOnly"))
-        : banner === "readOnly" || banner === "library"
+        : banner === "readOnly" || banner === "library" || banner === "binary"
           ? null
           : banner,
     });
@@ -721,6 +721,10 @@ export class DocumentManager {
       this.workspaceHistory.start(),
       this.backend.onPatched((e) => this.byId.get(e.doc)?.sync.remote(e)),
       this.backend.onLanguage?.((e) => this.byId.get(e.doc)?.setLanguage(e.language, e.uiMode)) ?? (() => {}),
+      this.backend.onReadOnly?.(({ doc, readOnly }) => {
+        const model = this.byId.get(doc);
+        if (model && !model.virtual && !isLibraryPath(model.path)) model.setReadOnly(readOnly);
+      }) ?? (() => {}),
       this.backend.onDirty((e) => {
         const m = this.byId.get(e.doc);
         if (m && m.getMeta().dirty !== e.dirty) {

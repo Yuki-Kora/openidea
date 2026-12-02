@@ -242,10 +242,11 @@ pub async fn p4_blame(window: Window, state: State<'_, AppState>, path: String, 
 #[tauri::command]
 #[specta::specta]
 pub async fn p4_edit(window: Window, state: State<'_, AppState>, path: String) -> IdeResult<()> {
+    let documents = state.host.project(window.label())?.documents.clone();
     scoped(window, state, move |root| {
         let path = exact_file(&root, &path)?;
         run(&root, &["edit", &path])?;
-        Ok(())
+        documents.refresh_file_writability(Path::new(&path))
     })
     .await
 }

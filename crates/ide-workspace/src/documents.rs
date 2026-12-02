@@ -809,10 +809,29 @@ impl Documents {
         ide_vfs::set_writable(path, writable)?;
         match open {
             Some(id) => self.with_doc(id, |st| {
-                st.read_only = !st.observed || !writable;
+                self.update_read_only(id, st, !writable);
                 Ok(st.read_only)
             }),
             None => Ok(!writable),
+        }
+    }
+
+    /// Updates an open file after a tool changes its permissions on disk.
+    pub fn refresh_file_writability(&self, path: &Path) -> IdeResult<()> {
+        let Some(id) = self.by_path(path) else { return Ok(()) };
+        self.with_doc(id, |st| {
+            if st.observed && st.uri.is_none() {
+                self.update_read_only(id, st, std::fs::metadata(&st.path)?.permissions().readonly());
+            }
+            Ok(())
+        })
+    }
+
+    fn update_read_only(&self, doc: DocId, st: &mut DocState, disk_read_only: bool) {
+        let read_only = !st.observed || disk_read_only;
+        if st.read_only != read_only {
+            st.read_only = read_only;
+            self.sink.emit(IdeEvent::DocReadOnly { doc, read_only });
         }
     }
 
@@ -1023,6 +1042,7 @@ impl Documents {
                     return Ok(());
                 }
                 let Ok(meta) = std::fs::metadata(&st.path) else { return Ok(()) };
+                self.update_read_only(id, st, meta.permissions().readonly());
                 let mtime = ide_vfs::mtime_ms(&meta);
                 let unchanged = mtime == st.disk_mtime && meta.len() == st.disk_len;
                 // Blind scans trust the stamp. OS events are authoritative, but they also

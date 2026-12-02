@@ -73,6 +73,11 @@ pub enum IdeEvent {
         doc: DocId,
         dirty: bool,
     },
+    /// The effective read-only state of an open document changed.
+    DocReadOnly {
+        doc: DocId,
+        read_only: bool,
+    },
     /// A complete workspace edit can be undone as one operation.
     WorkspaceEditApplied {
         id: u32,
