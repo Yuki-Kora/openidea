@@ -366,6 +366,11 @@ impl Host {
                     ide_sdk::jdtls::launch_directly(cfg);
                 }
                 ide_sdk::apply::server_protocol_overrides(cfg, &effective);
+                if cfg.name == "clangd" {
+                    let cache =
+                        data_dir.join("cache").join(crate::project::project_key(server_root)).join("unreal-clangd");
+                    ide_sdk::unreal::configure(cfg, server_root, &cache);
+                }
                 // After the overrides: the PHP version they may set decides the storage.
                 ide_sdk::php::configure_intelephense_storage(cfg, &data_dir);
                 if cfg.name == "jdtls" {
