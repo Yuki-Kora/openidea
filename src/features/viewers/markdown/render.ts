@@ -7,9 +7,10 @@
  * placeholders, typeset by the preview (`renderMath`). YAML front matter is shown
  * as a table of its top-level fields.
  */
-import { Marked, Renderer, type Token, type TokensList } from "marked";
+import { Marked, Renderer, type Token, type Tokens, type TokensList } from "marked";
 import DOMPurify from "dompurify";
 import { mathExtension } from "@/editor/lsp/markdownMath";
+import { takeDetachedHtml } from "@/platform/detachedDocument";
 import { opensOtherShare } from "@/platform/paths";
 import { footnoteExtension, renderFootnotes } from "./footnotes";
 
@@ -23,17 +24,25 @@ export const markdownFenceMarker = Array.from(crypto.getRandomValues(new Uint32A
   value.toString(36),
 ).join("-");
 const defaultRenderer = new Renderer();
+const listItemLines = new WeakMap<Tokens.ListItem, number>();
 
 export const isRenderedFence = (pre: HTMLElement): boolean => pre.hasAttribute(FENCE_ATTR);
 
-const marked = previewParser(markdownFenceMarker);
+const marked = previewParser(markdownFenceMarker, false);
+const markedBreaks = previewParser(markdownFenceMarker, true);
 
-function previewParser(marker: string): Marked {
+function previewParser(marker: string, breaks = false): Marked {
   const fenceStart = `<pre ${FENCE_ATTR}="${marker}">`;
   return new Marked({
     gfm: true,
-    breaks: false,
+    breaks,
     renderer: {
+      listitem(item) {
+        const line = listItemLines.get(item);
+        if (line === undefined) return false;
+        const html = defaultRenderer.listitem.call(this, item);
+        return html.replace(/^<li>/, `<li data-markdown-line-offset="${line}">`);
+      },
       code(token) {
         const { text, lang, codeBlockStyle } = token;
         if (lang?.trim().split(/\s+/)[0]?.toLowerCase() === "mermaid")
@@ -100,12 +109,14 @@ export function slugify(text: string): string {
     .replace(/\s/g, "-");
 }
 
-/** The id of the next heading titled `text`, counting repeats in `slugs` as GitHub does (`a`, `a-1`, `a-2`…). */
-function headingId(slugs: Map<string, number>, text: string): string {
-  const base = slugify(text);
-  const n = slugs.get(base) ?? 0;
-  slugs.set(base, n + 1);
-  return n ? `${base}-${n}` : base;
+/** Reserve an unused heading slug, including suffixes claimed by earlier headings. */
+export function uniqueHeadingSlug(slugs: Map<string, number>, base: string): string {
+  let suffix = slugs.get(base) ?? 0;
+  let id = base;
+  while (slugs.has(id)) id = `${base}-${++suffix}`;
+  slugs.set(base, suffix);
+  slugs.set(id, 0);
+  return id;
 }
 
 const countLines = (s: string) => {
@@ -113,6 +124,21 @@ const countLines = (s: string) => {
   for (let i = s.indexOf("\n"); i >= 0; i = s.indexOf("\n", i + 1)) n++;
   return n;
 };
+
+function markListItems(list: Tokens.List, start: number) {
+  let line = start;
+  for (const item of list.items) {
+    listItemLines.set(item, line);
+    let cursor = 0;
+    for (const token of item.tokens) {
+      const index = item.text.indexOf(token.raw, cursor);
+      if (index < 0) break;
+      if (token.type === "list") markListItems(token as Tokens.List, line + countLines(item.text.slice(0, index)));
+      cursor = index + token.raw.length;
+    }
+    line += countLines(item.raw);
+  }
+}
 
 /** The YAML front matter at the start of `text`: its top-level fields and how many lines it spans. */
 export function frontMatter(text: string): { fields: [string, string][]; lines: number } | null {
@@ -211,8 +237,8 @@ function lexBlocks(body: string, parser: Marked): TokensList {
 }
 
 /** Top-level source ranges; an open HTML container groups its enclosed blocks. */
-export function parseMarkdownBlocks(text: string, marker = markdownFenceMarker): MarkdownBlock[] {
-  const parser = marker === markdownFenceMarker ? marked : previewParser(marker);
+export function parseMarkdownBlocks(text: string, marker = markdownFenceMarker, breaks = false): MarkdownBlock[] {
+  const parser = marker === markdownFenceMarker ? (breaks ? markedBreaks : marked) : previewParser(marker, breaks);
   const front = frontMatter(text);
   const body = front ? text.split("\n").slice(front.lines).join("\n") : text;
   const tokens = lexBlocks(body, parser);
@@ -227,13 +253,14 @@ export function parseMarkdownBlocks(text: string, marker = markdownFenceMarker):
     const start = line;
     line += countLines(token.raw);
     if (token.type === "space" || token.type === "footnoteDefinition") continue;
+    if (token.type === "list" && !open.length) markListItems(token as Tokens.List, 0);
     const list = Object.assign([token], { links: tokens.links }) as TokensList;
     let body = parser.parser(list);
     if (token.type === "table") {
       body = body.replace(/^<table>/, '<table data-markdown-table="">');
     }
     if (token.type === "heading") {
-      const id = headingId(slugs, (token as Token & { text: string }).text);
+      const id = uniqueHeadingSlug(slugs, slugify((token as Token & { text: string }).text));
       body = body.replace(/^<h(\d)>/, `<h$1 id="${ANCHOR_PREFIX}${id}">`);
     }
     group ??= { line: start, endLine: start, html: "" };
@@ -289,8 +316,17 @@ const SANITIZE = {
 const wrap = (line: number, endLine: number, html: string) =>
   `<div data-line="${line}" data-end-line="${endLine}">${html}</div>`;
 
+/** DOMPurify's string result (`body.innerHTML`), then drop the parser document. */
+function sanitizeHtml(
+  dirty: string,
+  config: NonNullable<Parameters<ReturnType<typeof DOMPurify>["sanitize"]>[1]>,
+): string {
+  const root = purify().sanitize(dirty, { ...config, RETURN_DOM: true });
+  return takeDetachedHtml(root instanceof HTMLElement ? root : null);
+}
+
 const sanitizeWhole = (all: readonly MarkdownBlock[]) =>
-  purify().sanitize(all.map((b) => wrap(b.line, b.endLine, b.html)).join(""), SANITIZE);
+  sanitizeHtml(all.map((b) => wrap(b.line, b.endLine, b.html)).join(""), SANITIZE);
 
 /**
  * HTML another renderer made (docutils), sanitized like the Markdown preview's, MathML kept:
@@ -298,7 +334,7 @@ const sanitizeWhole = (all: readonly MarkdownBlock[]) =>
  * {@link ANCHOR_PREFIX} (the preview shares the IDE's document).
  */
 export const sanitizePreviewHtml = (html: string) =>
-  purify().sanitize(html, { ...SANITIZE, USE_PROFILES: { html: true, mathMl: true }, SANITIZE_NAMED_PROPS: true });
+  sanitizeHtml(html, { ...SANITIZE, USE_PROFILES: { html: true, mathMl: true }, SANITIZE_NAMED_PROPS: true });
 
 /**
  * 0-based source line of the heading the preview gives the anchor `anchor` (with or without
@@ -313,22 +349,31 @@ export function headingLine(text: string, anchor: string): number | null {
   const slugs = new Map<string, number>();
   let line = front?.lines ?? 0;
   for (const token of marked.lexer(body)) {
-    if (token.type === "heading" && headingId(slugs, (token as Token & { text: string }).text) === want) return line;
+    if (
+      token.type === "heading" &&
+      uniqueHeadingSlug(slugs, slugify((token as Token & { text: string }).text)) === want
+    )
+      return line;
     line += countLines(token.raw);
   }
   return null;
 }
 
-export function renderMarkdown(text: string): string {
-  return sanitizeWhole(parseMarkdownBlocks(text));
+export interface MarkdownRenderOptions {
+  /** Render each single newline inside a paragraph as a `<br>`. */
+  breaks?: boolean;
+}
+
+export function renderMarkdown(text: string, options?: MarkdownRenderOptions): string {
+  return sanitizeWhole(parseMarkdownBlocks(text, markdownFenceMarker, !!options?.breaks));
 }
 
 /**
  * `renderMarkdown` for a preview that re-renders as the file is edited: blocks sanitized for an
  * earlier render are reused, so an edit sanitizes only the blocks it changed. Same output.
  */
-export function createMarkdownRenderer(): (text: string) => string {
-  const render = createMarkdownMarkupRenderer();
+export function createMarkdownRenderer(options?: MarkdownRenderOptions): (text: string) => string {
+  const render = createMarkdownMarkupRenderer(options);
   return (text) => markdownMarkupHtml(render(text));
 }
 
@@ -336,11 +381,14 @@ export function markdownMarkupHtml(markup: MarkdownMarkup): string {
   return typeof markup === "string" ? markup : markup.map((b) => wrap(b.line, b.endLine, b.html)).join("");
 }
 
-export function createMarkdownMarkupRenderer(): (source: string | readonly MarkdownBlock[]) => MarkdownMarkup {
+export function createMarkdownMarkupRenderer(
+  options?: MarkdownRenderOptions,
+): (source: string | readonly MarkdownBlock[]) => MarkdownMarkup {
+  const breaks = !!options?.breaks;
   // Sanitized wrapper contents by unsanitized block HTML; `null` for a block that leaks.
   let cache = new Map<string, string | null>();
   return (source) => {
-    const all = typeof source === "string" ? parseMarkdownBlocks(source) : source;
+    const all = typeof source === "string" ? parseMarkdownBlocks(source, markdownFenceMarker, breaks) : source;
     const misses = [...new Set(all.map((b) => b.html).filter((html) => !cache.has(html)))];
     for (const html of misses) if (PARSER_STATE.test(html)) cache.set(html, null);
     if (misses.length && !all.some((b) => cache.get(b.html) === null)) sanitizeApart(misses, cache);
@@ -390,7 +438,7 @@ function sanitizeApart(blocks: readonly string[], cache: Map<string, string | nu
   p.addHook("beforeSanitizeElements", checkParse);
   let html: string;
   try {
-    html = p.sanitize(blocks.map((b) => wrap(0, 1, b) + marker).join(""), SANITIZE);
+    html = sanitizeHtml(blocks.map((b) => wrap(0, 1, b) + marker).join(""), SANITIZE);
   } finally {
     p.removeHook("beforeSanitizeElements", checkParse);
   }
@@ -474,7 +522,13 @@ export function resolveLink(file: string, href: string): LinkTarget | null {
  * between the blocks around it (`blocks` sorted by line, with their offsets).
  */
 export function previewOffsetForLine(
-  blocks: ReadonlyArray<{ line: number; top: number; endLine?: number; bottom?: number }>,
+  blocks: ReadonlyArray<{
+    line: number;
+    top: number;
+    endLine?: number;
+    bottom?: number;
+    offsetForLine?: (line: number) => number | undefined;
+  }>,
   line: number,
   end: number,
   sourceOffsets?: readonly number[],
@@ -493,6 +547,8 @@ export function previewOffsetForLine(
   const endLine = a.endLine ?? b?.line ?? a.line + 1;
   const bottom = a.bottom ?? b?.top ?? end;
   if (line < endLine) {
+    const precise = a.offsetForLine?.(line);
+    if (precise !== undefined) return precise;
     let progress = (line - a.line) / Math.max(1, endLine - a.line);
     if (sourceOffsets && endLine < sourceOffsets.length) {
       const row = Math.floor(line);

@@ -207,7 +207,14 @@ it.each([
 
 it.each([
   ["a duplicate title", "# Same title\n\n# Same title", "Same", "New"],
+  ["a numbered title that frees an anchor", "# Setup-1\n\n# Setup\n\n# Setup", "Setup-1", "Other"],
   ["a title that would duplicate another", "# My title\n\n# New title", "My", "New"],
+  [
+    "a title that would duplicate a heading in an HTML container",
+    "<details>\n\n# Other\n\n# Setup\n\n</details>\n\n# Intro",
+    "Intro",
+    "Setup",
+  ],
   ["a removed diagram fence", "~~~mermaid\nflowchart TD\nA --> B\n~~~", "B\n~~~", "B"],
 ])("falls back to the whole document for %s", (_, source, originalText, replacement) => {
   const worker = new TestWorker();
@@ -264,4 +271,28 @@ it("holds the Mermaid preview block and sends only the latest source when editin
   expect(worker.postMessage.mock.calls).toEqual([[{ id: 1, source: editedBlock, fenceMarker: markdownFenceMarker }]]);
   worker.reply(1, parseMarkdownBlocks(editedBlock));
   expect(publish.mock.calls.map(([result]) => result.source)).toEqual([latest]);
+});
+
+it("forwards breaks to the worker and re-parses unchanged source when forced", () => {
+  const worker = new TestWorker();
+  vi.stubGlobal(
+    "Worker",
+    vi.fn(function () {
+      return worker;
+    }),
+  );
+  const render = createMarkdownMarkupRenderer({ breaks: true });
+  const publish = vi.fn();
+  const source = Text.of(["First line", "Second line"]);
+  const standardMarkup = createMarkdownMarkupRenderer()(source.toString());
+  const preview = createPreviewWorker(render, publish, { source, markup: standardMarkup }, true);
+
+  preview.queue(source, null, undefined, true);
+  expect(worker.postMessage.mock.calls).toEqual([
+    [{ id: 1, source: source.toString(), fenceMarker: markdownFenceMarker, breaks: true }],
+  ]);
+
+  worker.reply(1, parseMarkdownBlocks(source.toString(), markdownFenceMarker, true));
+  const [result] = publish.mock.calls[0]!;
+  expect(markdownMarkupHtml(result.markup)).toBe(renderMarkdown(source.toString(), { breaks: true }));
 });

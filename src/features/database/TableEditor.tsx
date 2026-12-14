@@ -15,12 +15,12 @@ import {
   type DbTablePage,
   type RequestId,
 } from "@/platform/ipc";
-import { Button, EmptyState, Icon, IconButton, Select, Spinner, Toolbar, showContextMenu } from "@/ui";
-import { notifications, type EditorInput } from "@/workbench/contributions";
+import { Button, EmptyState, Icon, IconButton, Select, Spinner, Toolbar, showContextMenu, type MenuItem } from "@/ui";
+import { editorService, notifications, type EditorInput } from "@/workbench/contributions";
 import { SqlFilterInput } from "./SqlFilterInput";
 import { ColumnsPopup } from "./ColumnsPopup";
 import { DataView, ExtractorSelect, PanelToggle, copyFormatOf, exportMenu, type DataPanel } from "./DataView";
-import type { ExportFormat } from "./export";
+import { tableTarget, type ExportData, type ExportFormat } from "./export";
 import {
   buildRowEdits,
   colorVar,
@@ -33,13 +33,15 @@ import {
   type Cell,
   type PendingEdits,
 } from "./model";
-import { openDialog, openDdl, sourceById, withConnection } from "./store";
-import type { TableRef } from "./tableInput";
+import { loadCompletion, openDialog, openDdl, prefetchDdl, sourceById, useDatabase, withConnection } from "./store";
+import { tableInput, type TableRef } from "./tableInput";
+import { relatedRows, type RelatedRows } from "./relatedRows";
 import styles from "./Database.module.css";
 import { registerTableEditor, tableEditorChanged, type TableEditorHandle } from "./tableEditorFocus";
 import { tx } from "@/platform/i18n";
 import { shortcutLabel } from "@/platform/keymap";
 import { pageWindow } from "./resultView";
+import { discardingEdits } from "./unsubmittedEdits";
 
 const PAGE_SIZES = ["100", "500", "1000", "5000"];
 
@@ -62,6 +64,26 @@ function rememberViewState(key: string, state: TableViewState) {
   viewStates.delete(key);
   viewStates.set(key, state);
   if (viewStates.size > MAX_VIEW_STATES) viewStates.delete(viewStates.keys().next().value!);
+}
+
+/** Filters of the table tabs that are open: a WHERE to show instead of theirs. */
+const filterRequests = new Map<string, (where: string) => void>();
+
+/** Opens a table's tab showing the rows `where` matches (Go to Related Rows). */
+export function openTableRows(id: string, schema: string, table: string, catalog: string | undefined, where: string) {
+  const input = tableInput(id, schema, table, catalog);
+  const apply = filterRequests.get(input.key);
+  if (apply) apply(where);
+  else
+    rememberViewState(input.key, {
+      offset: 0,
+      limit: viewStates.get(input.key)?.limit ?? 500,
+      sort: [],
+      filterText: where,
+      filter: where,
+      horizontalScrollLeft: 0,
+    });
+  void editorService().openInput(input, { focus: true });
 }
 
 /** Test hook: forget the remembered table view states. */
@@ -122,6 +144,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
   useEffect(() => {
     const id: RequestId = nextRequestId();
     let done = false;
+    prefetchDdl(ref.id, ref.schema, ref.table, ref.catalog);
     void (async () => {
       try {
         const p = await withConnection(ref.id, () =>
@@ -175,6 +198,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
         return {
           name: c.name,
           type: d?.dataType ?? c.typeName,
+          comment: d?.comment,
           primaryKey: pk.includes(c.name),
           foreignKey: fkColumns.has(c.name),
           nullable: d?.nullable,
@@ -257,15 +281,95 @@ export function TableEditor({ input }: { input: EditorInput }) {
     }
   };
 
-  const onSort = (column: string, add: boolean) =>
-    setSort((s) => {
-      const cur = s.find((k) => k.column === column);
-      // asc → desc → none.
-      const next = !cur ? { column, descending: false } : !cur.descending ? { column, descending: true } : null;
-      const rest = add ? s.filter((k) => k.column !== column) : [];
-      return next ? [...rest, next] : rest;
+  /** Shows the rows `next` describes, which drops the edits of these. */
+  const showRows = (next: Partial<Pick<TableViewState, "offset" | "limit" | "sort" | "filter">>) => {
+    const shown = { offset, limit, sort, filter };
+    const to = { ...shown, ...next };
+    if (JSON.stringify(to) === JSON.stringify(shown)) return;
+    discardingEdits(edits, () => {
+      setOffset(to.offset);
+      setLimit(to.limit);
+      setSort(to.sort);
+      setFilter(to.filter);
     });
+  };
+  const showRowsRef = useRef(showRows);
+  showRowsRef.current = showRows;
+  useEffect(() => {
+    filterRequests.set(input.key, (where) => {
+      setFilterText(where);
+      showRowsRef.current({ offset: 0, filter: where });
+    });
+    return () => void filterRequests.delete(input.key);
+  }, [input.key]);
+  // Referencing rows come from the source's schema model (cached per source).
+  const hasPage = !!page;
+  useEffect(() => {
+    if (hasPage && ref.catalog === undefined) void loadCompletion(ref.id);
+  }, [hasPage, ref.id, ref.catalog]);
+  const relatedEntries = (rows: number[]): MenuItem[] => {
+    const row = rows.length === 1 ? rows[0]! : -1;
+    if (!page || row < 0 || row >= loaded) return [];
+    const model = ref.catalog === undefined ? useDatabase.getState().completion[ref.id] : undefined;
+    const incoming = (model?.foreignKeys ?? []).filter((k) => k.refSchema === ref.schema && k.refTable === ref.table);
+    const keys = [...page.details.foreignKeys, ...incoming.filter((k) => !page.details.foreignKeys.includes(k))];
+    const found = relatedRows(
+      ref.schema,
+      ref.table,
+      keys,
+      (c) => (names.includes(c) ? value(row, names.indexOf(c)) : undefined),
+      (c) => gridColumns.find((g) => g.name === c)?.type ?? "",
+      source?.driver,
+    );
+    if (!found.length) return [];
+    const entry = (r: RelatedRows): MenuItem => ({
+      label: `${r.table} (${r.columns.join(", ")})`,
+      verbatim: true,
+      disabled: r.where === null,
+      run: () => openTableRows(ref.id, r.schema, r.table, ref.catalog, r.where!),
+    });
+    const referenced = found.filter((r) => r.direction === "referenced");
+    const referencing = found.filter((r) => r.direction === "referencing");
+    return [
+      ...(referenced.length ? [{ kind: "header", label: "Referenced Rows" } as const, ...referenced.map(entry)] : []),
+      ...(referencing.length
+        ? [{ kind: "header", label: "Referencing Rows" } as const, ...referencing.map(entry)]
+        : []),
+    ];
+  };
+  const relatedMenu = (rows: number[]): MenuItem[] => {
+    const submenu = relatedEntries(rows);
+    if (!submenu.length) return [];
+    return [{ label: "Go to Related Rows", shortcut: shortcutLabel("db.goToRelatedRows"), submenu }];
+  };
+  // A selected row can have scrolled out of the virtualized grid.
+  const relatedPopup = (rows: number[]) => {
+    if (rows.length !== 1) return null;
+    const cell = viewRef.current?.querySelector('[role="gridcell"][aria-selected="true"]');
+    if (!cell) return null;
+    const items = relatedEntries(rows);
+    return items.some((item) => "run" in item && !item.disabled) ? { cell, items } : null;
+  };
+  const showRelated = (rows: number[]) => {
+    const popup = relatedPopup(rows);
+    if (!popup) return;
+    const { left, bottom } = popup.cell.getBoundingClientRect();
+    showContextMenu({ x: left, y: bottom }, popup.items, { owner: popup.cell, title: "Go to Related Rows" });
+  };
+  const reloadPage = () => discardingEdits(edits, reload);
+  const previousPage = () => showRows({ offset: Math.max(0, offset - limit) });
+  const nextPage = () => showRows({ offset: offset + limit });
 
+  const onSort = (column: string, add: boolean) => {
+    const cur = sort.find((k) => k.column === column);
+    // asc → desc → none.
+    const next = !cur ? { column, descending: false } : !cur.descending ? { column, descending: true } : null;
+    const rest = add ? sort.filter((k) => k.column !== column) : [];
+    showRows({ sort: next ? [...rest, next] : rest });
+  };
+
+  // The rows being loaded drop the edits: none can be added meanwhile.
+  const rowsEditable = editable && !loading;
   const dirty = hasEdits(edits);
   // Submit / Revert actions (⌘↩ / ⌥⌘Z) reach the latest state through the handle.
   const viewRef = useRef<HTMLDivElement>(null);
@@ -297,29 +401,22 @@ export function TableEditor({ input }: { input: EditorInput }) {
   };
   const restoreRows = (rows: number[]) =>
     setEdits((e) => ({ ...e, deletes: new Set([...e.deletes].filter((d) => !rows.includes(d))) }));
+  const exportSource = (p: DbTablePage): ExportData => {
+    const driver = sourceById(ref.id)?.driver ?? "sqlite";
+    const target = tableTarget(driver, ref.schema, ref.table, ref.catalog);
+    return { columns: gridColumns, rows: p.result.rows, table: ref.table, target, driver };
+  };
   const showExport = (at: { x: number; y: number }) =>
-    page &&
-    showContextMenu(
-      at,
-      exportMenu(
-        {
-          columns: gridColumns,
-          rows: page.result.rows,
-          table: ref.table,
-          driver: sourceById(ref.id)?.driver ?? "sqlite",
-        },
-        `${ref.schema}.${ref.table}`,
-        extractor,
-      ),
-    );
+    page && showContextMenu(at, exportMenu(exportSource(page), `${ref.schema}.${ref.table}`, extractor));
   const canPrevious = offset > 0 && !loading;
   const canNext = !!page?.result.hasMore && !loading;
   handle.commands = {
-    reload: { enabled: () => !loading, run: reload },
-    firstPage: { enabled: () => canPrevious, run: () => setOffset(0) },
-    previousPage: { enabled: () => canPrevious, run: () => setOffset(Math.max(0, offset - limit)) },
-    nextPage: { enabled: () => canNext, run: () => setOffset(offset + limit) },
-    addRow: { enabled: () => editable, run: addRow },
+    reload: { enabled: () => !loading, run: reloadPage },
+    firstPage: { enabled: () => canPrevious, run: () => showRows({ offset: 0 }) },
+    previousPage: { enabled: () => canPrevious, run: previousPage },
+    nextPage: { enabled: () => canNext, run: nextPage },
+    addRow: { enabled: () => rowsEditable, run: addRow },
+    relatedRows: { enabled: (rows) => !!relatedPopup(rows), run: showRelated },
     exportData: {
       enabled: () => !!page,
       run: () => {
@@ -327,7 +424,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
         if (r) showExport({ x: r.left, y: r.bottom });
       },
     },
-    deleteRows: { enabled: (rows) => editable && rows.length > 0, run: deleteRows },
+    deleteRows: { enabled: (rows) => rowsEditable && rows.length > 0, run: deleteRows },
     restoreRows: { enabled: (rows) => editable && rows.some((r) => edits.deletes.has(r)), run: restoreRows },
     revertRows: {
       enabled: (rows) => editable && rowsHaveEdits(edits, rows, loaded),
@@ -359,7 +456,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
           icon="refresh"
           title="Reload Page"
           shortcut={shortcutLabel("db.reloadPage")}
-          onClick={reload}
+          onClick={reloadPage}
           disabled={loading}
         />
         <IconButton
@@ -381,7 +478,13 @@ export function TableEditor({ input }: { input: EditorInput }) {
         {editable && (
           <>
             <span className={styles.toolbarSeparator} />
-            <IconButton icon="plus" title="Add Row" shortcut={shortcutLabel("db.addRow")} onClick={addRow} />
+            <IconButton
+              icon="plus"
+              title="Add Row"
+              shortcut={shortcutLabel("db.addRow")}
+              disabled={loading}
+              onClick={addRow}
+            />
             <IconButton
               icon="revert"
               title="Revert"
@@ -430,10 +533,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
             value={filterText}
             onChange={setFilterText}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                setOffset(0);
-                setFilter(filterText.trim());
-              }
+              if (e.key === "Enter") showRows({ offset: 0, filter: filterText.trim() });
             }}
           />
         </label>
@@ -455,8 +555,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
               if (e.key !== "Enter" || orderDraft === null) return;
               const next = parseOrderBy(orderDraft, names);
               if (!next) return;
-              setOffset(0);
-              setSort(next);
+              showRows({ offset: 0, sort: next });
               setOrderDraft(null);
             }}
           />
@@ -492,19 +591,14 @@ export function TableEditor({ input }: { input: EditorInput }) {
             extractor={{
               value: extractor,
               onChange: setExtractor,
-              table: () => ({
-                columns: gridColumns,
-                rows: page.result.rows,
-                table: ref.table,
-                driver: sourceById(ref.id)?.driver ?? "sqlite",
-              }),
+              table: () => exportSource(page),
             }}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}
             firstRowNumber={offset + 1}
             rowState={(r) => (r >= loaded ? "inserted" : edits.deletes.has(r) ? "deleted" : null)}
             isModified={(r, c) => !!edits.updates.get(r)?.has(names[c]!)}
-            editable={editable}
+            editable={rowsEditable}
             onEdit={onEdit}
             onResetCell={onResetCell}
             driver={source?.driver}
@@ -522,7 +616,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
                       title="Previous Page"
                       shortcut={shortcutLabel("db.previousPage")}
                       disabled={!canPrevious}
-                      onClick={() => setOffset(Math.max(0, offset - limit))}
+                      onClick={previousPage}
                     />
                     <span className={styles.resultPagerRange}>
                       {loaded ? tx`${first}-${last} of ${total ?? `${last + 1}+`}` : tx`${loaded} rows`}
@@ -533,7 +627,7 @@ export function TableEditor({ input }: { input: EditorInput }) {
                       title="Next Page"
                       shortcut={shortcutLabel("db.nextPage")}
                       disabled={!canNext}
-                      onClick={() => setOffset(offset + limit)}
+                      onClick={nextPage}
                     />
                   </>
                 )}
@@ -543,22 +637,20 @@ export function TableEditor({ input }: { input: EditorInput }) {
                   value={String(limit)}
                   options={PAGE_SIZES.map((v) => ({ value: v, label: v }))}
                   renderValue={singlePage ? () => tx`${loaded} rows` : undefined}
-                  onChange={(v) => {
-                    setOffset(0);
-                    setLimit(Number(v));
-                  }}
+                  onChange={(v) => Number(v) !== limit && showRows({ offset: 0, limit: Number(v) })}
                 />
               </Toolbar>
             }
-            rowMenu={(rows) =>
-              editable
-                ? [
+            rowMenu={(rows) => [
+              ...relatedMenu(rows),
+              ...(editable
+                ? ([
                     { kind: "action", action: "db.deleteRows", icon: "trash", arg: { rows, editor: handle } },
                     { kind: "action", action: "db.restoreRows", arg: { rows, editor: handle } },
                     { kind: "action", action: "db.revertSelected", icon: "revert", arg: { rows, editor: handle } },
-                  ]
-                : []
-            }
+                  ] as MenuItem[])
+                : []),
+            ]}
           />
         </div>
       )}

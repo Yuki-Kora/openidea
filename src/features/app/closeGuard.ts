@@ -24,6 +24,7 @@ import {
   type Settings,
 } from "@/platform/ipc";
 import { t, tx } from "@/platform/i18n";
+import { suspendKeyboardDispatch } from "@/platform/keymap";
 import { closeProject, provideLeaveProjectGuard, useProject } from "@/platform/project";
 import { isRemoteWindow, shutdownRemoteBackend, useRemote } from "@/platform/remote";
 import { workflowSettings } from "@/platform/workflowSettings";
@@ -35,6 +36,7 @@ import {
   setAgentAutoResumeOnce,
   stopRunningProcesses,
   type EditorCloseSession,
+  type EditorService,
   type RunningAgentTask,
 } from "@/workbench/contributions";
 import { beginTermination, endTermination } from "./termination";
@@ -45,7 +47,15 @@ import { AUX_CLOSED, auxiliaryWindow, closeDocumentWindows, type AuxCloseResult 
 /** Document ids the backend reports dirty in this window. */
 const dirtyDocs = new Set<number>();
 
-const dirtyDocumentIds = () => new Set([...dirtyDocs, ...(maybeEditorService()?.dirtyDocumentIds?.() ?? [])]);
+function dirtyDocumentIds(keepUntitled = false) {
+  const editor = maybeEditorService();
+  const ids = new Set([...dirtyDocs, ...(editor?.dirtyDocumentIds?.() ?? [])]);
+  for (const id of editor?.untitledDirtyDocumentIds?.() ?? []) {
+    if (keepUntitled) ids.delete(id);
+    else ids.add(id);
+  }
+  return ids;
+}
 
 export function dirtyCount(): number {
   return dirtyDocumentIds().size;
@@ -62,6 +72,12 @@ export function confirmTerminateAgentsEnabled(settings: Settings | null | undefi
 /** Last window closes instead of showing Welcome. Only an explicit choice does. */
 export function closeWithoutWelcomeEnabled(settings: Settings | null | undefined): boolean {
   return settings?.general?.closeWithoutWelcome === true;
+}
+
+/** The backend choice a remote window's close applies without asking, when the user chose to remember one. */
+export function remoteCloseChoice(settings: Settings | null | undefined): "keep" | "stop" | null {
+  const v = settings?.general?.closeRemoteWindow;
+  return v === "keep" || v === "stop" ? v : null;
 }
 
 /** The confirmation guards an open project; a window without one (Welcome) exits without asking. */
@@ -94,20 +110,29 @@ export interface CloseInput {
   confirmTerminateAgents?: boolean;
   /** Active AI agent tasks this close would pause. */
   agentTasks?: readonly RunningAgentTask[];
+  /** The paired phone already confirmed saving and closing this project. */
+  saveConfirmed?: boolean;
+  /** Switching projects in place carries untitled buffers into the next project. */
+  keepUntitled?: boolean;
   dirty: number;
   project: string | null;
 }
 
 export interface CloseDeps {
+  suspendAutoSave?: () => (() => void) | undefined;
   ask: Ask;
-  saveAll: () => Promise<void>;
+  saveAll: EditorService["saveAll"];
   disableConfirmExit: () => Promise<void>;
   disableConfirmTerminate: () => Promise<void>;
   disableConfirmTerminateAgents?: () => Promise<void>;
+  /** Saves the Stop / Keep Backend choice of a remote window's close when Don't ask again is checked. */
+  rememberRemoteClose?: (choice: "keep" | "stop") => Promise<void>;
   /** Running Run/Debug process names in this window. */
   runningProcesses: () => Promise<readonly string[]>;
   /** Active AI agent tasks in this window. */
   runningAgentTasks?: () => Promise<readonly RunningAgentTask[]>;
+  /** Whether another window (a desktop window, a paired phone) shows this project too: leaving it stops nothing. */
+  projectShared?: () => Promise<boolean>;
   /** Arms or clears one-shot auto-resume on `ids` for the next reopen. */
   armAutoResumeAgents?: (ids: string[], enabled: boolean) => Promise<void>;
   /** Stops them, gracefully first and SIGKILL when asked, as IDEA's close does. */
@@ -123,6 +148,16 @@ export interface CloseDeps {
 
 /** Asks whatever must be asked; resolves true when the window may close. */
 export async function decideClose(input: CloseInput, deps: CloseDeps): Promise<boolean> {
+  // Preparing custom documents can interrupt running notebook cells. Wait for confirmation.
+  const resume = deps.suspendAutoSave?.();
+  try {
+    return await confirmClose(input, deps);
+  } finally {
+    resume?.();
+  }
+}
+
+async function confirmClose(input: CloseInput, deps: CloseDeps): Promise<boolean> {
   if (!input.quitting && input.windows <= 1 && input.confirmExit) {
     const r = await deps.ask({
       title: t("app.exit.title"),
@@ -186,7 +221,8 @@ export async function decideClose(input: CloseInput, deps: CloseDeps): Promise<b
   try {
     session = await deps.prepareClose?.();
     const dirty = input.dirty + (session?.dirty ?? 0);
-    if (dirty > 0) {
+    let save = input.saveConfirmed;
+    if (!save && dirty > 0) {
       const r = await deps.ask({
         title: t("app.unsaved.title"),
         body: t("app.unsaved.body", { count: dirty, project: input.project ?? t("app.title.default") }),
@@ -196,11 +232,17 @@ export async function decideClose(input: CloseInput, deps: CloseDeps): Promise<b
         ],
         icon: "warning",
       });
-      if (r.button === "save") await deps.saveAll();
+      if (r.button === "save") save = true;
       else if (r.button === "discard") {
         await session?.discard();
         await deps.discardChanges?.();
       } else return false;
+    }
+    if (save) {
+      await deps.saveAll(input.keepUntitled ? { skipUntitled: true } : undefined);
+      // A read-only file, a cancelled Save As or a newer edit can survive a successful Save All.
+      if (dirtyDocumentIds(input.keepUntitled).size)
+        throw new IpcError({ kind: "cancelled", message: t("app.unsaved.saveFailed") });
     }
     // IDEA asks, then shows "Terminating 'X'" while the graceful shutdown runs; a Kill button
     // there kills the processes and the close finishes once none is left.
@@ -220,9 +262,10 @@ export async function decideClose(input: CloseInput, deps: CloseDeps): Promise<b
 }
 
 const defaultDeps: CloseDeps = {
+  suspendAutoSave: () => maybeEditorService()?.suspendAutoSave?.(),
   ask,
-  saveAll: async () => {
-    await maybeEditorService()?.saveAll();
+  saveAll: async (opts) => {
+    await maybeEditorService()?.saveAll(opts);
   },
   prepareClose: async () => maybeEditorService()?.prepareClose?.(),
   disableConfirmExit: async () => {
@@ -237,8 +280,13 @@ const defaultDeps: CloseDeps = {
     const r = await commands.settingsSet("global", "agents.confirmTerminateOnClose", "false");
     if (r.status === "ok") useProject.setState({ settings: r.data });
   },
+  rememberRemoteClose: async (choice) => {
+    const r = await commands.settingsSet("global", "general.closeRemoteWindow", JSON.stringify(choice));
+    if (r.status === "ok") useProject.setState({ settings: r.data });
+  },
   runningProcesses: async () => (await liveProcesses()).map((p) => p.name),
   runningAgentTasks: () => liveAgentTasks(),
+  projectShared: () => commands.projectShared(),
   armAutoResumeAgents: (ids, enabled) => setAgentAutoResumeOnce(ids, enabled),
   terminate: (kill) => stopRunningProcesses(kill),
   waitForProcesses: async () => {
@@ -271,6 +319,11 @@ async function terminateForClose(names: readonly string[], deps: CloseDeps): Pro
 /** Process names this close would terminate; an unavailable feature list never blocks closing. */
 async function processNames(deps: CloseDeps): Promise<string[]> {
   return [...new Set(await deps.runningProcesses().catch(() => []))].filter(Boolean);
+}
+
+/** On failure ask about both running processes and drafts that might stay behind. */
+async function isShared(deps: CloseDeps): Promise<boolean | null> {
+  return deps.projectShared ? deps.projectShared().catch(() => null) : false;
 }
 
 async function agentTasksForClose(deps: CloseDeps): Promise<readonly RunningAgentTask[]> {
@@ -313,6 +366,22 @@ function forgetTabs(): boolean {
   return true;
 }
 
+/**
+ * Takes the page out of keyboard and pointer input; the result puts it back and refocuses what had
+ * focus. `inert` alone leaves the focused editor typing, so focus moves off it first.
+ */
+function freezeInput(): () => void {
+  const focused = document.activeElement;
+  if (focused instanceof HTMLElement) focused.blur();
+  document.body.toggleAttribute("inert", true);
+  const resumeKeys = suspendKeyboardDispatch();
+  return () => {
+    resumeKeys();
+    document.body.toggleAttribute("inert", false);
+    if (focused instanceof HTMLElement && focused.isConnected) focused.focus();
+  };
+}
+
 async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
   if (closing) return false;
   closing = true;
@@ -320,6 +389,14 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
   let quitting = false;
   let promptHeld = false;
   let batchAborted = false;
+  let frozen: (() => void) | undefined;
+  const acquirePromptTurn = async () => {
+    if (!promptHeld) {
+      promptHeld = await commands.windowBeginPrompt();
+      batchAborted = !promptHeld;
+    }
+    return promptHeld;
+  };
   const cancel = async () => {
     if (!batchAborted) {
       await (quitting ? commands.appCancelQuit() : commands.windowGroupCancelClose());
@@ -341,14 +418,7 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
       deps = {
         ...deps,
         ask: async (request) => {
-          if (!promptHeld) {
-            const proceed = await commands.windowBeginPrompt();
-            if (!proceed) {
-              batchAborted = true;
-              return { button: "cancel", checked: false };
-            }
-            promptHeld = true;
-          }
+          if (!(await acquirePromptTurn())) return { button: "cancel", checked: false };
           await raiseWindowForPrompts();
           return baseAsk(request);
         },
@@ -360,19 +430,28 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
     const remote = useRemote.getState();
     let stop = false;
     if (remote.session && !remote.lost) {
-      const r = await deps.ask({
-        title: tx("Close Remote Development Window"),
-        body: createElement(RemoteCloseMessage, { session: remote.session }),
-        buttons: [
-          { id: "stop", label: tx("Stop Backend") },
-          { id: "keep", label: tx("Keep Backend Running"), primary: true },
-        ],
-      });
-      if (r.button !== "keep" && r.button !== "stop") return await cancel();
-      stop = r.button === "stop";
+      const remembered = remoteCloseChoice(s.settings);
+      if (remembered) stop = remembered === "stop";
+      else {
+        const r = await deps.ask({
+          title: tx("Close Remote Development Window"),
+          body: createElement(RemoteCloseMessage, { session: remote.session }),
+          buttons: [
+            { id: "stop", label: tx("Stop Backend") },
+            { id: "keep", label: tx("Keep Backend Running"), primary: true },
+          ],
+          checkbox: t("app.exit.dontAsk"),
+        });
+        if (r.button !== "keep" && r.button !== "stop") return await cancel();
+        stop = r.button === "stop";
+        if (r.checked) await deps.rememberRemoteClose?.(r.button).catch(() => {});
+      }
     }
-    const confirmTerminate = !remote.session && workflowSettings().run.confirmTerminate;
-    const confirmTerminateAgents = (!remote.session || stop) && confirmTerminateAgentsEnabled(s.settings);
+    // Another window keeps a shared project running; quitting or stopping the backend ends it anyway.
+    const stopsProject = quitting || stop || !(await isShared(deps));
+    const confirmTerminate = !remote.session && stopsProject && workflowSettings().run.confirmTerminate;
+    const confirmTerminateAgents =
+      (!remote.session || stop) && stopsProject && confirmTerminateAgentsEnabled(s.settings);
     const ok = await decideClose(
       {
         quitting,
@@ -385,10 +464,10 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
         dirty: dirtyCount(),
         project: s.project?.displayName || s.project?.name || null,
       },
-      savingUntitled({
+      {
         ...deps,
         discardChanges: remote.session && !remote.lost && !stop ? discardRemoteChanges : undefined,
-      }),
+      },
     );
     if (!ok) return await cancel();
     if (stop) {
@@ -404,6 +483,12 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
         return await cancel();
       }
     }
+    // Returning to Welcome detaches and focuses this window. Wait for any peer's dialog
+    // before doing that, and hold the turn until the native transition is complete.
+    if (welcome && ctx.batch && !(await acquirePromptTurn())) {
+      maybeEditorService()?.cancelClose?.();
+      return false;
+    }
     forgot = forgetTabs();
     if (!forgot && (!welcome || remote.session)) maybeEditorService()?.flushSession?.();
     if (welcome) {
@@ -411,13 +496,16 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
       forgot = false;
       return await cancel();
     }
-    if (!(await commands.windowReadyToClose())) {
-      batchAborted = true;
-      undoForget();
-      maybeEditorService()?.cancelClose?.();
-      return false;
+    // Every unsaved change was settled above; an edit made while peers still ask would close unasked.
+    frozen = freezeInput();
+    if (await commands.windowReadyToClose()) {
+      frozen = undefined;
+      return true;
     }
-    return true;
+    batchAborted = true;
+    undoForget();
+    maybeEditorService()?.cancelClose?.();
+    return false;
   } catch (e) {
     undoForget();
     maybeEditorService()?.cancelClose?.();
@@ -425,6 +513,7 @@ async function onCloseRequested(deps: CloseDeps): Promise<boolean> {
     deps.onSaveFailed(e);
     return false;
   } finally {
+    frozen?.();
     if (promptHeld) {
       promptHeld = false;
       void commands.windowEndPrompt().catch(() => {});
@@ -438,18 +527,6 @@ async function discardRemoteChanges() {
   await Promise.all([...dirtyDocumentIds()].map((doc) => call(commands.docClose(doc))));
 }
 
-/** Save asks for each untitled buffer's path; one left unsaved (Save As cancelled) keeps the window open. */
-function savingUntitled(deps: CloseDeps): CloseDeps {
-  return {
-    ...deps,
-    saveAll: async () => {
-      await deps.saveAll();
-      if (maybeEditorService()?.untitledDirtyDocumentIds?.().length)
-        throw new IpcError({ kind: "cancelled", message: "Untitled files were not saved" });
-    },
-  };
-}
-
 /**
  * Unsaved changes before this window opens another project in place or closes it. `project` names
  * the project in the prompt when this window doesn't hold it (a comparison window).
@@ -458,19 +535,16 @@ export async function confirmLeave(
   deps: CloseDeps = defaultDeps,
   project = (useProject.getState().project?.displayName || useProject.getState().project?.name) ?? null,
   keepUntitled = true,
+  saveConfirmed = false,
 ): Promise<boolean> {
   if (!(await closeDocumentWindows())) return false;
-  const confirmTerminate = !isRemoteWindow() && workflowSettings().run.confirmTerminate;
-  const confirmTerminateAgents = !isRemoteWindow() && confirmTerminateAgentsEnabled(useProject.getState().settings);
-  // Untitled buffers follow the window into another project: they are neither counted nor
-  // saved then (the window keeps them open). Closing to Welcome drops them, so they count.
-  const untitled = new Set(keepUntitled ? (maybeEditorService()?.untitledDirtyDocumentIds?.() ?? []) : []);
-  const saveDeps: CloseDeps =
-    untitled.size > 0
-      ? { ...deps, saveAll: () => Promise.resolve(maybeEditorService()?.saveAll({ skipUntitled: true })) }
-      : keepUntitled
-        ? deps
-        : savingUntitled(deps);
+  const local = !saveConfirmed && !isRemoteWindow();
+  const shared = local && (await isShared(deps));
+  const stopsProject = local && !shared;
+  const confirmTerminate = stopsProject && workflowSettings().run.confirmTerminate;
+  const confirmTerminateAgents = stopsProject && confirmTerminateAgentsEnabled(useProject.getState().settings);
+  // Only the last local viewer can transfer drafts into another desktop project.
+  const keep = keepUntitled && local && shared === false;
   return decideClose(
     {
       quitting: false,
@@ -480,10 +554,12 @@ export async function confirmLeave(
       processes: confirmTerminate ? await processNames(deps) : [],
       confirmTerminateAgents,
       agentTasks: confirmTerminateAgents ? await agentTasksForClose(deps) : [],
-      dirty: dirtyCount() - untitled.size,
+      saveConfirmed,
+      keepUntitled: keep,
+      dirty: dirtyDocumentIds(keep).size,
       project,
     },
-    saveDeps,
+    deps,
   );
 }
 
@@ -529,7 +605,9 @@ export function installCloseGuard(deps: CloseDeps = defaultDeps): () => void {
     useProject.subscribe((s, prev) => {
       if (s.project?.root !== prev.project?.root || s.lightEdit !== prev.lightEdit) dirtyDocs.clear();
     }),
-    provideLeaveProjectGuard((keepUntitled) => confirmLeave(deps, undefined, keepUntitled)),
+    provideLeaveProjectGuard((keepUntitled, saveConfirmed) =>
+      confirmLeave(deps, undefined, keepUntitled, saveConfirmed),
+    ),
   ];
   let unlisten: (() => void) | undefined;
   let disposed = false;

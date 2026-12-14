@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { inForeground } from "@/editor/lsp/foreground";
 
 const calls: string[] = [];
 /** The editor at the caret (`null`: none, as for a search from outside an editor). */
@@ -12,10 +13,15 @@ const referenceResponse = vi.fn(
 );
 const loc = { path: "/p/b.ts", range: { start: { line: 1, col: 4 }, end: { line: 1, col: 8 } } };
 const lspReferences = vi.fn(async () => ({ status: "ok", data: null }));
+const cancelRequest = vi.fn(async () => {});
 vi.mock("@/platform/ipc", async (orig) => {
   const actual = await orig<typeof import("@/platform/ipc")>();
-  return { ...actual, commands: { ...actual.commands, lspReferences } };
+  return { ...actual, commands: { ...actual.commands, lspReferences, cancelRequest } };
 });
+vi.mock("@/workbench/contributions", async (orig) => ({
+  ...(await orig<typeof import("@/workbench/contributions")>()),
+  toolWindowService: () => ({ show: () => {} }),
+}));
 vi.mock("@/platform/keymap", async (orig) => ({
   ...(await orig<typeof import("@/platform/keymap")>()),
   shortcutLabel: (id: string) => (id === "find.showUsages" ? "⌥⌘F7" : ""),
@@ -48,8 +54,10 @@ vi.mock("./usages", async (orig) => ({
   showUsageResults: (a: unknown) => showUsageResults(a),
 }));
 
-const { UsagesPopup, filterUsages, usageLocations } = await import("./UsagesPopup");
-const { showUsagesPopup, useUsagesPopup, dismissUsagesPopup, setUsagesPopupScope } = await import("./usages");
+const { IpcError } = await import("@/platform/ipc");
+const { UsagesPopup, filterUsages, setUsagesPopupPreview, usageLocations } = await import("./UsagesPopup");
+const { findUsages, showUsagesPopup, useUsagesPopup, dismissUsagesPopup, setUsagesPopupScope, resetUsages } =
+  await import("./usages");
 
 const usage = (path: string, line: number, text: string) => ({ path, line, col: 0, endCol: 3, text });
 const groups = [
@@ -63,12 +71,19 @@ function open() {
   return screen.getByRole("dialog", { name: "Usages" }).querySelector<HTMLElement>("[tabindex='0']")!;
 }
 
-const { useUsageAccessOptions } = await import("./UsageAccessFilter");
+const { useUsageAccessOptions, useUsageFileSets } = await import("./UsageAccessFilter");
+const { useProject } = await import("@/platform/project");
+const { useProjectRoots } = await import("@/platform/projectRoots");
 afterEach(() =>
   act(() => {
+    useUsageFileSets.setState({}, true);
+    useProject.setState({ project: null });
+    useProjectRoots.setState({ root: null, detected: [], attached: [] });
+    localStorage.removeItem("openidea.usages.fileSet.v1");
     dismissUsagesPopup();
-    useUsageAccessOptions.setState({ read: true, write: true });
+    useUsageAccessOptions.setState({ read: true, write: true, imports: true });
     localStorage.removeItem("openidea.usages.accessFilter.v1");
+    localStorage.removeItem("openidea.usages.popupSize.v1");
   }),
 );
 
@@ -86,6 +101,44 @@ describe("Show Usages popup", () => {
     expect(useUsagesPopup.getState().open).toBe(false);
   });
 
+  it("limits the list to the chosen file set without searching again", async () => {
+    useProject.setState({ project: { root: "/p" } as never });
+    useProjectRoots.setState({
+      root: "/p",
+      detected: [
+        { path: "src/main/java", kind: "source", detectedFrom: null },
+        { path: "src/test/java", kind: "test", detectedFrom: null },
+      ],
+    });
+    render(<UsagesPopup />);
+    const files = [
+      usage("/p/src/main/java/A.java", 1, "foo()"),
+      usage("/p/src/test/java/ATest.java", 2, "foo()"),
+      usage("/elsewhere/Lib.java", 3, "foo()"),
+    ];
+    act(() =>
+      useUsagesPopup.setState({
+        open: true,
+        anchor: { x: 0, y: 0 },
+        symbol: "foo",
+        groups: files.map((u) => ({ path: u.path, usages: [u] })),
+        note: null,
+      }),
+    );
+    expect(screen.getAllByRole("option")).toHaveLength(3);
+    const calls = lspReferences.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Scope" }));
+    fireEvent.click(screen.getByRole("option", { name: "Project Test Files" }));
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByText("1 of 3 found")).toBeInTheDocument();
+    expect(lspReferences.mock.calls.length).toBe(calls);
+    expect(useUsageFileSets.getState()).toEqual({ "/p": "test" });
+    fireEvent.click(screen.getByRole("button", { name: "Scope" }));
+    fireEvent.click(screen.getByRole("option", { name: "Project Production Files" }));
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(lspReferences.mock.calls.length).toBe(calls);
+  });
+
   it("matches file names and line text", () => {
     const all = groups.flatMap((g) => g.usages);
     expect(filterUsages(all, "b.ts")).toHaveLength(1);
@@ -95,7 +148,7 @@ describe("Show Usages popup", () => {
 
   it("Open in Find Window moves the found usages instead of searching again", () => {
     open();
-    fireEvent.click(screen.getByText(/Open in Find Window/));
+    fireEvent.click(screen.getByRole("button", { name: "Open in Find Tool Window" }));
     expect(useUsagesPopup.getState().open).toBe(false);
     expect(showUsageResults).toHaveBeenCalledWith({
       symbol: "foo",
@@ -109,18 +162,81 @@ describe("Show Usages popup", () => {
     });
   });
 
-  it("is resizable and opens at the size it was left at", () => {
-    localStorage.setItem("openidea.usages.popupSize.v1", JSON.stringify({ w: 900, h: 120 }));
+  it("Open in Find Window hands over the usages of the chosen file set", () => {
+    useProject.setState({ project: { root: "/p" } as never });
+    useUsageFileSets.setState({ "/p": "test" });
+    useProjectRoots.setState({ root: "/p", detected: [{ path: "a.ts", kind: "test", detectedFrom: null }] });
+    open();
+    showUsageResults.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Open in Find Tool Window" }));
+    const sent = showUsageResults.mock.calls[0]![0] as { locations: { path: string }[]; classified: unknown[] };
+    expect(sent.locations.map((l) => l.path)).toEqual(["/p/a.ts", "/p/a.ts"]);
+    expect(sent.classified).toHaveLength(2);
+  });
+
+  it("recalculates size from results instead of locking future popups to saved width", () => {
+    localStorage.setItem("openidea.usages.popupSize.v1", JSON.stringify({ w: 900, h: 720 }));
     try {
       open();
       expect(screen.getByRole("separator", { name: "Resize" })).toBeInTheDocument();
       const popup = screen.getByRole("dialog", { name: "Usages" });
-      expect(popup).toHaveAttribute("data-resized");
-      // Clamped to the minimum height.
-      expect(popup.style.width).toBe("900px");
-      expect(popup.style.height).toBe("160px");
+      expect(popup).not.toHaveAttribute("data-resized");
+      const width = parseFloat(popup.style.getPropertyValue("--usages-width"));
+      expect(width).toBeGreaterThanOrEqual(360);
+      expect(width).toBeLessThan(900);
+      expect(popup.style.getPropertyValue("--usages-popup-height")).toBe("160px");
     } finally {
       localStorage.removeItem("openidea.usages.popupSize.v1");
+    }
+  });
+
+  it("does not clip the code column to a previously saved narrow width", () => {
+    localStorage.setItem("openidea.usages.popupSize.v1", JSON.stringify({ w: 360, h: 160 }));
+    try {
+      render(<UsagesPopup />);
+      const path = "/p/TransportPlanConfigurationService.ts";
+      act(() =>
+        useUsagesPopup.setState({
+          open: true,
+          anchor: { x: 0, y: 0 },
+          symbol: "run",
+          groups: [
+            {
+              path,
+              usages: [
+                usage(path, 1, "run(configuration, currentUser, transportPlan, approvalStatus, tenantContext);"),
+              ],
+            },
+          ],
+          note: null,
+        }),
+      );
+      const popup = screen.getByRole("dialog", { name: "Usages" });
+      // AbstractPopup restores the old size on show, then setPopupSize replaces
+      // it with the natural width: the last (code) column keeps its measurement.
+      const content = popup.querySelector<HTMLElement>("[data-testid='usages-popup']")!;
+      expect(parseFloat(content.style.getPropertyValue("--usages-code-width"))).toBeGreaterThan(360);
+      expect(parseFloat(popup.style.getPropertyValue("--usages-width"))).toBeGreaterThan(360);
+    } finally {
+      localStorage.removeItem("openidea.usages.popupSize.v1");
+    }
+  });
+
+  it("restores focus to the previous element after toggling preview and closing", () => {
+    const opener = document.createElement("button");
+    document.body.appendChild(opener);
+    opener.focus();
+    try {
+      open();
+      fireEvent.click(screen.getByRole("button", { name: "Show Preview" }));
+      expect(screen.getByRole("region", { name: "Preview" })).toBeInTheDocument();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(useUsagesPopup.getState().open).toBe(false);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      act(() => setUsagesPopupPreview(false));
+      localStorage.removeItem("openidea.usages.popupPreview.v1");
+      opener.remove();
     }
   });
 
@@ -165,7 +281,7 @@ describe("semantic usage categories", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show read accesses" }));
     expect(screen.getByRole("button", { name: "Show write accesses" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("3 of 4 found")).toBeInTheDocument();
-    fireEvent.click(screen.getByText(/Open in Find Window/));
+    fireEvent.click(screen.getByRole("button", { name: "Open in Find Tool Window" }));
     expect(showUsageResults).toHaveBeenLastCalledWith(
       expect.objectContaining({
         classified: expect.arrayContaining([
@@ -194,11 +310,76 @@ it("keeps unknown results visible after classified results are replaced", () => 
   expect(screen.getAllByRole("option")).toHaveLength(3);
 });
 
+it("filters import statements of a target without read/write classification", () => {
+  open();
+  act(() =>
+    useUsagesPopup.setState({
+      groups: [
+        {
+          path: "/p/Service.java",
+          usages: [
+            usage("/p/Service.java", 0, "import com.baomidou.mybatisplus.core.mapper.BaseMapper;"),
+            usage("/p/Service.java", 5, "public interface Service extends BaseMapper<Entity> {}"),
+          ],
+        },
+      ],
+    }),
+  );
+  expect(screen.queryByRole("button", { name: "Show read accesses" })).toBeNull();
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Show import statements" }));
+  expect(screen.getByRole("button", { name: "Show import statements" })).toHaveAttribute("aria-pressed", "false");
+  expect(screen.getByText("1 of 2 found")).toBeInTheDocument();
+  expect(screen.getAllByRole("option")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Show import statements" }));
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+});
+
 it("preserves an exact multiline semantic range when transferring to Find", () => {
   const sourceLocation = { path: "/Bean.java", range: { start: { line: 1, col: 0 }, end: { line: 2, col: 10 } } };
   expect(
     usageLocations([{ path: "/Bean.java", usages: [{ ...usage("/Bean.java", 1, "b.value()"), sourceLocation }] }]),
   ).toEqual([sourceLocation]);
+});
+
+it.each([
+  ["Find Usages", findUsages],
+  ["Show Usages", showUsagesPopup],
+])("%s holds foreground priority until the search settles", async (_, run) => {
+  let finish!: () => void;
+  referenceResponse.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = () => resolve({ locations: [loc], incomplete: null });
+    }),
+  );
+  const started = lspReferences.mock.calls.length;
+  const pending = run();
+  try {
+    await vi.waitFor(() => expect(lspReferences).toHaveBeenCalledTimes(started + 1));
+    expect(inForeground()).toBe(true);
+  } finally {
+    finish();
+    await pending;
+    resetUsages();
+  }
+  expect(inForeground()).toBe(false);
+});
+
+it("stops loading when the current Show Usages request is cancelled", async () => {
+  let cancel!: (error: unknown) => void;
+  referenceResponse.mockReturnValueOnce(
+    new Promise((_, reject) => {
+      cancel = reject;
+    }),
+  );
+  const pending = showUsagesPopup();
+  try {
+    await vi.waitFor(() => expect(useUsagesPopup.getState()).toMatchObject({ open: true, loading: true }));
+  } finally {
+    cancel(new IpcError({ kind: "cancelled", message: "cancelled", data: null }));
+    await pending;
+  }
+  expect(useUsagesPopup.getState()).toMatchObject({ open: false, loading: false });
 });
 
 it("does not reopen after dismissal or let a superseded response replace a newer popup", async () => {
@@ -213,12 +394,32 @@ it("does not reopen after dismissal or let a superseded response replace a newer
     }),
   );
   const old = showUsagesPopup();
-  const fresh = showUsagesPopup();
+  const fresh = showUsagesPopup({ doc: 1, path: "/p/a.ts", line: 1, col: 0, word: "other", view: null });
   await fresh;
   dismissUsagesPopup();
   oldResolve(result);
   await old;
   expect(useUsagesPopup.getState().open).toBe(false);
+});
+
+it("keeps the same in-flight search when Show Usages is invoked again at the same caret", async () => {
+  const locations = [loc, { ...loc, path: "/p/other.ts" }];
+  let answer!: () => void;
+  referenceResponse.mockReturnValueOnce(
+    new Promise((resolve) => {
+      answer = () => resolve({ locations, incomplete: null });
+    }),
+  );
+  const sent = lspReferences.mock.calls.length;
+  const cancelled = cancelRequest.mock.calls.length;
+  const first = showUsagesPopup();
+  const repeated = showUsagesPopup();
+  answer();
+  await Promise.all([first, repeated]);
+  expect(lspReferences).toHaveBeenCalledTimes(sent + 1);
+  expect(cancelRequest).toHaveBeenCalledTimes(cancelled);
+  expect(useUsagesPopup.getState()).toMatchObject({ open: true, loading: false });
+  expect(useUsagesPopup.getState().groups).toHaveLength(2);
 });
 
 it("keeps filter controls available when all classified rows are hidden", () => {
@@ -237,7 +438,7 @@ it("keeps filter controls available when all classified rows are hidden", () => 
     }),
   );
   fireEvent.click(screen.getByRole("button", { name: "Show read accesses" }));
-  expect(screen.getByText("No usages match the access filters")).toBeInTheDocument();
+  expect(screen.getByText("No usages match the filters")).toBeInTheDocument();
   expect(screen.queryAllByRole("option")).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Show read accesses" }));
   expect(screen.getAllByRole("option")).toHaveLength(2);
@@ -352,6 +553,118 @@ it("jumps to a single usage when all arrive quickly, and otherwise stays open", 
   act(() => dismissUsagesPopup());
 });
 
+it("opens while a slow search has found nothing yet, and closes when it ends with none or one", async () => {
+  render(<UsagesPopup />);
+  const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
+  let resolve!: (value: { locations: (typeof loc)[]; incomplete: null }) => void;
+  const slow = async (locations: (typeof loc)[]) => {
+    referenceResponse.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    const pending = showUsagesPopup();
+    await act(() => new Promise((r) => setTimeout(r, 350)));
+    expect(useUsagesPopup.getState()).toMatchObject({ open: true, loading: true, groups: [] });
+    expect(screen.getByText("Searching for usages…")).toBeInTheDocument();
+    expect(screen.queryByText("0 found")).not.toBeInTheDocument();
+    await act(async () => {
+      resolve({ locations, incomplete: null });
+      await pending;
+    });
+  };
+  let before = calls.length;
+  await slow([at(1), at(2)]);
+  expect(useUsagesPopup.getState()).toMatchObject({ open: true, loading: false });
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+  expect(calls.slice(before)).toEqual([]);
+  act(() => dismissUsagesPopup());
+
+  before = calls.length;
+  await slow([loc]);
+  expect(useUsagesPopup.getState().open).toBe(false);
+  expect(calls.slice(before)).toEqual(["open /p/b.ts:1", "hint Only one usage in Project Files"]);
+
+  before = calls.length;
+  await slow([]);
+  expect(useUsagesPopup.getState().open).toBe(false);
+  expect(calls.slice(before)).toEqual(["hint No usages of 'used' found"]);
+});
+
+it("shows the count once a search in the open popup ends with none", async () => {
+  render(<UsagesPopup />);
+  const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
+  referenceResponse.mockResolvedValueOnce({ locations: [], incomplete: null, librariesSkipped: true });
+  await showUsagesPopup();
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2)], incomplete: null });
+  await act(() => showUsagesPopup());
+  expect(useUsagesPopup.getState()).toMatchObject({ open: true, scope: "libraries" });
+  expect(screen.getByText("2 found")).toBeInTheDocument();
+  referenceResponse.mockResolvedValueOnce({ locations: [], incomplete: null, librariesSkipped: true });
+  await act(async () => setUsagesPopupScope("project"));
+  await vi.waitFor(() => expect(useUsagesPopup.getState()).toMatchObject({ loading: false, scope: "project" }));
+  expect(useUsagesPopup.getState().open).toBe(true);
+  expect(screen.getByText("0 found")).toBeInTheDocument();
+  expect(screen.getByText("No usages found")).toBeInTheDocument();
+  expect(screen.queryByText("No usages match the filters")).toBeNull();
+  act(() => dismissUsagesPopup());
+});
+
+it("keeps the chosen scope while the scope chooser's search takes a while", async () => {
+  render(<UsagesPopup />);
+  const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
+  referenceResponse.mockResolvedValueOnce({ locations: [], incomplete: null, librariesSkipped: true });
+  await showUsagesPopup();
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2)], incomplete: null });
+  await act(() => showUsagesPopup());
+  expect(useUsagesPopup.getState()).toMatchObject({ open: true, scope: "libraries" });
+  let finish!: (value: { locations: (typeof loc)[]; incomplete: null; librariesSkipped: boolean }) => void;
+  referenceResponse.mockReturnValueOnce(new Promise((r) => (finish = r)));
+  await act(async () => setUsagesPopupScope("project"));
+  // Past the early-open delay, the chooser still names the scope being searched.
+  await act(() => new Promise((r) => setTimeout(r, 350)));
+  expect(useUsagesPopup.getState()).toMatchObject({ loading: true, scope: "project" });
+  expect(screen.getByRole("button", { name: "Scope" })).toHaveTextContent("Project Files");
+  await act(async () => finish({ locations: [at(1)], incomplete: null, librariesSkipped: true }));
+  await vi.waitFor(() => expect(useUsagesPopup.getState()).toMatchObject({ loading: false, scope: "project" }));
+  act(() => dismissUsagesPopup());
+});
+
+it("widens when invoked again while the scope chooser's Project Files search takes a while", async () => {
+  render(<UsagesPopup />);
+  const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
+  const libraries = () => (lspReferences.mock.lastCall as unknown[])[5];
+  referenceResponse.mockResolvedValueOnce({ locations: [], incomplete: null, librariesSkipped: true });
+  await showUsagesPopup();
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2)], incomplete: null });
+  await act(() => showUsagesPopup());
+  referenceResponse.mockReturnValueOnce(new Promise(() => {}));
+  await act(async () => setUsagesPopupScope("project"));
+  await act(() => new Promise((r) => setTimeout(r, 350)));
+  expect(libraries()).toBe(false);
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2), at(3)], incomplete: null });
+  await act(() => showUsagesPopup());
+  expect(libraries()).toBe(true);
+  expect(useUsagesPopup.getState()).toMatchObject({ loading: false, scope: "libraries" });
+  act(() => dismissUsagesPopup());
+});
+
+it("offers no libraries option while a search that can't be widened takes a while", async () => {
+  render(<UsagesPopup />);
+  const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2)], incomplete: null });
+  await act(() => showUsagesPopup());
+  expect(useUsagesPopup.getState()).toMatchObject({ open: true, scope: null });
+  // Invoked again: the chooser shows while it searches, and picks Project and Libraries.
+  referenceResponse.mockReturnValueOnce(new Promise(() => {}));
+  await act(() => void showUsagesPopup());
+  let finish!: (value: { locations: (typeof loc)[]; incomplete: null }) => void;
+  referenceResponse.mockReturnValueOnce(new Promise((r) => (finish = r)));
+  await act(async () => setUsagesPopupScope("libraries"));
+  await act(() => new Promise((r) => setTimeout(r, 350)));
+  expect(useUsagesPopup.getState()).toMatchObject({ loading: true, scope: null });
+  fireEvent.click(screen.getByRole("button", { name: "Scope" }));
+  expect(screen.queryByRole("option", { name: "Project and Libraries" })).toBeNull();
+  await act(async () => finish({ locations: [at(1), at(2)], incomplete: null }));
+  act(() => dismissUsagesPopup());
+});
+
 it("searches Project Files, and Project and Libraries when invoked again", async () => {
   render(<UsagesPopup />);
   const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
@@ -406,6 +719,59 @@ it("searches Project Files, and Project and Libraries when invoked again", async
   referenceResponse.mockResolvedValueOnce({ locations: [at(1)], incomplete: null, librariesSkipped: true });
   await showUsagesPopup();
   expect(libraries()).toBe(false);
+});
+
+it("widens to Project and Libraries from the file set combo and narrows back when a file set is chosen", async () => {
+  useProject.setState({ project: { root: "/p" } as never });
+  render(<UsagesPopup />);
+  const at = (line: number) => ({ ...loc, range: { start: { line, col: 4 }, end: { line, col: 8 } } });
+  const libraries = () => (lspReferences.mock.lastCall as unknown[])[5];
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2)], incomplete: null, librariesSkipped: true });
+  await act(() => showUsagesPopup());
+  expect(useUsagesPopup.getState()).toMatchObject({ open: true, scope: "project" });
+  useUsageFileSets.setState({ "/p": "test" });
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2), at(3)], incomplete: null });
+  fireEvent.click(screen.getByRole("button", { name: "Scope" }));
+  await act(async () => void fireEvent.click(screen.getByRole("option", { name: "Project and Libraries" })));
+  await vi.waitFor(() => expect(useUsagesPopup.getState()).toMatchObject({ loading: false, scope: "libraries" }));
+  expect(libraries()).toBe(true);
+  expect(useUsageFileSets.getState()).toEqual({ "/p": "all" });
+  referenceResponse.mockResolvedValueOnce({ locations: [at(1), at(2)], incomplete: null, librariesSkipped: true });
+  fireEvent.click(screen.getByRole("button", { name: "Scope" }));
+  await act(async () => void fireEvent.click(screen.getByRole("option", { name: "Project Production Files" })));
+  await vi.waitFor(() => expect(useUsagesPopup.getState()).toMatchObject({ loading: false, scope: "project" }));
+  expect(libraries()).toBe(false);
+  expect(useUsageFileSets.getState()).toEqual({ "/p": "production" });
+  act(() => dismissUsagesPopup());
+});
+
+it("jumps to the only usage in the chosen file set and gives the no-usages hint when it has none", async () => {
+  useProject.setState({ project: { root: "/p" } as never });
+  useProjectRoots.setState({
+    root: "/p",
+    detected: [
+      { path: "src/main/java", kind: "source", detectedFrom: null },
+      { path: "src/test/java", kind: "test", detectedFrom: null },
+    ],
+  });
+  useUsageFileSets.setState({ "/p": "test" });
+  render(<UsagesPopup />);
+  const main = { path: "/p/src/main/java/A.java", range: { start: { line: 1, col: 0 }, end: { line: 1, col: 3 } } };
+  const test = { path: "/p/src/test/java/ATest.java", range: { start: { line: 4, col: 0 }, end: { line: 4, col: 3 } } };
+  let before = calls.length;
+  referenceResponse.mockResolvedValueOnce({ locations: [main, test], incomplete: null, librariesSkipped: true });
+  await showUsagesPopup();
+  expect(useUsagesPopup.getState().open).toBe(false);
+  expect(calls.slice(before)).toEqual([
+    "open /p/src/test/java/ATest.java:4",
+    "hint Only one usage in Project Test Files",
+  ]);
+  act(() => dismissUsagesPopup());
+  before = calls.length;
+  referenceResponse.mockResolvedValueOnce({ locations: [main], incomplete: null, librariesSkipped: true });
+  await showUsagesPopup();
+  expect(useUsagesPopup.getState().open).toBe(false);
+  expect(calls.slice(before)).toEqual(["hint No usages found in Project Test Files"]);
 });
 
 it("discards a pending response after the current popup is dismissed", async () => {

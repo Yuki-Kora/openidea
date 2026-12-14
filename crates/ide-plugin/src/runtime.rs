@@ -4,8 +4,9 @@
 //! themselves are in `wit_host`.
 
 use crate::types::{
-    CodeAction, CommitDraft, CommitProblem, CompletionItem, FileOperation, InlineSuggestion, LineMarker, Location,
-    PluginHover, PluginInlayHint, ProviderDocument, SemanticToken,
+    CodeAction, CommitDraft, CommitProblem, CompletionItem, ConsoleLinkRule, FileOperation, InlineSuggestion,
+    LineMarker, Location, PluginCompletionItemRef, PluginHover, PluginInlayHint, PluginResolvableCompletionList,
+    PrepareRenameResult, ProviderDocument, SemanticToken, SymbolInfo,
 };
 use crate::types::{
     EventKind, HostError, HttpRequest, HttpResponse, HttpStreamHead, Invocation, Limits, NotificationLevel,
@@ -17,16 +18,20 @@ use crate::types::{
     ViewEvent, ViewField, ViewListItem, ViewTable, ViewTreeItem, Viewport,
 };
 use crate::wit_host::completion_list_bindings::exports::openidea::plugin::completion_list_provider as wit_cl;
+use crate::wit_host::completion_resolve_bindings::exports::openidea::plugin::completion_resolve_provider as wit_cr;
 use crate::wit_host::hover_actions_bindings::exports::openidea::plugin::hover_actions as wit_hia;
 use crate::wit_host::injections_bindings::exports::openidea::plugin::injections as wit_inj;
 use crate::wit_host::language_features_bindings::exports::openidea::plugin::language_features as wit_lf;
+use crate::wit_host::project_view_bindings::exports::openidea::plugin::project_view_provider as wit_pvp;
+use crate::wit_host::rename_bindings::exports::openidea::plugin::rename_provider as wit_rename;
 use crate::wit_host::run_anything_bindings::exports::openidea::plugin::run_anything_provider as wit_ra;
 use crate::wit_host::run_config_completion_bindings::exports::openidea::plugin::run_configuration_completion as wit_rcc;
 use crate::wit_host::run_target_validation_bindings::exports::openidea::plugin::run_target_validation as wit_rtv;
 use crate::wit_host::search_bindings::exports::openidea::plugin::search_provider as wit_search;
 use crate::wit_host::{
     bindings, commit_checks_bindings, details_bindings, endpoints_bindings, file_actions_bindings, hover_bindings,
-    indexing_bindings, inlay_bindings, providers_bindings, semantic_bindings, syntax_bindings, views_bindings,
+    indexing_bindings, inlay_bindings, providers_bindings, semantic_bindings, syntax_bindings,
+    syntax_decoration_bindings, views_bindings,
 };
 use ide_core::CancellationToken;
 use ide_core::ipc_path::to_ipc;
@@ -36,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::component::{Component, HasSelf, Linker, Resource, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
@@ -47,6 +52,7 @@ use crate::wit_host::launch_configurations_bindings::exports::openidea::plugin::
 use crate::wit_host::run_configurations_bindings::exports::openidea::plugin::run_configurations as wit_configs;
 use crate::wit_host::test_results_bindings::exports::openidea::plugin::test_results as wit_tests;
 use bindings::openidea::plugin::events as wit_events;
+use bindings::openidea::plugin::project_view_types as wit_pv;
 use bindings::openidea::plugin::run as wit_run;
 use bindings::openidea::plugin::types as wit_types;
 use commit_checks_bindings::exports::openidea::plugin::commit_checker as wit_cc;
@@ -60,11 +66,12 @@ use inlay_bindings::exports::openidea::plugin::inlay_hints_provider as wit_inlay
 use providers_bindings::exports::openidea::plugin::providers as wit_prov;
 use semantic_bindings::exports::openidea::plugin::semantic_tokens_provider as wit_sem;
 use syntax_bindings::exports::openidea::plugin::syntax_provider as wit_syntax;
+use syntax_decoration_bindings::exports::openidea::plugin::syntax_decorations_provider as wit_syn;
 use views_bindings::exports::openidea::plugin::view_provider as wit_view;
 use views_bindings::openidea::plugin::view_types as wit_vt;
 
 /// The API version of the world above, `major.minor` of [`host_api`].
-pub const API_VERSION: &str = "1.20";
+pub const API_VERSION: &str = "1.23";
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 pub(crate) const MAX_TEXT: usize = 1 << 20;
 /// The most text, and the most PNG bytes, `ui.read-clipboard` returns.
@@ -98,6 +105,71 @@ pub trait HostApi: Send + Sync {
     ) -> Result<crate::PluginDatabaseTableSchema, HostError> {
         Err(HostError::Invalid("Database schema access is unavailable on this host".into()))
     }
+    /// Lists already-connected project sources; database.schema was checked (API 1.21).
+    fn database_connected_sources(
+        &self,
+        _root: &Path,
+        _client: Option<&str>,
+    ) -> Result<Vec<crate::PluginConnectedDataSource>, HostError> {
+        Err(HostError::Invalid("Database schema access is unavailable on this host".into()))
+    }
+    /// Lists schemas of an already-connected project source; database.schema was checked (API 1.21).
+    fn database_list_schemas(
+        &self,
+        _root: &Path,
+        _client: Option<&str>,
+        _source_id: &str,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<String>, HostError> {
+        Err(HostError::Invalid("Database schema access is unavailable on this host".into()))
+    }
+    /// Lists tables and views in a schema of a connected project source; database.schema was checked (API 1.21).
+    fn database_list_tables(
+        &self,
+        _root: &Path,
+        _client: Option<&str>,
+        _source_id: &str,
+        _schema: &str,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<crate::PluginDatabaseTableSummary>, HostError> {
+        Err(HostError::Invalid("Database schema access is unavailable on this host".into()))
+    }
+    /// Executes SQL against an already-connected project source; database.query was checked (API 1.21).
+    #[allow(clippy::too_many_arguments)]
+    fn database_execute_query(
+        &self,
+        _root: &Path,
+        _client: Option<&str>,
+        _source_id: &str,
+        _sql: &str,
+        _max_rows: Option<u32>,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<crate::PluginDatabaseQueryResult, HostError> {
+        Err(HostError::Invalid("Database query execution is unavailable on this host".into()))
+    }
+    /// Opens the IDE's native Query Console for `source_id` in the invoking window (API 1.21).
+    fn database_open_console(
+        &self,
+        _root: &Path,
+        _client: &str,
+        _source_id: &str,
+        _sql: Option<&str>,
+        _schema: Option<&str>,
+    ) -> Result<(), HostError> {
+        Err(HostError::Invalid("Database console opening is unavailable on this host".into()))
+    }
+    /// Opens the IDE's native table data grid for `table` in the invoking window (API 1.21).
+    fn database_open_table_data(
+        &self,
+        _root: &Path,
+        _client: &str,
+        _table: &crate::PluginDatabaseTableRef,
+    ) -> Result<(), HostError> {
+        Err(HostError::Invalid("Database table grid opening is unavailable on this host".into()))
+    }
     /// Creates/replaces this plugin's non-secret project connection settings.
     fn database_upsert(&self, root: &Path, source: crate::PluginDataSource) -> Result<(), HostError>;
     /// Removes only an owned data source and its credentials.
@@ -129,10 +201,107 @@ pub trait HostApi: Send + Sync {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<String, HostError>;
+    /// Read-only semantic definition query via running LSPs (`code.semantics`, API 1.21).
+    fn lsp_definition(
+        &self,
+        _root: &Path,
+        _path: &str,
+        _at: ide_core::Pos,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<Location>, HostError> {
+        Err(HostError::Invalid("Language server semantic queries are unavailable on this host".into()))
+    }
+    /// Read-only semantic type-definition query via running LSPs (`code.semantics`, API 1.21).
+    fn lsp_type_definition(
+        &self,
+        _root: &Path,
+        _path: &str,
+        _at: ide_core::Pos,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<Location>, HostError> {
+        Err(HostError::Invalid("Language server semantic queries are unavailable on this host".into()))
+    }
+    /// Read-only semantic implementations query via running LSPs (`code.semantics`, API 1.21).
+    fn lsp_implementations(
+        &self,
+        _root: &Path,
+        _path: &str,
+        _at: ide_core::Pos,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<Location>, HostError> {
+        Err(HostError::Invalid("Language server semantic queries are unavailable on this host".into()))
+    }
+    /// Read-only bounded references query via running LSPs (`code.semantics`, API 1.21).
+    fn lsp_references(
+        &self,
+        _root: &Path,
+        _path: &str,
+        _at: ide_core::Pos,
+        _limit: usize,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<Location>, HostError> {
+        Err(HostError::Invalid("Language server semantic queries are unavailable on this host".into()))
+    }
+    /// Read-only hover/type signature Markdown via running LSPs (`code.semantics`, API 1.21).
+    fn lsp_hover_info(
+        &self,
+        _root: &Path,
+        _path: &str,
+        _at: ide_core::Pos,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Option<String>, HostError> {
+        Err(HostError::Invalid("Language server semantic queries are unavailable on this host".into()))
+    }
+    /// Read-only document outline symbols via running LSPs (`code.semantics`, API 1.21).
+    fn lsp_document_symbols(
+        &self,
+        _root: &Path,
+        _path: &str,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<Vec<SymbolInfo>, HostError> {
+        Err(HostError::Invalid("Language server semantic queries are unavailable on this host".into()))
+    }
     /// The flat dependency graph of the Maven / Gradle builds of the project at `root`
     /// (of the module `module` only, when given), as the IDE last resolved it; never runs
     /// a build tool.
     fn build_dependencies(&self, root: &Path, module: Option<&str>) -> Result<Vec<crate::DependencyNode>, HostError>;
+    /// Installed SDKs / toolchains relevant to `root`, optionally narrowed by `kind` (API 1.21).
+    fn build_sdks(&self, root: &Path, kind: Option<&str>) -> Result<Vec<crate::SdkInfo>, HostError>;
+    /// Project Structure › Artifacts definitions of `root` (API 1.21).
+    fn build_artifacts(&self, root: &Path) -> Result<Vec<crate::ArtifactInfo>, HostError>;
+    /// Maven modules of `root`, from POMs and last sync (API 1.23).
+    fn build_maven_projects(&self, _root: &Path) -> Result<Vec<crate::MavenProjectInfo>, HostError> {
+        Err(HostError::Failed("Maven project inspection is unavailable on this host".into()))
+    }
+    /// Full Maven dependency tree for `pom` under `root` (API 1.23).
+    fn build_maven_dependencies(&self, _root: &Path, _pom: &str) -> Result<Vec<crate::MavenDependencyNode>, HostError> {
+        Err(HostError::Failed("Maven dependency inspection is unavailable on this host".into()))
+    }
+    /// Triggers a Maven reload/sync in the invoking window (API 1.23).
+    fn build_reload_maven(
+        &self,
+        _client: &str,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<(), HostError> {
+        Err(HostError::Failed("Maven reload is unavailable on this host".into()))
+    }
+    /// Runs, debugs, or saves a Maven goal configuration in the invoking window (API 1.23).
+    fn build_run_maven(
+        &self,
+        _client: &str,
+        _request: crate::MavenRunRequest,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<(), HostError> {
+        Err(HostError::Failed("Maven execution is unavailable on this host".into()))
+    }
     /// Stdio argv only; no URL or bearer token.
     fn mcp_stdio_command(&self, client: &str) -> Option<Vec<String>>;
     /// What other plugins contributed to `point`, as (plugin id, JSON). Only the
@@ -159,6 +328,36 @@ pub trait HostApi: Send + Sync {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<String, HostError>;
+    /// Stops an active run started from one of this plugin's configurations (API 1.21).
+    fn stop_run(
+        &self,
+        _client: &str,
+        _id: &str,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotFound("run configuration unavailable".into()))
+    }
+    /// Creates or updates a saved run configuration of one of this plugin's own types (API 1.21).
+    fn upsert_run_configuration(
+        &self,
+        _client: &str,
+        _draft: crate::RunConfigDraft,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<String, HostError> {
+        Err(HostError::NotFound("run configuration unavailable".into()))
+    }
+    /// Opens the Run/Debug Configurations dialog, optionally selecting `config_id` (API 1.21).
+    fn open_edit_configurations(
+        &self,
+        _client: &str,
+        _config_id: Option<String>,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotFound("run configuration unavailable".into()))
+    }
     /// Opens/reuses a keyed terminal, retained across idle instance reclamation; `cwd`
     /// (API 1.18) is a directory relative to the window's project root.
     #[allow(clippy::too_many_arguments)]
@@ -191,6 +390,16 @@ pub trait HostApi: Send + Sync {
     ) -> Result<(), HostError>;
     /// Opens a diff of two texts in the invoking window; a `None` side doesn't exist.
     fn open_diff(&self, client: &str, diff: crate::FileDiff, file_name: Option<String>) -> Result<(), HostError>;
+    /// Opens the native comparison of two commits in the invoking window.
+    fn open_revision_comparison(
+        &self,
+        _invocation: &Invocation,
+        _comparison: crate::RevisionComparison,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<(), HostError> {
+        Err(HostError::NotFound("revision comparison is unavailable on this host".into()))
+    }
     /// Answers a content action in the invoking window.
     fn reply_content_tab(&self, client: &str, request: &str, reply: crate::ContentTabReply) -> Result<(), HostError>;
     /// The invoking window's editors.
@@ -237,6 +446,16 @@ pub trait HostApi: Send + Sync {
     /// Fork a recorded native agent session into a new task in the invoking
     /// window's project, returning the new task id (API 1.18).
     fn fork_agent_session(&self, client: &str, agent: &str, session_id: &str, cwd: &Path) -> Result<String, HostError>;
+    /// Start a new agent task in the invoking window's project, unsent, and open it in
+    /// the Agents window for the user to review and send (API 1.21). `fork` (session id,
+    /// cwd) continues a recorded native session exactly like `fork_agent_session`.
+    fn start_agent_task(
+        &self,
+        client: &str,
+        provider: &str,
+        prompt: &str,
+        fork: Option<(&str, &Path)>,
+    ) -> Result<String, HostError>;
     /// Trusted repository history.
     fn vcs_log(
         &self,
@@ -292,7 +511,11 @@ pub trait HostApi: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<String>>, HostError>;
     /// Brings the plugin's declared view to the front in `client`'s window.
-    fn reveal_view(&self, client: Option<&str>, view: &str) -> Result<(), HostError>;
+    /// When `allow_dialogs` is `false` (non-interactive MCP presentation), only declared
+    /// tool-window views are allowed.
+    fn reveal_view(&self, client: Option<&str>, view: &str, allow_dialogs: bool) -> Result<(), HostError>;
+    /// Sets (`Some`) or clears (`None`) the stripe badge of the plugin's declared view in `client`'s window (API 1.21).
+    fn set_view_badge(&self, client: Option<&str>, view: &str, badge: Option<String>) -> Result<(), HostError>;
     /// Opens Settings in `client`'s window at one of the plugin's own pages
     /// (`settings.open`, `settings.open-permissions`).
     fn open_settings(&self, client: Option<&str>, target: SettingsTarget) -> Result<(), HostError>;
@@ -321,6 +544,10 @@ pub trait HostApi: Send + Sync {
     fn window_status_item(&self, client: &str, id: &str, item: Option<StatusItem>) -> Result<(), HostError>;
     /// Replaces the plugin's console highlight rules (API 1.12); empty removes them.
     fn console_rules(&self, rules: Vec<crate::ConsoleRule>) -> Result<(), HostError>;
+    /// Replaces the plugin's clickable console link rules (API 1.21); empty removes them.
+    fn console_links(&self, _rules: Vec<ConsoleLinkRule>) -> Result<(), HostError> {
+        Err(HostError::Invalid("Console link rules are unavailable on this host".into()))
+    }
     /// Sets (`Some`, validated JSON text) or removes the plugin's context key,
     /// for window `client` (every window if `None`).
     fn set_context(&self, client: Option<&str>, key: &str, value: Option<String>) -> Result<(), HostError>;
@@ -377,7 +604,15 @@ pub trait HostApi: Send + Sync {
     fn set_commit_message(&self, client: Option<&str>, revision: u64, message: String) -> Result<(), HostError>;
     /// Subscribes to (or unsubscribes from) a kind of workbench event.
     /// Project files matching `glob` (root-relative), at most `limit`.
-    fn find_files(&self, root: &Path, glob: &str, limit: usize) -> Result<Vec<String>, HostError>;
+    /// Stops cooperatively on `cancel` or once `deadline` passes.
+    fn find_files(
+        &self,
+        root: &Path,
+        glob: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Vec<String>, HostError>;
     /// Replaces the plugin's diagnostics for `path`.
     fn publish_diagnostics(&self, path: &Path, items: Vec<ide_core::Diagnostic>) -> Result<(), HostError>;
     /// Performs `request` (its host is granted), filling in secret placeholders.
@@ -424,9 +659,12 @@ pub trait HostApi: Send + Sync {
     fn secret_set(&self, name: &str, value: Option<&str>) -> Result<(), HostError>;
     /// Creates a desktop loopback listener and returns its handle and redirect URI.
     fn begin_loopback(&self, client: &str, path: &str) -> Result<(u64, String), HostError>;
+    /// Creates a desktop loopback listener on an explicit unprivileged port (`1024..=65535`, or `0` for ephemeral; API 1.23).
+    fn begin_loopback_port(&self, client: &str, path: &str, port: u16) -> Result<(u64, String), HostError>;
     /// Awaits a browser redirect, excluded from the caller's execution budget.
     fn wait_loopback(
         &self,
+        client: &str,
         id: u64,
         timeout: Duration,
         cancel: &CancellationToken,
@@ -495,6 +733,13 @@ pub trait HostApi: Send + Sync {
         Err(HostError::Failed("watching paths is unavailable here".into()))
     }
     fn unsubscribe(&self, kind: &str);
+    /// Wakes this plugin with a `timer` event `id` after `after`, in window `client`
+    /// (API 1.21); replaces a pending timer with the same id. `id` and `after` are checked.
+    fn schedule(&self, _client: Option<&str>, _id: &str, _after: std::time::Duration) -> Result<(), HostError> {
+        Err(HostError::Failed("timers are unavailable here".into()))
+    }
+    /// Cancels this plugin's pending timer `id`, if any (API 1.21).
+    fn cancel_schedule(&self, _id: &str) {}
     /// Starts `cmd` and returns the handle to it without waiting.
     fn start_process(&self, cmd: ProcessCommand, cwd: Option<&Path>, client: Option<&str>) -> Result<u64, HostError>;
     /// Starts `cmd` with streaming options (API 1.15).
@@ -539,8 +784,17 @@ pub trait HostApi: Send + Sync {
     fn task_end(&self, id: u64);
     /// The plugin's view (or custom editors) `view` must be rendered again.
     fn refresh_view(&self, view: &str);
-    /// A message for the script of the `html` body of `view`.
-    fn post_view_message(&self, view: &str, message: String) -> Result<(), HostError>;
+    fn refresh_project_view(
+        &self,
+        client: Option<&str>,
+        root: Option<&Path>,
+        view: &str,
+        directory: Option<String>,
+    ) -> Result<(), HostError>;
+    fn select_in_project_view(&self, client: &str, view: &str, path: String, focus: bool) -> Result<(), HostError>;
+    /// A message for the script of the `html` body of `view`, delivered to
+    /// `client`'s window (a broadcast without one).
+    fn post_view_message(&self, client: Option<&str>, view: &str, message: String) -> Result<(), HostError>;
     /// Opens a terminal in `client`'s window running the approved file of
     /// `process:<program>` in `cwd`.
     fn open_terminal(
@@ -555,6 +809,21 @@ pub trait HostApi: Send + Sync {
     /// Opens a log tab `key` in `client`'s window following `log` (already
     /// checked against the plugin's grants and limits).
     fn open_log_tab(&self, client: &str, key: String, title: String, log: ServiceLog) -> Result<(), HostError>;
+    /// Opens or focuses a plugin web tab in `client`'s window (API 1.23).
+    fn open_web_tab(&self, client: &str, tab: crate::WebTab) -> Result<(), HostError>;
+    /// Updates an open web tab's title, icon, params, or trailing badge (API 1.23).
+    fn update_web_tab(
+        &self,
+        client: Option<&str>,
+        tab_id: &str,
+        key: &str,
+        patch: crate::WebTabPatch,
+    ) -> Result<(), HostError>;
+    /// Closes an open web tab in `client`'s window (API 1.23).
+    fn close_web_tab(&self, client: &str, tab_id: &str, key: &str) -> Result<(), HostError>;
+    /// Sends a message to a specific web tab instance `(tab_id, key)` (API 1.23).
+    fn post_tab_message(&self, client: Option<&str>, tab_id: &str, key: &str, message: String)
+    -> Result<(), HostError>;
     /// The IDE's UI language as a BCP 47 tag.
     fn locale(&self) -> String;
     /// A setting of the plugin as JSON (project over global over the schema default).
@@ -820,10 +1089,14 @@ pub struct StoreData {
     pub(crate) invocation: Invocation,
     /// The running call is a command or an event.
     pub(crate) interactive: bool,
+    /// Non-modal UI presentation is permitted (commands, events, or MCP tool calls with an open window).
+    pub(crate) can_present: bool,
+    /// The running call is an MCP tool invocation.
+    pub(crate) in_mcp_call: bool,
     /// The user ran it: a command, or a view action other than a web view message.
     /// Gates what must not happen unattended (`net:ask` prompts, reading the clipboard).
     pub(crate) user_invoked: bool,
-    /// Editor window for pick, pick-many, input and confirm during action resolution.
+    /// Editor window for pick, pick-many, input, confirm and message during action resolution.
     pub(crate) action_prompt_client: Option<String>,
     /// Tasks begun by the running call and not ended yet.
     pub(crate) open_tasks: Vec<u64>,
@@ -967,16 +1240,20 @@ struct Exports {
     indexer: Option<wit_index::Guest>,
     file_actions: Option<wit_fa::Guest>,
     views: Option<wit_view::Guest>,
+    project_view: Option<wit_pvp::Guest>,
     semantic: Option<wit_sem::Guest>,
     details: Option<wit_detail::Guest>,
     diagnostics: Option<crate::wit_host::diagnostics_bindings::exports::openidea::plugin::diagnostics_provider::Guest>,
     hover: Option<wit_hover::Guest>,
     commit_checks: Option<wit_cc::Guest>,
     inlay: Option<wit_inlay::Guest>,
+    syntax_decorations: Option<wit_syn::Guest>,
     endpoints: Option<wit_endpoints::Guest>,
     search: Option<wit_search::Guest>,
     hover_actions: Option<wit_hia::Guest>,
     completion_list: Option<wit_cl::Guest>,
+    completion_resolve: Option<wit_cr::Guest>,
+    rename: Option<wit_rename::Guest>,
     run_configurations: Option<wit_configs::Guest>,
     launch_configurations: Option<wit_launch::Guest>,
     execution_configurations: Option<wit_exec::Guest>,
@@ -998,6 +1275,14 @@ fn event_to_wit(e: WorkbenchEvent) -> wit_events::Event {
         WorkbenchEvent::WebsocketReady(value) => wit_events::Event::Other(wit_types::Extension {
             kind: "websocket-ready".into(),
             data: serde_json::to_string(&value).expect("WebSocket ready event serializes"),
+        }),
+        WorkbenchEvent::RunStarted(value) => wit_events::Event::Other(wit_types::Extension {
+            kind: "run-started".into(),
+            data: serde_json::to_string(&value).unwrap(),
+        }),
+        WorkbenchEvent::RunOutput(value) => wit_events::Event::Other(wit_types::Extension {
+            kind: "run-output".into(),
+            data: serde_json::to_string(&value).unwrap(),
         }),
         WorkbenchEvent::RunExited(value) => wit_events::Event::Other(wit_types::Extension {
             kind: "run-exited".into(),
@@ -1047,6 +1332,10 @@ fn event_to_wit(e: WorkbenchEvent) -> wit_events::Event {
             kind: "watched-files-changed".into(),
             data: serde_json::to_string(&batch).expect("file paths serialize"),
         }),
+        WorkbenchEvent::JavaClassesRedefined(value) => wit_events::Event::Other(wit_types::Extension {
+            kind: "java-classes-redefined".into(),
+            data: serde_json::to_string(&value).expect("redefined classes serialize"),
+        }),
         WorkbenchEvent::EditorFocused(p) => wit_events::Event::EditorFocused(p),
         WorkbenchEvent::VcsChanged(p) => wit_events::Event::VcsChanged(p),
         WorkbenchEvent::ProblemsChanged => {
@@ -1056,7 +1345,19 @@ fn event_to_wit(e: WorkbenchEvent) -> wit_events::Event {
             kind: "project-closed".into(),
             data: serde_json::to_string(&p).expect("path serializes"),
         }),
+        WorkbenchEvent::ProjectTreeExpanded(paths) => wit_events::Event::Other(wit_types::Extension {
+            kind: "project-tree-expanded".into(),
+            data: serde_json::to_string(&paths).expect("paths serialize"),
+        }),
+        WorkbenchEvent::BuildSynced { tool, ok } => wit_events::Event::Other(wit_types::Extension {
+            kind: "build-synced".into(),
+            data: serde_json::json!({ "tool": tool, "ok": ok }).to_string(),
+        }),
         WorkbenchEvent::Scheduled => wit_events::Event::Scheduled,
+        WorkbenchEvent::Timer(id) => wit_events::Event::Other(wit_types::Extension {
+            kind: "timer".into(),
+            data: serde_json::to_string(&id).expect("id serializes"),
+        }),
         WorkbenchEvent::ActionPerformed(a) => wit_events::Event::ActionPerformed(wit_events::ActionPerformed {
             action: a.action,
             title: a.title,
@@ -1096,6 +1397,8 @@ impl Runtime {
             host: setup.host,
             invocation: Invocation::default(),
             interactive: false,
+            can_present: false,
+            in_mcp_call: false,
             user_invoked: false,
             action_prompt_client: None,
             open_tasks: Vec::new(),
@@ -1135,10 +1438,14 @@ impl Runtime {
         let hover_indices = wit_hover::GuestIndices::new(&pre).ok();
         let commit_check_indices = wit_cc::GuestIndices::new(&pre).ok();
         let inlay_indices = wit_inlay::GuestIndices::new(&pre).ok();
+        let syntax_decoration_indices = wit_syn::GuestIndices::new(&pre).ok();
         let endpoint_indices = wit_endpoints::GuestIndices::new(&pre).ok();
         let search_indices = wit_search::GuestIndices::new(&pre).ok();
+        let project_view_indices = wit_pvp::GuestIndices::new(&pre).ok();
         let hover_actions_indices = wit_hia::GuestIndices::new(&pre).ok();
         let completion_list_indices = wit_cl::GuestIndices::new(&pre).ok();
+        let completion_resolve_indices = wit_cr::GuestIndices::new(&pre).ok();
+        let rename_indices = wit_rename::GuestIndices::new(&pre).ok();
         let configs_indices = wit_configs::GuestIndices::new(&pre).ok();
         let launch_indices = wit_launch::GuestIndices::new(&pre).ok();
         let exec_indices = wit_exec::GuestIndices::new(&pre).ok();
@@ -1211,11 +1518,19 @@ impl Runtime {
             Some(indices) => Some(indices.load(&mut store, &instance).map_err(api_hint)?),
             None => None,
         };
+        let syntax_decorations = match syntax_decoration_indices {
+            Some(indices) => Some(indices.load(&mut store, &instance).map_err(api_hint)?),
+            None => None,
+        };
         let search = search_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
+        let project_view = project_view_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
         let hover_actions =
             hover_actions_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
         let completion_list =
             completion_list_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
+        let completion_resolve =
+            completion_resolve_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
+        let rename = rename_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
         let endpoints = match endpoint_indices {
             Some(indices) => Some(indices.load(&mut store, &instance).map_err(api_hint)?),
             None => None,
@@ -1232,6 +1547,7 @@ impl Runtime {
                 syntax,
                 providers,
                 views,
+                project_view,
                 indexer,
                 semantic,
                 details,
@@ -1239,10 +1555,13 @@ impl Runtime {
                 hover,
                 commit_checks,
                 inlay,
+                syntax_decorations,
                 endpoints,
                 search,
                 hover_actions,
                 completion_list,
+                completion_resolve,
+                rename,
                 run_configurations,
                 launch_configurations,
                 execution_configurations,
@@ -1675,6 +1994,126 @@ impl Runtime {
         Ok((items.into_iter().take(MAX_PROVIDER_ITEMS).map(|i| item!(i)).collect(), false))
     }
 
+    /// Completion items carrying opaque `resolve` tokens (`completion-resolve-provider`, API 1.21),
+    /// falling back to `provide_completion_list` with `data: None`.
+    pub fn provide_completion_resolve_list(
+        &mut self,
+        doc: &ProviderDocument,
+        at: ide_core::Pos,
+        trigger: Option<&str>,
+        timeout: Duration,
+    ) -> Result<PluginResolvableCompletionList, CallError> {
+        if self.exports.completion_resolve.is_some() {
+            let d = wit_cr::Document {
+                path: to_ipc(&doc.path),
+                language: doc.language.clone(),
+                version: doc.version,
+                text: doc.text.clone(),
+            };
+            let list = self.call(Invocation::default(), timeout, |exports, store| {
+                exports.completion_resolve.as_ref().expect("checked").call_completion(
+                    store,
+                    &d,
+                    pos_to_wit(at),
+                    trigger,
+                )
+            })?;
+            let items = list
+                .items
+                .into_iter()
+                .take(MAX_PROVIDER_ITEMS)
+                .map(|r| PluginCompletionItemRef {
+                    item: CompletionItem {
+                        label: clip(r.item.label, MAX_TITLE),
+                        detail: r.item.detail.map(|d| clip(d, MAX_TITLE)),
+                        kind: r.item.kind.map(|k| clip(k, 32)),
+                        insert_text: clip(r.item.insert_text, 64 << 10),
+                        snippet: r.item.snippet,
+                        replace: r.item.replace.map(range_from_wit),
+                        sort_text: r.item.sort_text.map(|t| clip(t, 64)),
+                        filter_text: r.item.filter_text.map(|t| clip(t, MAX_TITLE)),
+                        documentation: r.item.documentation.map(|d| clip(d, 16 << 10)),
+                        additional_edits: r
+                            .item
+                            .additional_edits
+                            .into_iter()
+                            .take(MAX_ADDITIONAL_EDITS)
+                            .map(edit_from_wit)
+                            .collect(),
+                    },
+                    data: r.data.map(|d| clip(d, 64 << 10)),
+                })
+                .collect();
+            return Ok(PluginResolvableCompletionList { items, incomplete: list.incomplete });
+        }
+        let (items, incomplete) = self.provide_completion_list(doc, at, trigger, timeout)?;
+        Ok(PluginResolvableCompletionList {
+            items: items.into_iter().map(|item| PluginCompletionItemRef { item, data: None }).collect(),
+            incomplete,
+        })
+    }
+
+    /// Resolves details/edits of a completion item previously listed with `data` (API 1.21).
+    pub fn resolve_completion_item(
+        &mut self,
+        doc: &ProviderDocument,
+        item_ref: &PluginCompletionItemRef,
+        invocation: Invocation,
+        timeout: Duration,
+    ) -> Result<CompletionItem, CallError> {
+        if self.exports.completion_resolve.is_none() {
+            return Err(CallError::missing_export("completion-resolve-provider"));
+        }
+        let d = wit_cr::Document {
+            path: to_ipc(&doc.path),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let req = wit_cr::CompletionItemRef {
+            item: wit_cr::CompletionItem {
+                label: item_ref.item.label.clone(),
+                detail: item_ref.item.detail.clone(),
+                kind: item_ref.item.kind.clone(),
+                insert_text: item_ref.item.insert_text.clone(),
+                snippet: item_ref.item.snippet,
+                replace: item_ref.item.replace.map(range_to_wit),
+                sort_text: item_ref.item.sort_text.clone(),
+                filter_text: item_ref.item.filter_text.clone(),
+                documentation: item_ref.item.documentation.clone(),
+                additional_edits: item_ref
+                    .item
+                    .additional_edits
+                    .iter()
+                    .map(|e| wit_types::TextEdit { range: range_to_wit(e.range), text: e.new_text.clone() })
+                    .collect(),
+            },
+            data: item_ref.data.clone(),
+        };
+        let resolved = self.call(invocation, timeout, |exports, store| {
+            exports.completion_resolve.as_ref().expect("checked").call_resolve(store, &d, &req)
+        })?;
+        resolved
+            .map(|i| CompletionItem {
+                label: clip(i.label, MAX_TITLE),
+                detail: i.detail.map(|d| clip(d, MAX_TITLE)),
+                kind: i.kind.map(|k| clip(k, 32)),
+                insert_text: clip(i.insert_text, 64 << 10),
+                snippet: i.snippet,
+                replace: i.replace.map(range_from_wit),
+                sort_text: i.sort_text.map(|t| clip(t, 64)),
+                filter_text: i.filter_text.map(|t| clip(t, MAX_TITLE)),
+                documentation: i.documentation.map(|d| clip(d, 16 << 10)),
+                additional_edits: i
+                    .additional_edits
+                    .into_iter()
+                    .take(MAX_ADDITIONAL_EDITS)
+                    .map(edit_from_wit)
+                    .collect(),
+            })
+            .map_err(|e| CallError::Guest(e.into()))
+    }
+
     pub fn provide_inline_completion(
         &mut self,
         doc: &ProviderDocument,
@@ -1804,6 +2243,63 @@ impl Runtime {
             .collect())
     }
 
+    /// Checks whether `at` can be renamed by this plugin (`rename-provider`, API 1.21).
+    pub fn provide_prepare_rename(
+        &mut self,
+        doc: &ProviderDocument,
+        at: ide_core::Pos,
+        invocation: Invocation,
+        timeout: Duration,
+    ) -> Result<Option<PrepareRenameResult>, CallError> {
+        if self.exports.rename.is_none() {
+            return Err(CallError::missing_export("rename-provider"));
+        }
+        let d = wit_rename::Document {
+            path: to_ipc(&doc.path),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let res = self.call(invocation, timeout, |exports, store| {
+            exports.rename.as_ref().expect("checked").call_prepare_rename(store, &d, pos_to_wit(at))
+        })?;
+        Ok(res.map(|r| PrepareRenameResult {
+            range: range_from_wit(r.range),
+            placeholder: r.placeholder.map(|p| clip(p, MAX_TITLE)),
+        }))
+    }
+
+    /// Computes workspace rename edits for the symbol at `at` (`rename-provider`, API 1.21).
+    pub fn provide_rename(
+        &mut self,
+        doc: &ProviderDocument,
+        at: ide_core::Pos,
+        new_name: &str,
+        invocation: Invocation,
+        timeout: Duration,
+    ) -> Result<Vec<(PathBuf, Vec<ide_core::TextEdit>)>, CallError> {
+        if self.exports.rename.is_none() {
+            return Err(CallError::missing_export("rename-provider"));
+        }
+        let d = wit_rename::Document {
+            path: to_ipc(&doc.path),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let res = self.call(invocation, timeout, |exports, store| {
+            exports.rename.as_ref().expect("checked").call_rename(store, &d, pos_to_wit(at), new_name)
+        })?;
+        res.map(|files| {
+            files
+                .into_iter()
+                .take(MAX_PROVIDER_ITEMS)
+                .map(|f| (PathBuf::from(f.path), f.edits.into_iter().map(edit_from_wit).collect()))
+                .collect()
+        })
+        .map_err(|e| CallError::Guest(e.into()))
+    }
+
     pub fn provide_diagnostics(
         &mut self,
         doc: &ProviderDocument,
@@ -1880,6 +2376,80 @@ impl Runtime {
                 padding_right: h.padding_right,
             })
             .collect())
+    }
+
+    pub fn provide_syntax_decorations(
+        &mut self,
+        doc: &ProviderDocument,
+        ranges: &[ide_core::Range],
+        nodes: &[crate::SyntaxNodeSnapshot],
+        timeout: Duration,
+    ) -> Result<Vec<crate::PluginSyntaxMark>, CallError> {
+        if self.exports.syntax_decorations.is_none() {
+            return Err(CallError::missing_export("syntax-decorations-provider"));
+        }
+        let request = wit_syn::DecorationRequest {
+            document: wit_syn::Document {
+                path: to_ipc(&doc.path),
+                language: doc.language.clone(),
+                version: doc.version,
+            },
+            ranges: ranges.iter().copied().map(range_to_wit).collect(),
+            nodes: nodes
+                .iter()
+                .map(|n| wit_syn::SyntaxNode { name: n.name.clone(), range: range_to_wit(n.range), parent: n.parent })
+                .collect(),
+        };
+        let marks = self.call(Invocation::default(), timeout, |e, store| {
+            e.syntax_decorations.as_ref().expect("checked").call_syntax_decorations(store, &request)
+        })?;
+        Ok(marks
+            .into_iter()
+            .filter_map(|m| {
+                let foreground = match &m.foreground {
+                    Some(f) => Some(crate::syntax_foreground(&f.dark, &f.light)?),
+                    None if crate::syntax_token_allowed(&m.token) => None,
+                    None => return None,
+                };
+                Some(crate::PluginSyntaxMark { range: range_from_wit(m.range), token: m.token, foreground })
+            })
+            .take(MAX_PROVIDER_ITEMS)
+            .collect())
+    }
+
+    /// Project pane providers reuse native model ids and have no interactive host context.
+    pub fn modify_project_view_children(
+        &mut self,
+        view: &str,
+        parent: &crate::ProjectViewNativeNode,
+        children: &[crate::ProjectViewNativeNode],
+        settings: &str,
+        invocation: Invocation,
+        timeout: Duration,
+    ) -> Result<Option<Vec<crate::ProjectViewProjectionNode>>, CallError> {
+        if !self.store.data().granted.iter().any(|grant| grant.covers(&Capability::ProjectRead)) {
+            return Ok(None);
+        }
+        if self.exports.project_view.is_none() {
+            return Err(CallError::missing_export("project-view-provider"));
+        }
+        let parent = project_view_node_to_wit(parent);
+        let children: Vec<_> = children.iter().map(project_view_node_to_wit).collect();
+        let result = self.call(invocation, timeout, |exports, store| {
+            let ctx = store.data_mut().new_invocation()?;
+            let result = exports.project_view.as_ref().expect("checked").call_modify_children(
+                &mut *store,
+                view,
+                &parent,
+                &children,
+                settings,
+                Resource::new_borrow(ctx.rep()),
+            );
+            store.data_mut().drop_invocation(ctx);
+            result
+        })?;
+        let Some(nodes) = result.filter(|nodes| nodes.len() <= MAX_PROVIDER_ITEMS) else { return Ok(None) };
+        Ok(Some(nodes.into_iter().map(project_view_node_from_wit).collect()))
     }
 
     pub fn activate(&mut self) -> Result<(), CallError> {
@@ -2132,6 +2702,8 @@ impl Runtime {
         let data = self.store.data_mut();
         data.invocation = Invocation::default();
         data.interactive = false;
+        data.can_present = false;
+        data.in_mcp_call = false;
         data.user_invoked = false;
         data.action_prompt_client = None;
         // Tasks don't outlive the call that began them.
@@ -2187,6 +2759,29 @@ fn location_from_wit(l: wit_types::Location) -> Location {
 
 fn doc_to_wit(d: &ProviderDocument) -> wit_prov::Document {
     wit_prov::Document { path: to_ipc(&d.path), language: d.language.clone(), version: d.version, text: d.text.clone() }
+}
+
+fn project_view_node_to_wit(node: &crate::ProjectViewNativeNode) -> wit_pv::NativeNode {
+    wit_pv::NativeNode {
+        id: node.id.clone(),
+        path: node.path.clone(),
+        label: node.label.clone(),
+        kind: match node.kind {
+            crate::ProjectViewNodeKind::File => wit_pv::NodeKind::File,
+            crate::ProjectViewNodeKind::Directory => wit_pv::NodeKind::Directory,
+        },
+    }
+}
+
+fn project_view_node_from_wit(node: wit_pv::ProjectionNode) -> crate::ProjectViewProjectionNode {
+    use crate::ProjectViewProjectionNode::{ExistingNode, VirtualFolder};
+    let wit_pv::ProjectionNode { id, parent, kind } = node;
+    match kind {
+        wit_pv::ProjectionKind::ExistingNode => ExistingNode { id, parent },
+        wit_pv::ProjectionKind::VirtualFolder(folder) => {
+            VirtualFolder { id, parent, label: folder.label, icon: folder.icon }
+        }
+    }
 }
 
 /// Resets the budgets for the next call: fuel, deadline, cancellation.
@@ -2606,6 +3201,18 @@ fn event_to_wit_view(e: ViewEvent) -> wit_vt::ViewEvent {
             data: format!(r#"{{"column":{column},"descending":{descending}}}"#),
         }),
         ViewEvent::Closed => W::Other(wit_types::Extension { kind: "closed".into(), data: "{}".into() }),
+        ViewEvent::TabMessage { key, text } => W::Other(wit_types::Extension {
+            kind: "tab-message".into(),
+            data: serde_json::json!({ "key": key, "text": text }).to_string(),
+        }),
+        ViewEvent::TabVisibility { key, visible } => W::Other(wit_types::Extension {
+            kind: "tab-visibility".into(),
+            data: serde_json::json!({ "key": key, "visible": visible }).to_string(),
+        }),
+        ViewEvent::TabClosed { key } => W::Other(wit_types::Extension {
+            kind: "tab-closed".into(),
+            data: serde_json::json!({ "key": key }).to_string(),
+        }),
     }
 }
 
@@ -3026,8 +3633,11 @@ impl Runtime {
         if self.exports.mcp.is_none() {
             return Err(CallError::missing_export("mcp-provider"));
         }
+        let has_window = invocation.client.is_some();
         let result = self.call(invocation, self.limits.timeout, |e, store| {
             let ctx = store.data_mut().new_invocation()?;
+            store.data_mut().can_present = has_window;
+            store.data_mut().in_mcp_call = true;
             let result = e.mcp.as_ref().unwrap().call_call(
                 &mut *store,
                 tool,
@@ -3048,6 +3658,28 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_revision_comparison_import_links() {
+        let engine = PluginEngine::new().unwrap();
+        let fixture = r#"(component
+            (import "openidea:plugin/types@1.23.0" (instance $types
+                (type $error (variant (case "denied" string) (case "stale")
+                    (case "not-found" string) (case "invalid" string)
+                    (case "cancelled") (case "failed" string)))
+                (export "error" (type (eq $error)))))
+            (alias export $types "error" (type $error))
+            (import "openidea:plugin/views@1.23.0" (instance
+                (export "error" (type $view-error (eq $error)))
+                (type $comparison (record (field "repository" string)
+                    (field "left" string) (field "right" string)
+                    (field "left-label" (option string)) (field "right-label" (option string))))
+                (export "revision-comparison" (type $view-comparison (eq $comparison)))
+                (export "open-revision-comparison" (func (param "comparison" $view-comparison)
+                    (result (result (error $view-error))))))))"#;
+        let component = engine.compile_bytes(&wat::parse_str(fixture).unwrap()).unwrap();
+        engine.linker.instantiate_pre(&component).unwrap();
+    }
 
     /// The second compile of the same component loads the cached one instead of compiling and
     /// writing it again (a failed load deletes and rewrites the file).
@@ -3102,6 +3734,215 @@ mod tests {
     }
 
     #[test]
+    fn web_tab_events_leave_as_other_events() {
+        let wit_vt::ViewEvent::Other(msg) =
+            event_to_wit_view(ViewEvent::TabMessage { key: "ch:C123".into(), text: "hi \"there\"\n".into() })
+        else {
+            panic!("other");
+        };
+        assert_eq!(msg.kind, "tab-message");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&msg.data).unwrap(),
+            serde_json::json!({ "key": "ch:C123", "text": "hi \"there\"\n" })
+        );
+
+        let wit_vt::ViewEvent::Other(vis) =
+            event_to_wit_view(ViewEvent::TabVisibility { key: "ch:C123".into(), visible: true })
+        else {
+            panic!("other");
+        };
+        assert_eq!(vis.kind, "tab-visibility");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&vis.data).unwrap(),
+            serde_json::json!({ "key": "ch:C123", "visible": true })
+        );
+
+        let wit_vt::ViewEvent::Other(closed) = event_to_wit_view(ViewEvent::TabClosed { key: "ch:C123".into() }) else {
+            panic!("other");
+        };
+        assert_eq!(closed.kind, "tab-closed");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&closed.data).unwrap(),
+            serde_json::json!({ "key": "ch:C123" })
+        );
+
+        // Validation guards on tab_id, key, title, icon, icon_data, and patch fields.
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let valid_gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let valid_webp = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+        let valid_jpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAALCAABAAEBAREA/8QAFAAAAQAAAAAAAAAAAAAAAAAAAP/EABQQAAEAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Af//Z";
+
+        let base_tab = || crate::WebTab {
+            tab_id: "conv".into(),
+            key: "ch:1".into(),
+            title: "#a".into(),
+            icon: None,
+            icon_data: None,
+            params: None,
+            badge: None,
+            badge_tooltip: None,
+            focus: true,
+            placement: crate::TabPlacement::Active,
+        };
+        let bad_id = crate::WebTab { tab_id: "x".repeat(65), ..base_tab() };
+        assert!(crate::validate_web_tab(&bad_id).unwrap_err().contains("1–64"));
+        assert!(crate::validate_web_tab_key("bad\nkey").is_err());
+        assert!(
+            crate::validate_web_tab_patch(&crate::WebTabPatch { title: Some("  ".into()), ..Default::default() })
+                .is_err()
+        );
+
+        // Package SVG paths and built-in icon names are accepted on `icon`; unsafe paths/URLs/non-SVG are rejected.
+        for ok in ["bell", "review-comment", "icons/slack.svg", "web/icons/brand.svg", "brand.svg"] {
+            assert!(crate::validate_web_tab(&crate::WebTab { icon: Some(ok.into()), ..base_tab() }).is_ok(), "{ok}");
+        }
+        assert!(crate::is_web_tab_svg_path("web/icons/brand.svg"));
+        assert!(!crate::is_web_tab_svg_path("bell"));
+        for bad in [
+            "",
+            "  ",
+            "../outside.svg",
+            "/etc/passwd.svg",
+            "./icons/a.svg",
+            "icons\\slack.svg",
+            "icons/slack.png",
+            "icons/slack.SVG",
+            "https://example.com/icon.svg",
+            valid_png,
+        ] {
+            assert!(
+                crate::validate_web_tab(&crate::WebTab { icon: Some(bad.into()), ..base_tab() }).is_err(),
+                "icon should be rejected: {bad}"
+            );
+        }
+        // Empty string clears `icon` and `icon_data` in patches, but is rejected in open.
+        assert!(
+            crate::validate_web_tab_patch(&crate::WebTabPatch {
+                icon: Some(String::new()),
+                icon_data: Some(String::new()),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        assert!(crate::validate_web_tab(&crate::WebTab { icon_data: Some(String::new()), ..base_tab() }).is_err());
+
+        // Real raster images in all four formats pass validation.
+        for ok in [valid_png, valid_gif, valid_webp, valid_jpeg] {
+            assert!(
+                crate::validate_web_tab(&crate::WebTab { icon_data: Some(ok.into()), ..base_tab() }).is_ok(),
+                "valid raster should pass: {ok}"
+            );
+        }
+
+        // Mislabeled MIME types, SVG, URLs, paths, truncated headers, bad base64, oversized dimensions/bytes fail.
+        let png_sig_only = "data:image/png;base64,iVBORw0KGgo="; // 8-byte PNG signature without IHDR/IDAT/IEND
+        let mislabeled_jpeg_as_png = valid_jpeg.replacen("image/jpeg", "image/png", 1);
+        let mislabeled_png_as_gif = valid_png.replacen("image/png", "image/gif", 1);
+        let mislabeled_webp_as_png = valid_webp.replacen("image/webp", "image/png", 1);
+        let mislabeled_gif_as_jpeg = valid_gif.replacen("image/gif", "image/jpeg", 1);
+        // Helper to build PNG chunks with valid IEEE CRCs and base64-encode test payloads.
+        fn b64(input: &[u8]) -> String {
+            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in input.chunks(3) {
+                let b0 = c[0] as u32;
+                let b1 = *c.get(1).unwrap_or(&0) as u32;
+                let b2 = *c.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        }
+        fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut crc = 0xffff_ffffu32;
+            for &b in kind.iter().chain(data) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            let mut out = Vec::with_capacity(12 + data.len());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&(!crc).to_be_bytes());
+            out
+        }
+        let make_png = |w: u32, h: u32, idat: &[u8]| {
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.extend(png_chunk(b"IHDR", &ihdr));
+            png.extend(png_chunk(b"IDAT", idat));
+            png.extend(png_chunk(b"IEND", &[]));
+            format!("data:image/png;base64,{}", b64(&png))
+        };
+
+        // 257×1 PNG with valid CRCs and zlib payload (must hit the dimension cap error).
+        let oversized_dim_png = make_png(257, 1, &[0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
+        assert!(
+            crate::validate_web_tab(&crate::WebTab { icon_data: Some(oversized_dim_png.clone()), ..base_tab() })
+                .unwrap_err()
+                .contains("256×256")
+        );
+        // 1×1 PNG with an empty IDAT chunk (valid CRCs) must be rejected.
+        let empty_idat_png = make_png(1, 1, &[]);
+        // 1×1 PNG with corrupt zlib bytes inside IDAT (valid CRCs) must be rejected.
+        let corrupt_idat_png = make_png(1, 1, &[0x78, 0x9c, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00]);
+        // GIF with valid header/trailer but an empty image descriptor LZW stream must be rejected.
+        let empty_lzw_gif = format!(
+            "data:image/gif;base64,{}",
+            b64(b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x00\x3b")
+        );
+        // JPEG with valid SOI + DQT + SOF0 + SOS + EOI but zero scan entropy bytes must be rejected.
+        let empty_scan_jpeg = {
+            let mut j = vec![0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00];
+            j.extend(std::iter::repeat_n(16u8, 64));
+            j.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+            j.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 1, 1, 0, 0, 63, 0]);
+            j.extend_from_slice(&[0xff, 0xd9]);
+            format!("data:image/jpeg;base64,{}", b64(&j))
+        };
+        // WebP VP8L header-only (chunk_size == 5, zero image bitstream bytes) must be rejected.
+        let header_only_webp = format!(
+            "data:image/webp;base64,{}",
+            b64(b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00")
+        );
+        let oversized_bytes = format!("data:image/png;base64,{}", "AAAA".repeat(11_000)); // 33,000 decoded bytes > 32 KiB
+        for bad in [
+            png_sig_only,
+            &empty_idat_png,
+            &corrupt_idat_png,
+            &empty_lzw_gif,
+            &empty_scan_jpeg,
+            &header_only_webp,
+            &mislabeled_jpeg_as_png,
+            &mislabeled_png_as_gif,
+            &mislabeled_webp_as_png,
+            &mislabeled_gif_as_jpeg,
+            &oversized_dim_png,
+            &oversized_bytes,
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "data:image/svg+xml,<svg/>",
+            "https://example.com/avatar.png",
+            "icons/avatar.png",
+            "data:image/png;base64,not base64!",
+            "data:image/png;base64,AB==", // non-zero trailing pad bits
+        ] {
+            assert!(
+                crate::validate_web_tab(&crate::WebTab { icon_data: Some(bad.into()), ..base_tab() }).is_err(),
+                "icon_data should be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn table_row_events_leave_through_released_extension_case() {
         for (event, kind) in [
             (ViewEvent::TableSelect { row: 51 }, "table-select"),
@@ -3111,6 +3952,22 @@ mod tests {
             assert_eq!(extension.kind, kind);
             assert_eq!(extension.data, r#"{"row":51}"#);
         }
+    }
+
+    #[test]
+    fn a_java_classes_redefined_event_leaves_through_other() {
+        let event = WorkbenchEvent::JavaClassesRedefined(crate::JavaClassesRedefined {
+            session: "3".into(),
+            config: Some("orders-service".into()),
+            classes: vec!["com.x.App".into(), "com.x.App$Inner".into()],
+            error: None,
+        });
+        let wit_events::Event::Other(extension) = event_to_wit(event) else { panic!("other") };
+        assert_eq!(extension.kind, "java-classes-redefined");
+        assert_eq!(
+            extension.data,
+            r#"{"session":"3","config":"orders-service","classes":["com.x.App","com.x.App$Inner"],"error":null}"#
+        );
     }
 
     #[cfg(windows)]

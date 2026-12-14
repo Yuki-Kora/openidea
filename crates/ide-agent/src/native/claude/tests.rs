@@ -212,6 +212,30 @@ async fn steer(h: &Harness) -> (Outcome, String) {
     (vec![outcome("prompt", r), outcome("steer", steered)], s)
 }
 
+/// Stops the turn while a steered message waits for the running tool.
+async fn steer_stop(h: &Harness) -> (Outcome, String) {
+    let s = h.new_session().await;
+    let prompt = h.prompt(&s, "Run the Bash command `sleep 5 && echo done`, then tell me its output in one line.");
+    let steer_and_stop = async {
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        let steered = h
+            .request(
+                "_openidea/steer",
+                json!({ "sessionId": s, "prompt": [{ "type": "text", "text": "Also end your answer with the word BANANA." }] }),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.client.notify("session/cancel", json!({ "sessionId": s })).unwrap();
+        steered
+    };
+    let (r, steered) = tokio::join!(prompt, steer_and_stop);
+    if h.recording {
+        // Long enough for the CLI to run the steered message, had it kept it.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    (vec![outcome("prompt", r), outcome("steer", steered)], s)
+}
+
 async fn subagent(h: &Harness) -> (Outcome, String) {
     let s = h.new_session().await;
     h.answer(&[Some("allow"), Some("allow")]);
@@ -253,6 +277,7 @@ const SCENARIOS: &[(&str, ScenarioFn)] = &[
     ("tool_approval", |h| Box::pin(tool_approval(h))),
     ("interrupt", |h| Box::pin(interrupt(h))),
     ("steer", |h| Box::pin(steer(h))),
+    ("steer_stop", |h| Box::pin(steer_stop(h))),
     ("subagent", |h| Box::pin(subagent(h))),
     ("resume", |h| Box::pin(resume(h))),
 ];
@@ -571,6 +596,145 @@ async fn replay_multi_turn() {
     assert!(r.h.text(&r.session, "agent_message_chunk").contains("PEACH"));
 }
 
+/// A session's ultracode switch, as the recorded CLI reports it: listed because the CLI offers
+/// it, turned on and off with `apply_flag_settings`, and left as it was when the CLI refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ultracode_switch_follows_the_cli() {
+    // The recorded start of a session, then the switch turned on, refused, an effort change,
+    // and the switch turned off.
+    let mut process = load_fixture("simple").remove(0);
+    process.truncate(5);
+    let request = |id: &str, settings: Value| {
+        Frame::Shim(json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "apply_flag_settings", "settings": settings}}))
+    };
+    let answer = |id: &str| {
+        Frame::Cli(
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {}}}),
+        )
+    };
+    process.extend([
+        request("req_3", json!({ "ultracode": true })),
+        answer("req_3"),
+        request("req_4", json!({ "ultracode": false })),
+        Frame::Cli(json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": "req_4", "error": "ultracode is not available for this session"}})),
+        request("req_5", json!({ "effortLevel": "high" })),
+        answer("req_5"),
+        request("req_6", json!({ "ultracode": false })),
+        answer("req_6"),
+    ]);
+    let cli = Arc::new(Replay {
+        processes: Mutex::new(VecDeque::from([process])),
+        sent: Arc::default(),
+        launched: Mutex::default(),
+        errors: Arc::default(),
+        kills: Mutex::default(),
+    });
+    let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+    let r = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    let session = r["sessionId"].as_str().unwrap().to_owned();
+    let switch = |r: &Value| {
+        r["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "ultracode")
+            .map(|o| o["currentValue"].clone())
+    };
+    assert_eq!(switch(&r), Some(json!(false)), "{r}");
+
+    // The IDE sends a boolean option's value as a JSON bool.
+    let set = |config_id: &'static str, value: Value| {
+        let session = session.clone();
+        let h = &h;
+        async move {
+            h.request(
+                "session/set_config_option",
+                json!({ "sessionId": session, "configId": config_id, "value": value }),
+            )
+            .await
+        }
+    };
+    let r = set("ultracode", json!(true)).await.unwrap();
+    assert_eq!(switch(&r), Some(json!(true)));
+
+    // Refused by the CLI: an error, and the switch keeps its state.
+    let refused = set("ultracode", json!(false)).await;
+    assert!(
+        matches!(&refused, Err(RpcError::Server { message, .. }) if message.contains("not available")),
+        "{refused:?}"
+    );
+    let r = set("effort", json!("high")).await.unwrap();
+    assert_eq!(switch(&r), Some(json!(true)));
+
+    let r = set("ultracode", json!(false)).await.unwrap();
+    assert_eq!(switch(&r), Some(json!(false)));
+    assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+    // What reached the CLI, in order: a JSON bool for the switch, as for the effort level.
+    let sent: Vec<(String, Value)> = cli.sent.lock()[0]
+        .iter()
+        .skip(2)
+        .map(|m| (m["request_id"].as_str().unwrap().to_owned(), m["request"]["settings"].clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("req_3".into(), json!({ "ultracode": true })),
+            ("req_4".into(), json!({ "ultracode": false })),
+            ("req_5".into(), json!({ "effortLevel": "high" })),
+            ("req_6".into(), json!({ "ultracode": false })),
+        ]
+    );
+}
+
+/// A Claude Code that doesn't offer ultracode for the session lists no switch and refuses the choice.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_ultracode_the_switch_is_not_listed() {
+    let mut process = load_fixture("simple").remove(0);
+    process.truncate(5);
+    // Claude Code that predates the field, and one that reports it unavailable.
+    for applied in [
+        json!({ "model": "claude-haiku-5-5", "effort": "medium" }),
+        json!({ "model": "claude-haiku-5-5", "ultracode": false, "ultracodeAvailable": false }),
+    ] {
+        if let Some(Frame::Cli(reply)) = process.get_mut(4) {
+            reply["response"]["response"] = json!({ "applied": applied });
+        }
+        let cli = Arc::new(Replay {
+            processes: Mutex::new(VecDeque::from([process.clone()])),
+            sent: Arc::default(),
+            launched: Mutex::default(),
+            errors: Arc::default(),
+            kills: Mutex::default(),
+        });
+        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let h =
+            Harness::connect(cli.clone(), dir.path().into(), dir.path().join("p"), cwd.path().into(), Vec::new()).await;
+        let r = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+        assert!(!r["configOptions"].as_array().unwrap().iter().any(|o| o["id"] == "ultracode"), "{applied}: {r}");
+        // The choice is refused here, before anything reaches the CLI.
+        let refused = h
+            .request(
+                "session/set_config_option",
+                json!({ "sessionId": r["sessionId"].as_str().unwrap(), "configId": "ultracode", "value": true }),
+            )
+            .await;
+        assert!(
+            matches!(&refused, Err(RpcError::Server { message, .. }) if message == "ultracode has no value true"),
+            "{applied}: {refused:?}"
+        );
+        assert!(
+            cli.sent.lock()[0]
+                .iter()
+                .all(|m| m.pointer("/request/subtype").and_then(Value::as_str) != Some("apply_flag_settings")),
+            "{applied}"
+        );
+        assert!(cli.errors.lock().is_empty(), "{:?}", cli.errors.lock());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_tool_approval() {
     let r = replay("tool_approval").await;
@@ -620,8 +784,18 @@ async fn replay_steer() {
     assert_eq!(r.stop("prompt"), "end_turn");
     assert!(r.h.text(&r.session, "agent_message_chunk").contains("BANANA"));
     let steer = r.sent(0).into_iter().filter(|m| m["type"] == "user").nth(1).unwrap();
-    assert_eq!(steer["priority"], "now");
+    assert_eq!(steer["priority"], "next");
     assert!(steer["uuid"].as_str().unwrap().ends_with(history::STEER_MARK));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_steer_stop() {
+    let r = replay("steer_stop").await;
+    assert!(r.result("steer").is_ok(), "{:?}", r.result("steer"));
+    assert_eq!(r.stop("prompt"), "cancelled");
+    assert!(!r.h.text(&r.session, "agent_message_chunk").contains("BANANA"));
+    let interrupt = r.sent(0).into_iter().find(|m| m["request"]["subtype"] == "interrupt").unwrap();
+    assert_eq!(interrupt["request"]["cancel_queued"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -693,6 +867,73 @@ async fn fork_session_can_start_a_recorded_session_under_the_hosts_id() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(pending.path().join(format!("{target}.json"))).unwrap()).unwrap();
     assert_eq!(saved, json!({ "fork": source, "id": target, "at": null }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_session_pins_the_cut_to_the_kept_turns() {
+    struct NoLaunch;
+    impl Cli for NoLaunch {
+        fn launch(&self, _: &Launch, _: OnStderr) -> std::io::Result<cli::CliIo> {
+            panic!("session/fork must not launch the CLI")
+        }
+    }
+
+    let config = tempfile::tempdir().unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        Arc::new(NoLaunch),
+        config.path().to_path_buf(),
+        pending.path().to_path_buf(),
+        std::env::temp_dir(),
+        Vec::new(),
+    )
+    .await;
+    let source = "11111111-1111-4111-8111-111111111111";
+    // Two finished turns and a third still running.
+    let dir = config.path().join("projects").join(history::escape(&h.cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut parent = Value::Null;
+    let mut lines = String::new();
+    for (uuid, kind, text) in [
+        ("u1", "user", "one"),
+        ("a1", "assistant", "1"),
+        ("u2", "user", "two"),
+        ("a2", "assistant", "2"),
+        ("u3", "user", "three"),
+        ("a3", "assistant", "partial"),
+    ] {
+        let entry = json!({"type": kind, "uuid": uuid, "parentUuid": parent,
+            "message": {"role": kind, "content": [{"type": "text", "text": text}]}});
+        lines += &format!("{entry}\n");
+        parent = json!(uuid);
+    }
+    std::fs::write(dir.join(format!("{source}.jsonl")), lines).unwrap();
+
+    let fork = |target: &'static str, turns: u64| {
+        h.request(
+            "session/fork",
+            json!({
+                "sessionId": source,
+                "cwd": h.cwd,
+                "mcpServers": [],
+                "_meta": { "openidea": { "forkSessionId": target, "forkTurns": turns } }
+            }),
+        )
+    };
+    let saved = |target: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(pending.path().join(format!("{target}.json"))).unwrap()).unwrap()
+    };
+
+    let target = "22222222-2222-4222-8222-222222222222";
+    let reply = fork(target, 2).await.unwrap();
+    assert_eq!(reply.pointer("/_meta/openidea/forkTurns"), Some(&json!(2)));
+    assert_eq!(saved(target), json!({ "fork": source, "id": target, "at": "a2" }));
+
+    // More turns than the transcript holds: left to the host to settle.
+    let target = "33333333-3333-4333-8333-333333333333";
+    let reply = fork(target, 4).await.unwrap();
+    assert_eq!(reply.pointer("/_meta/openidea/forkTurns"), None);
+    assert_eq!(saved(target), json!({ "fork": source, "id": target, "at": null }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -799,7 +1040,14 @@ fn scrub(frame: &mut Value) -> bool {
                 json!([{ "name": "review", "description": "Review a pull request", "argumentHint": "" },
                        { "name": "init", "description": "Write a CLAUDE.md", "argumentHint": "" }]),
             );
-            for k in ["agents", "account", "available_output_styles", "user_output_styles_dir", "output_style"] {
+            for k in [
+                "agents",
+                "account",
+                "stored_login_organization_uuid",
+                "available_output_styles",
+                "user_output_styles_dir",
+                "output_style",
+            ] {
                 o.remove(k);
             }
         }
@@ -1160,6 +1408,14 @@ fn api_retries_are_announced() {
 }
 
 #[test]
+fn a_turnless_session_state_is_autonomous() {
+    assert_eq!(autonomous_state(&json!({"state": "running"}), false), Some("running"));
+    assert_eq!(autonomous_state(&json!({"state": "idle"}), false), Some("idle"));
+    assert_eq!(autonomous_state(&json!({"state": "running"}), true), None);
+    assert_eq!(autonomous_state(&json!({"state": "requires_action"}), false), None);
+}
+
+#[test]
 fn background_tasks_are_announced_wholesale() {
     let mut t = Translator::new("s", PathBuf::from("/w"), true);
     let tasks = json!([{"task_id": "bsh1", "task_type": "local_bash", "description": "sleep 900"}]);
@@ -1444,7 +1700,7 @@ async fn an_ephemeral_session_is_not_saved() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn session_merges_skills_and_memory_into_claude_settings_and_add_dir_env() {
+async fn session_merges_skills_and_auto_memory_into_claude_settings() {
     let cli = replay_cli(load_fixture("simple"));
     let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
@@ -1460,45 +1716,8 @@ async fn session_merges_skills_and_memory_into_claude_settings_and_add_dir_env()
                     "claudeSettings": "{\"skillOverrides\":{\"tdd\":\"user-invocable-only\"}}"
                 },
                 "memory": {
-                    "autoMemory": "readOnly",
-                    "claudeAutoMemory": false,
-                    "claudeMdExcludes": ["/repo/CLAUDE.local.md"],
-                    "claudeInstructionFiles": "claude-md-and-agents-md",
-                    "claudeAddDir": "/tmp/farm-memory",
-                    "claudeAdditionalDirsClaudeMd": true
-                }
-            }
-        }
-    });
-    h.request("session/new", params).await.unwrap();
-    let args = cli.launched.lock()[0].clone();
-    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/farm-skills"]), "{args:?}");
-    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/farm-memory"]), "{args:?}");
-    let settings_idx = args.iter().position(|a| a == "--settings").expect("--settings flag");
-    let parsed: Value = serde_json::from_str(&args[settings_idx + 1]).unwrap();
-    assert_eq!(parsed["skillOverrides"]["tdd"], "user-invocable-only");
-    assert_eq!(parsed["autoMemoryEnabled"], false);
-    assert_eq!(parsed["claudeMdExcludes"], json!(["/repo/CLAUDE.local.md"]));
-    assert_eq!(
-        parsed["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
-        "claude-md-and-agents-md"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn session_merges_memory_settings_without_plugin_dir_or_plugin_config_injection() {
-    let cli = replay_cli(load_fixture("simple"));
-    let (config, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let cwd_path = std::fs::canonicalize(cwd.path()).unwrap();
-    let h =
-        Harness::connect(cli.clone(), config.path().into(), config.path().join("pending"), cwd_path, Vec::new()).await;
-    let params = json!({
-        "cwd": h.cwd,
-        "mcpServers": [],
-        "_meta": {
-            "openidea": {
-                "memory": {
-                    "claudeInstructionFiles": "claude-md-and-agents-md"
+                    "autoMemory": "off",
+                    "claudeAutoMemory": false
                 },
                 "plugins": { "activePlugins": ["azure", "linear@mkt"] }
             }
@@ -1506,12 +1725,114 @@ async fn session_merges_memory_settings_without_plugin_dir_or_plugin_config_inje
     });
     h.request("session/new", params).await.unwrap();
     let args = cli.launched.lock()[0].clone();
+    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/farm-skills"]), "{args:?}");
     assert!(!args.iter().any(|a| a == "--plugin-dir"), "{args:?}");
     let settings_idx = args.iter().position(|a| a == "--settings").expect("--settings flag");
     let parsed: Value = serde_json::from_str(&args[settings_idx + 1]).unwrap();
-    assert_eq!(
-        parsed["pluginConfigs"]["cc-plugin-agents-md@builtin"]["options"]["instructionFiles"],
-        "claude-md-and-agents-md"
-    );
-    assert!(parsed["pluginConfigs"]["azure"].is_null());
+    assert_eq!(parsed["skillOverrides"]["tdd"], "user-invocable-only");
+    assert_eq!(parsed["autoMemoryEnabled"], false);
+    assert!(parsed.get("claudeMdExcludes").is_none());
+    assert!(parsed.get("pluginConfigs").is_none());
+}
+
+#[test]
+fn an_exit_says_what_claude_code_printed_last() {
+    let output = Mutex::new(VecDeque::new());
+    assert_eq!(exit_message(&output.lock()), "Claude Code exited.");
+    for i in 0..OUTPUT_TAIL + 5 {
+        keep_output(&output, &format!("line {i}\r"));
+    }
+    keep_output(&output, "Invalid API key · Please run /login");
+    let message = exit_message(&output.lock());
+    // Only the last lines, newest last, without line endings.
+    assert!(message.starts_with("Claude Code exited:\nline 6\n"), "{message}");
+    assert!(message.ends_with("line 24\nInvalid API key · Please run /login"), "{message}");
+    assert_eq!(message.lines().count(), OUTPUT_TAIL + 1);
+}
+
+/// Claude Code as root: it refuses `--allow-dangerously-skip-permissions` and exits, and answers
+/// the IDE's control requests once started without it.
+struct AsRoot {
+    launched: Mutex<Vec<Vec<String>>>,
+}
+
+impl Cli for AsRoot {
+    fn launch(&self, launch: &Launch, on_stderr: OnStderr) -> std::io::Result<cli::CliIo> {
+        self.launched.lock().push(launch.args.clone());
+        let (shim_in, cli_in) = tokio::io::duplex(1 << 16);
+        let (mut cli_out, shim_out) = tokio::io::duplex(1 << 16);
+        let kill = CancellationToken::new();
+        if launch.args.iter().any(|a| a == cli::ALLOW_BYPASS) {
+            on_stderr(
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons".into(),
+            );
+            drop(cli_out);
+        } else {
+            let token = kill.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(cli_in).lines();
+                loop {
+                    let line = tokio::select! {
+                        l = lines.next_line() => l,
+                        _ = token.cancelled() => break,
+                    };
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                    if msg["type"] != "control_request" {
+                        continue;
+                    }
+                    let response = match msg["request"]["subtype"].as_str() {
+                        Some("initialize") => json!({ "commands": [], "models": [] }),
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "type": "control_response",
+                        "response": { "subtype": "success", "request_id": msg["request_id"], "response": response } });
+                    if cli_out.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok(cli::CliIo { stdin: Box::pin(shim_in), stdout: Box::pin(shim_out), kill })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_root_starts_without_bypass_mode() {
+    let cli = Arc::new(AsRoot { launched: Mutex::new(Vec::new()) });
+    let config = tempfile::tempdir().unwrap();
+    let pending = tempfile::tempdir().unwrap();
+    let h = Harness::connect(
+        cli.clone(),
+        config.path().to_path_buf(),
+        pending.path().to_path_buf(),
+        std::env::temp_dir(),
+        Vec::new(),
+    )
+    .await;
+    let modes = |reply: &Value| -> Vec<String> {
+        let options = reply["configOptions"].as_array().unwrap();
+        let mode = options.iter().find(|o| o["id"] == "mode").unwrap();
+        mode["options"].as_array().unwrap().iter().map(|o| o["value"].as_str().unwrap().to_owned()).collect()
+    };
+    let first = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    assert_eq!(modes(&first), ["default", "acceptEdits", "plan"]);
+    {
+        let launched = cli.launched.lock();
+        assert_eq!(launched.len(), 2, "refused, then started without the flag");
+        assert!(launched[0].iter().any(|a| a == cli::ALLOW_BYPASS));
+        assert!(!launched[1].iter().any(|a| a == cli::ALLOW_BYPASS));
+    }
+    // Later sessions start without it right away.
+    let second = h.request("session/new", json!({ "cwd": h.cwd, "mcpServers": [] })).await.unwrap();
+    assert_eq!(modes(&second), ["default", "acceptEdits", "plan"]);
+    assert_eq!(cli.launched.lock().len(), 3);
+    let session = second["sessionId"].as_str().unwrap();
+    let refused = h
+        .request(
+            "session/set_config_option",
+            json!({ "sessionId": session, "configId": "mode", "value": "bypassPermissions" }),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
 }

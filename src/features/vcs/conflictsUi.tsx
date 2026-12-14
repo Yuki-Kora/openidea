@@ -132,6 +132,16 @@ export function showConflictsDialog(arg?: unknown) {
   ));
 }
 
+/**
+ * After the merge tool resolved `path`: back to the Conflicts dialog while its repository has
+ * other conflicted files, as IntelliJ IDEA returns to its Conflicts dialog after each file.
+ */
+export function showRemainingConflicts(path: string) {
+  const repo = repoOf(path);
+  if (repo && conflictedFiles().some((f) => f.path !== path && repoOf(f.path) === repo))
+    showConflictsDialog({ mergeRepo: repo });
+}
+
 export function canRevertResolved(paths: readonly string[]): boolean {
   const { resolvedConflicts } = useVcs.getState();
   return paths.length > 0 && paths.every((path) => resolvedConflicts.has(stripSlash(path)));
@@ -282,6 +292,15 @@ function ConflictsDialog({
     close();
     openMergeEditor(path);
   };
+  // A double click edits a text conflict; a working copy's tree or property conflict without
+  // one stays selected here, where its details and resolutions are shown.
+  const activate = async (path: string) => {
+    if (vcsKindOf(repoOf(path)) !== "git") {
+      const found = await call(commands.vcsConflictDetails(path)).catch((): ConflictDetail[] => []);
+      if (found.length && !found.some((d) => d.kind === "text")) return;
+    }
+    edit(path);
+  };
   const pending = files.some((file) => !repo || repoOf(file.path) === repo);
   const conclude = session
     ? { label: "Accept and Finish", disabled: !!files.length || !mergeRoot || busy, run: () => void session.finish() }
@@ -366,7 +385,7 @@ function ConflictsDialog({
               }
               onActivate={(row, _i, e) => {
                 if ("header" in row || (e.type === "click" && (e as unknown as MouseEvent).detail < 2)) return;
-                if (row.conflict) edit(row.path);
+                if (row.conflict) void activate(row.path);
                 else {
                   onClose();
                   void executeAction("vcs.showDiff", row.path);

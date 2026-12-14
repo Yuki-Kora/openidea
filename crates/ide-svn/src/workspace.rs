@@ -2,14 +2,38 @@
 //! status entries, repository paths, file content at a revision.
 
 use crate::cli::{LOCAL, REMOTE, Svn, SvnContext, args, is_absent, pegged, target};
+use crate::ops::escape_path;
 use crate::xml::{self, StatusEntry};
 use ide_core::error::ErrorKind;
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use ide_vcs::TextEncoding;
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// svn commands that write to the working copy (and take its lock while they run).
+const WRITERS: &[&str] = &[
+    "update",
+    "switch",
+    "merge",
+    "commit",
+    "revert",
+    "add",
+    "delete",
+    "move",
+    "resolve",
+    "changelist",
+    "propset",
+    "propdel",
+    "patch",
+    "lock",
+    "unlock",
+    "relocate",
+    "upgrade",
+    "cleanup",
+];
 
 /// Paths given to one command; more are sent in batches to stay below argument limits.
 pub(crate) const BATCH: usize = 200;
@@ -26,6 +50,10 @@ pub struct Repository {
     pub path: String,
     /// The revision of the working-copy root.
     pub revision: Option<u64>,
+    /// The working-copy root's depth (`infinity`, `immediates`, `files`, `empty`).
+    pub depth: String,
+    /// The oldest svn release that reads the working copy (`1.8`), when svn tells it.
+    pub format: Option<String>,
 }
 
 /// Where a repository path sits in the standard `trunk` / `branches` / `tags` layout.
@@ -132,6 +160,9 @@ pub struct WorkingCopy {
     /// The last `svn status` of the whole working copy and the time `.svn/wc.db` had then:
     /// the Changes view asks for the status and then for the changelists ([`recent_entries`](Self::recent_entries)).
     last_status: parking_lot::Mutex<Option<LastStatus>>,
+    /// The switched folders and files, with `.svn/wc.db`'s time then: only an svn that writes the
+    /// database switches one ([`switched_paths`](Self::switched_paths)).
+    switched: parking_lot::Mutex<Option<(Option<std::time::SystemTime>, Vec<PathBuf>)>>,
 }
 
 impl WorkingCopy {
@@ -167,6 +198,7 @@ impl WorkingCopy {
                 repository_db: Default::default(),
                 lines_cache: Default::default(),
                 last_status: Default::default(),
+                switched: Default::default(),
             }));
         }
         Ok(None)
@@ -212,12 +244,77 @@ impl WorkingCopy {
     }
 
     pub(crate) fn run(&self, args: &[OsString]) -> IdeResult<Vec<u8>> {
-        self.unlocked_after(args, self.svn.run(args, LOCAL, None))
+        self.writing(args, || self.unlocked_after(args, self.svn.run(args, LOCAL, None)))
     }
 
     /// A command that may contact the server.
     pub(crate) fn remote(&self, args: &[OsString], cancel: Option<&CancellationToken>) -> IdeResult<Vec<u8>> {
-        self.unlocked_after(args, self.svn.run(args, REMOTE, cancel))
+        self.writing(args, || self.unlocked_after(args, self.svn.run(args, REMOTE, cancel)))
+    }
+
+    /// Runs `f` for `argv`; a command that writes to the working copy runs
+    /// [`exclusively`](Self::exclusively).
+    fn writing(&self, argv: &[OsString], f: impl FnOnce() -> IdeResult<Vec<u8>>) -> IdeResult<Vec<u8>> {
+        if argv.first().and_then(|a| a.to_str()).is_some_and(|a| WRITERS.contains(&a)) {
+            self.exclusively(f)
+        } else {
+            f()
+        }
+    }
+
+    /// Runs `f` as the IDE's only writer to this working copy: its svn commands and the file
+    /// operations between them (an operation that parks files, reverts and puts them back). A
+    /// write while another runs is refused at once, as svn would refuse it (E155004), without
+    /// running svn: it never waits for an update held up by the server, and the Cleanup after a
+    /// stopped writer ([`unlocked_after`](Self::unlocked_after)) runs while no other IDE
+    /// command holds the lock. (A svn started outside the IDE at that moment is not known of.)
+    /// Within `f` this thread's own writes go through.
+    pub(crate) fn exclusively<T>(&self, f: impl FnOnce() -> IdeResult<T>) -> IdeResult<T> {
+        thread_local! {
+            static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if HELD.with(|h| h.borrow().contains(&self.wc_root)) {
+            return f();
+        }
+        static LOCKS: parking_lot::Mutex<Vec<(PathBuf, Arc<parking_lot::Mutex<()>>)>> =
+            parking_lot::Mutex::new(Vec::new());
+        let lock = {
+            let mut locks = LOCKS.lock();
+            match locks.iter().find(|(root, _)| *root == self.wc_root) {
+                Some((_, lock)) => lock.clone(),
+                None => {
+                    let lock = Arc::new(parking_lot::Mutex::new(()));
+                    locks.push((self.wc_root.clone(), lock.clone()));
+                    lock
+                }
+            }
+        };
+        let Some(_held) = lock.try_lock() else {
+            return Err(IdeError::new(
+                ErrorKind::Unavailable,
+                "the working copy is locked: another svn command is using it (try again when it is done)",
+            )
+            .with_tool("svn"));
+        };
+        struct Release<'a>(&'a Path);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                HELD.with(|h| h.borrow_mut().retain(|r| r != self.0));
+            }
+        }
+        HELD.with(|h| h.borrow_mut().push(self.wc_root.clone()));
+        let _release = Release(&self.wc_root);
+        f()
+    }
+
+    /// Streams output lines from a remote command under the per-checkout write lock with lock cleanup on kill.
+    pub(crate) fn remote_streaming(
+        &self,
+        args: &[OsString],
+        cancel: Option<&CancellationToken>,
+        on_line: &dyn Fn(String),
+    ) -> IdeResult<Vec<u8>> {
+        self.writing(args, || self.unlocked_after(args, self.svn.run_streaming(args, REMOTE, cancel, Some(on_line))))
     }
 
     /// A command that writes to the working copy, stopped mid-way (cancelled, timed out),
@@ -225,31 +322,13 @@ impl WorkingCopy {
     /// killed. It held the lock, so Cleanup takes it back. Commands that only read take no
     /// lock, and must not clean up: that would take the lock of an update still running.
     fn unlocked_after(&self, argv: &[OsString], result: IdeResult<Vec<u8>>) -> IdeResult<Vec<u8>> {
-        const WRITERS: &[&str] = &[
-            "update",
-            "switch",
-            "merge",
-            "commit",
-            "revert",
-            "add",
-            "delete",
-            "move",
-            "resolve",
-            "changelist",
-            "propset",
-            "propdel",
-            "lock",
-            "unlock",
-            "relocate",
-            "upgrade",
-        ];
         // Only a killed svn leaves its lock (one that stopped by itself released it, and the
         // lock may now be another svn's): Cleanup would take that other command's lock.
         let killed = crate::cli::take_killed();
         if let Err(e) = &result
             && killed
             && matches!(e.kind, ErrorKind::Cancelled | ErrorKind::TimedOut)
-            && argv.first().and_then(|a| a.to_str()).is_some_and(|a| WRITERS.contains(&a))
+            && argv.first().and_then(|a| a.to_str()).is_some_and(|a| a != "cleanup" && WRITERS.contains(&a))
         {
             let _ = self.svn.run(&[args(["cleanup"]), vec![target(self.wc_root())]].concat(), LOCAL, None);
         }
@@ -308,6 +387,11 @@ impl WorkingCopy {
         entries.dedup_by(|a, b| a.path == b.path);
         if paths.is_empty() && flags.is_empty() {
             *self.last_status.lock() = Some((std::time::Instant::now(), db, entries.clone()));
+            // The Changes view's status lists the switched ones too: Working Copies needs no scan.
+            // Keyed by the database's time after the status, which may have written it (svn
+            // records the timestamps of files it found unchanged); only a switch changes these.
+            *self.switched.lock() =
+                Some((self.db_time(), entries.iter().filter(|e| e.switched).map(|e| PathBuf::from(&e.path)).collect()));
         }
         Ok(entries)
     }
@@ -326,8 +410,39 @@ impl WorkingCopy {
         self.entries(&[])
     }
 
+    /// The switched folders and files of the working copy (Working Copies Information): from the
+    /// last whole status (the Changes view's) while `.svn/wc.db` is unchanged since, else from
+    /// `svn status -q` (no unversioned files, no externals), which `cancel` stops.
+    pub(crate) fn switched_paths(&self, cancel: &CancellationToken) -> IdeResult<Vec<PathBuf>> {
+        let now = self.db_time();
+        if let Some((at, paths)) = self.switched.lock().as_ref()
+            && now.is_some()
+            && *at == now
+        {
+            return Ok(paths.clone());
+        }
+        let argv = [args(["status", "--xml", "-q", "--ignore-externals", "--"]), vec![target(&self.root)]].concat();
+        let out = self.svn.run(&argv, LOCAL, Some(cancel))?;
+        let paths: Vec<PathBuf> =
+            xml::status(&out)?.into_iter().filter(|e| e.switched).map(|e| normalize(&self.abs(&e.path))).collect();
+        *self.switched.lock() = Some((self.db_time(), paths.clone()));
+        Ok(paths)
+    }
+
     fn db_time(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(self.wc_root.join(".svn").join("wc.db")).and_then(|m| m.modified()).ok()
+    }
+
+    /// The externals in the working copy (`svn status` lists them without looking into them),
+    /// wherever they are: working copies of their own.
+    pub fn externals(&self) -> IdeResult<Vec<PathBuf>> {
+        let out =
+            self.run(&[args(["status", "--xml", "-q", "--ignore-externals"]), vec![target(&self.root)]].concat())?;
+        Ok(xml::status(&out)?
+            .into_iter()
+            .filter(|e| e.item == "external")
+            .map(|e| normalize(&self.abs(&e.path)))
+            .collect())
     }
 
     /// [`entries`](Self::entries) of `paths` inside the working copy; none for none.
@@ -347,15 +462,35 @@ impl WorkingCopy {
         if inside.is_empty() {
             return Ok(Vec::new());
         }
-        let mut own = self.entries_at(&inside, &["--depth", "empty"])?;
+        let mut link_cache = self.link_cache();
+        self.refuse_through_links(&inside, &mut link_cache)?;
+        // svn follows a link it is asked about, so a link is read from its folder's listing.
+        let (links, plain): (Vec<PathBuf>, Vec<PathBuf>) =
+            inside.iter().cloned().partition(|p| *p != self.root && p.is_symlink());
+        let mut own = if plain.is_empty() { Vec::new() } else { self.entries_at(&plain, &["--depth", "empty"])? };
+        let mut versioned = HashMap::new();
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for link in &links {
+            if self.unversioned_top(link, &mut versioned)?.is_none()
+                && let Some(folder) = link.parent()
+            {
+                folders.push(folder.to_path_buf());
+            }
+        }
+        folders.sort();
+        folders.dedup();
+        if !folders.is_empty() {
+            let listed = self.entries_at(&folders, &["--depth", "immediates"])?;
+            own.extend(listed.into_iter().filter(|e| links.iter().any(|l| l.as_path() == Path::new(&e.path))));
+        }
         // A file in an unversioned folder is not in `svn status` (its folder is): it is unversioned too.
         for path in &inside {
             let listed = own.iter().any(|e| Path::new(&e.path) == path.as_path());
-            if !listed && path.symlink_metadata().is_ok() && self.under_unversioned(path)? {
+            if !listed && path.symlink_metadata().is_ok() && self.unversioned_top(path, &mut versioned)?.is_some() {
                 own.push(StatusEntry::unversioned(path.to_string_lossy().into_owned()));
             }
         }
-        let whole: Vec<PathBuf> = inside
+        let whole: Vec<PathBuf> = plain
             .iter()
             .filter(|path| match own.iter().find(|e| Path::new(&e.path) == path.as_path()) {
                 Some(e) => matches!(e.item.as_str(), "unversioned" | "added" | "deleted" | "missing" | "replaced"),
@@ -369,20 +504,64 @@ impl WorkingCopy {
             entries.sort_by(|a, b| a.path.cmp(&b.path));
             entries.dedup_by(|a, b| a.path == b.path);
         }
+        // svn reads a versioned folder's files through a link that took its place.
+        entries.retain(|e| link_cache.link_above(Path::new(&e.path)).is_none());
         Ok(entries)
     }
 
-    /// Whether a folder above `path`, inside the working copy, is not under version control:
-    /// its parent is enough (a versioned folder has versioned folders above it).
-    fn under_unversioned(&self, path: &Path) -> IdeResult<bool> {
-        let Some(dir) = path.parent().filter(|d| d.starts_with(&self.root) && *d != self.root) else {
-            return Ok(false);
-        };
-        match self.run(&[args(["info", "--xml"]), vec![target(dir)]].concat()) {
-            Ok(_) => Ok(false),
-            Err(e) if is_absent(&e) => Ok(true),
-            Err(e) => Err(e),
+    pub(crate) fn link_cache(&self) -> LinkCache<'_> {
+        LinkCache::new(&self.root)
+    }
+
+    /// The outermost folder between the root and `path` that is a link (a junction on Windows).
+    /// What is at `path` then is not in the working copy: it is left alone.
+    pub(crate) fn link_above<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        link_above(&self.root, path)
+    }
+
+    /// Refuses paths reached through a link: writing or removing them would change what the
+    /// link points to.
+    pub(crate) fn refuse_through_links(&self, paths: &[PathBuf], link_cache: &mut LinkCache<'_>) -> IdeResult<()> {
+        match paths.iter().find_map(|p| Some((p, link_cache.link_above(p)?))) {
+            Some((path, link)) => Err(IdeError::invalid(format!(
+                "{} is behind the link {}; roll back or delete the link instead",
+                self.rel(path),
+                self.rel(link)
+            ))),
+            None => Ok(()),
         }
+    }
+
+    /// The outermost folder above `path`, inside the working copy, that is not under version
+    /// control: the folder `svn status` names in its place. The parent is asked first, since
+    /// under version control it has only versioned folders above it, and `versioned` keeps the
+    /// answers, so a folder is asked about once however many files of it are looked up.
+    pub(crate) fn unversioned_top(
+        &self,
+        path: &Path,
+        versioned: &mut HashMap<PathBuf, bool>,
+    ) -> IdeResult<Option<PathBuf>> {
+        let mut top = None;
+        let above = path.ancestors().skip(1).take_while(|d| d.starts_with(&self.root) && *d != self.root);
+        for dir in above {
+            let known = match versioned.get(dir) {
+                Some(known) => *known,
+                None => {
+                    let known = match self.run(&[args(["info", "--xml"]), vec![target(dir)]].concat()) {
+                        Ok(_) => true,
+                        Err(e) if is_absent(&e) => false,
+                        Err(e) => return Err(e),
+                    };
+                    versioned.insert(dir.to_path_buf(), known);
+                    known
+                }
+            };
+            if known {
+                break;
+            }
+            top = Some(dir.to_path_buf());
+        }
+        Ok(top)
     }
 
     /// Whether svn ignores `path` (`svn:ignore`, `global-ignores`), itself or through a
@@ -406,6 +585,11 @@ impl WorkingCopy {
     }
 
     pub(crate) fn bytes_at(&self, path: &Path, rev: &Rev) -> IdeResult<Option<Vec<u8>>> {
+        // A folder has no text for `svn cat` (W195007): its side of a diff is its properties,
+        // where a folder's own change is.
+        if path.is_dir() {
+            return self.folder_properties(path, rev);
+        }
         let result = match rev {
             Rev::Working => return Ok(std::fs::read(path).ok()),
             // The pristine copy; for a copy or a move, that of its source.
@@ -419,9 +603,88 @@ impl WorkingCopy {
         }
     }
 
+    /// A folder's properties at `rev` as text, a `name = value` line each, sorted by name.
+    fn folder_properties(&self, path: &Path, rev: &Rev) -> IdeResult<Option<Vec<u8>>> {
+        let head = ["proplist", "-v", "--xml"];
+        let result = match rev {
+            Rev::Working => self.run(&[args(head), vec![target(path)]].concat()),
+            Rev::Base => self.run(&[args(head), args(["-r", "BASE"]), vec![target(path)]].concat()),
+            Rev::Other(rev) => self.pegged_at(&head, path, rev, None),
+        };
+        match result {
+            Ok(out) => Ok(Some(property_text(&out)?)),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads a historical path from this repository even when it belongs to another checkout.
+    pub fn repository_text_at(
+        &self,
+        path: &str,
+        revision: &str,
+        encoding: impl FnOnce(&[u8]) -> TextEncoding,
+    ) -> IdeResult<Option<String>> {
+        let path = path
+            .strip_prefix('/')
+            .filter(|p| p.is_empty() || p.split('/').all(|part| !matches!(part, "" | "." | "..")))
+            .ok_or_else(|| IdeError::invalid("invalid Subversion repository path"))?;
+        let revision = revision.parse::<u64>().map_err(|_| IdeError::invalid("invalid Subversion revision"))?;
+        let target = self.current_repository().revision_target(&format!("/{path}"), revision);
+        let info = self.remote(&[args(["info", "--xml"]), vec![target.clone()]].concat(), None);
+        let Some(info) = (match info {
+            Ok(out) => xml::info(&out)?.into_iter().next(),
+            Err(e) if is_absent(&e) => None,
+            Err(e) => return Err(e),
+        }) else {
+            return Ok(None);
+        };
+        if info.kind == "dir" {
+            let out = self.remote(&[args(["proplist", "-v", "--xml"]), vec![target]].concat(), None)?;
+            return Ok(Some(String::from_utf8_lossy(&property_text(&out)?).into_owned()));
+        }
+        let bytes = self.remote(&[args(["cat"]), vec![target]].concat(), None)?;
+        Ok(Some(decode(&bytes, encoding(&bytes))))
+    }
+
     /// `command -r rev path`, which follows the file back through renames from
     /// its base; for a revision newer than the base, the path as it is there
     /// (`path@rev`).
+    /// The size of `path` at `rev` without reading it: the file on disk, its pristine copy in
+    /// `.svn/pristine` (BASE), or what `svn list` says (another revision). `None` when absent.
+    pub(crate) fn size_at(&self, path: &Path, rev: &Rev) -> IdeResult<Option<u64>> {
+        match rev {
+            Rev::Working => Ok(std::fs::metadata(path).ok().map(|m| m.len())),
+            Rev::Base => {
+                let out = match self.run(&[args(["info", "--xml"]), vec![target(path)]].concat()) {
+                    Ok(out) => out,
+                    Err(e) if is_absent(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                let Some(info) = xml::info(&out)?.into_iter().next() else { return Ok(None) };
+                let pristine = info.checksum.as_deref().map(|sum| {
+                    self.wc_root.join(".svn/pristine").join(&sum[..2.min(sum.len())]).join(format!("{sum}.svn-base"))
+                });
+                if let Some(meta) = pristine.and_then(|p| std::fs::metadata(p).ok()) {
+                    return Ok(Some(meta.len()));
+                }
+                // No pristine copy (svn 1.15's `--store-pristine=no`): the server's size of the
+                // file's base, found through its local path (a moved file follows its history).
+                let argv = [args(["list", "--xml", "-r", "BASE"]), vec![target(path)]].concat();
+                match self.remote(&argv, None) {
+                    Ok(out) => Ok(xml::lists(&out)?.into_iter().flat_map(|(_, e)| e).find_map(|e| e.size)),
+                    Err(e) if is_absent(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Rev::Other(rev) => match self.pegged_at(&["list", "--xml"], path, rev, None) {
+                Ok(out) => Ok(xml::lists(&out)?.into_iter().flat_map(|(_, e)| e).find_map(|e| e.size)),
+                Err(e) if is_absent(&e) => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     pub(crate) fn pegged_at(
         &self,
         head: &[&str],
@@ -466,7 +729,33 @@ impl WorkingCopy {
     }
 }
 
-fn repository(info: &xml::Info) -> Repository {
+impl Repository {
+    pub(crate) fn revision_target(&self, path: &str, revision: u64) -> OsString {
+        format!("{}{}@{revision}", self.root_url.trim_end_matches('/'), escape_path(path)).into()
+    }
+
+    pub(crate) fn path_of_relative(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            path.to_owned()
+        } else if path.is_empty() {
+            self.path.clone()
+        } else {
+            format!("{}/{path}", self.path.trim_end_matches('/'))
+        }
+    }
+}
+
+fn property_text(out: &[u8]) -> IdeResult<Vec<u8>> {
+    let mut properties = xml::properties(out)?;
+    properties.sort();
+    let text: String = properties
+        .into_iter()
+        .map(|(name, value)| format!("{name} = {}\n", value.strip_suffix('\n').unwrap_or(&value)))
+        .collect();
+    Ok(text.into_bytes())
+}
+
+pub(crate) fn repository(info: &xml::Info) -> Repository {
     let path = info.relative_url.strip_prefix('^').unwrap_or(&info.relative_url);
     Repository {
         url: info.url.clone(),
@@ -474,11 +763,13 @@ fn repository(info: &xml::Info) -> Repository {
         uuid: info.repository_uuid.clone(),
         path: if path.is_empty() { "/".into() } else { unescape_url(path) },
         revision: info.revision,
+        depth: info.depth.clone(),
+        format: info.format.clone(),
     }
 }
 
 /// `%20` and other escapes of a URL path, as log paths spell it unescaped.
-fn unescape_url(path: &str) -> String {
+pub(crate) fn unescape_url(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -515,9 +806,83 @@ pub(crate) fn decode(bytes: &[u8], encoding: TextEncoding) -> String {
     encoding.charset.decode(bytes).0.into_owned()
 }
 
+/// Per-operation cache of whether directories inside the working copy are links, so each folder
+/// is checked once across a batch of paths.
+pub(crate) struct LinkCache<'a> {
+    root: &'a Path,
+    links: HashMap<PathBuf, bool>,
+}
+
+impl<'a> LinkCache<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self { root, links: HashMap::new() }
+    }
+
+    pub(crate) fn link_above<'p>(&mut self, path: &'p Path) -> Option<&'p Path> {
+        let mut found = None;
+        for dir in path.ancestors().skip(1).take_while(|dir| *dir != self.root && dir.starts_with(self.root)) {
+            let is_link = match self.links.get(dir) {
+                Some(&cached) => cached,
+                None => {
+                    let cached = dir.is_symlink();
+                    self.links.insert(dir.to_path_buf(), cached);
+                    cached
+                }
+            };
+            if is_link {
+                found = Some(dir);
+            }
+        }
+        found
+    }
+}
+
+fn link_above<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != root && dir.starts_with(root))
+        .filter(|dir| dir.is_symlink())
+        .last()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_is_a_link_is_found_above_a_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        // Joined part by part: `mklink` reads a `/` in a Windows path as a switch.
+        let link = root.join("new").join("link");
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        // A junction, which needs no privilege.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &root.join("real")])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(link_above(&root, &link.join("a/b.txt")), Some(link.as_path()));
+        // The link itself is in the folder that holds it.
+        assert_eq!(link_above(&root, &link), None);
+        assert_eq!(link_above(&root, &root.join("real/a.txt")), None);
+
+        let mut cache = LinkCache::new(&root);
+        assert_eq!(cache.link_above(&link.join("a/b.txt")), Some(link.as_path()));
+        assert_eq!(cache.link_above(&link.join("a/c.txt")), Some(link.as_path()));
+        assert_eq!(cache.link_above(&link), None);
+        assert_eq!(cache.link_above(&root.join("real/a.txt")), None);
+        assert_eq!(cache.links.get(&link), Some(&true));
+        assert_eq!(cache.links.get(&root.join("new")), Some(&false));
+        assert_eq!(cache.links.get(&root.join("real")), Some(&false));
+    }
 
     #[test]
     fn maps_revisions() {

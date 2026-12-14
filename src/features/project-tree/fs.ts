@@ -19,9 +19,14 @@ export interface ProjectFs {
   createFileBytes(path: string, data: Uint8Array): Promise<void>;
   createDir(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
-  /** Moves to the trash when possible and returns a restore function reporting skipped paths. */
-  delete(path: string): Promise<() => Promise<string[]>>;
+  /**
+   * Moves to the Trash (`permanently`: deletes) and returns a restore function reporting skipped
+   * paths. Without a Trash the item stays and the error is `trashUnavailable`.
+   */
+  delete(path: string, permanently?: boolean): Promise<() => Promise<string[]>>;
   copy(from: string, to: string): Promise<void>;
+  /** Whether both paths, on the project's machine, reach the same file; rejects when either is missing. */
+  sameFile(a: string, b: string): Promise<boolean>;
   importLocal(from: string, to: string, upload?: LocalImport): Promise<string[]>;
 }
 
@@ -37,8 +42,8 @@ export const tauriFs: ProjectFs = {
   },
   createDir: async (path) => void (await call(commands.fsCreateDir(path))),
   rename: async (from, to) => void (await call(commands.fsRename(from, to))),
-  delete: async (path) => {
-    const undo = await call(commands.fsDeleteWithUndo(path));
+  delete: async (path, permanently) => {
+    const undo = await call(commands.fsDeleteWithUndo(path, permanently ?? null));
     notifyFileOperation({ kind: "deleted", paths: [path] });
     return () => call(commands.fsUndoDelete(undo));
   },
@@ -46,6 +51,7 @@ export const tauriFs: ProjectFs = {
     await call(commands.fsCopy(from, to));
     notifyFileOperation({ kind: "created", paths: [to] });
   },
+  sameFile: (a, b) => call(commands.fsSameFile(a, b)),
   importLocal: async (from, to, upload) => {
     if (!isRemoteWindow()) {
       await tauriFs.copy(from, to);
@@ -264,6 +270,13 @@ export class MemoryFs implements ProjectFs {
       this.nodes.set(to + p.slice(from.length), { ...this.nodes.get(p)! });
     }
     this.emit({ created: [to] });
+  }
+
+  async sameFile(a: string, b: string) {
+    const [x, y] = [this.resolve(a), this.resolve(b)];
+    if (!x.node) throw err("notFound", `${a} not found`);
+    if (!y.node) throw err("notFound", `${b} not found`);
+    return x.path === y.path;
   }
 
   async importLocal(from: string, to: string): Promise<string[]> {

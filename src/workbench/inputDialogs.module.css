@@ -22,6 +22,10 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-control, 4px);
 }
+/* The filter field of a `pick` that opted into one; it sits above the list, inside `.form`. */
+.filterInput {
+  flex: none;
+}
 .row,
 .activeRow {
   padding: 0 8px;
@@ -82,4 +86,16 @@
   display: flex;
   align-items: center;
   gap: var(--space-1);
+}
+
+/* A phone's full-screen chooser: the list takes the height left under the path. */
+:global(:root[data-form-factor="phone"]) .form:has(.pathList) {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+:global(:root[data-form-factor="phone"]) .pathList {
+  flex: 1;
+  min-height: 0;
+  height: auto;
 }

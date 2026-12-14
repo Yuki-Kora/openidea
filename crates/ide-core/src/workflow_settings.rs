@@ -32,6 +32,17 @@ pub struct VcsSettings {
 }
 
 /// Settings › Version Control › Subversion (`vcs.svn`).
+/// Branch and tag URL layout configured for one Subversion repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SvnBranchConfig {
+    /// Trunk URL (e.g. `https://svn.example.com/repos/project/trunk`).
+    pub trunk_url: String,
+    /// Folders holding branches/tags (e.g. `["https://svn.example.com/repos/project/branches"]`).
+    pub branch_locations: Vec<String>,
+}
+
+/// Settings › Version Control › Subversion (`vcs.svn`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SvnSettings {
@@ -43,6 +54,14 @@ pub struct SvnSettings {
     /// Pass `--config-dir config_dir` to every svn command.
     pub use_custom_config_dir: bool,
     pub config_dir: String,
+    /// Configured trunk/branch locations keyed by normalized repository root URL or WC root.
+    pub branch_configurations: std::collections::BTreeMap<String, SvnBranchConfig>,
+    /// Get from VCS › Subversion's repository locations (IntelliJ's `SvnApplicationSettings`
+    /// checkout URLs), newest first. Global only.
+    pub checkout_urls: Vec<String>,
+    /// URLs typed into New Repository Location / Edit Location URL, newest first (at most 20).
+    /// Global only.
+    pub typed_urls: Vec<String>,
 }
 
 impl Default for SvnSettings {
@@ -54,6 +73,9 @@ impl Default for SvnSettings {
             interactive: !cfg!(windows),
             use_custom_config_dir: false,
             config_dir: String::new(),
+            branch_configurations: std::collections::BTreeMap::new(),
+            checkout_urls: Vec::new(),
+            typed_urls: Vec::new(),
         }
     }
 }
@@ -238,7 +260,7 @@ impl Default for GitSettings {
             annotate: GitAnnotateSettings::default(),
             inline_blame: false,
             inline_blame_clickable: true,
-            show_branch_in_project_view: false,
+            show_branch_in_project_view: true,
             sync_branch_operations: true,
             executable: String::new(),
             clone_submodules: true,
@@ -446,6 +468,34 @@ pub struct DatabaseSettings {
     /// Languages & Frameworks › SQL Resolution Scopes: the data source SQL in a file or folder
     /// resolves against (completion, inspections, navigation), most specific path first.
     pub resolution_scopes: Vec<SqlResolutionScope>,
+    pub global_sql_dialect: Option<SqlFileDialect>,
+    pub project_sql_dialect: Option<SqlFileDialect>,
+    pub sql_dialect_rules: Vec<SqlDialectRule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlFileDialect {
+    Generic,
+    Oracle,
+    Postgres,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlDialectRuleKind {
+    File,
+    Directory,
+    Pattern,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlDialectRule {
+    pub kind: SqlDialectRuleKind,
+    #[serde(rename = "match")]
+    pub matcher: String,
+    pub dialect: Option<SqlFileDialect>,
 }
 
 /// Database › Query Output: where SQL results open.
@@ -477,12 +527,15 @@ pub struct BuildSettings {
     pub open_tool_window: String,
     /// When to focus the Build tool window: `always` | `onError` | `never`.
     pub focus_tool_window: String,
+    /// Build an Xcode project in the background when xcode-build-server has no build log to read
+    /// yet, so cross-file code insight works before the first Run.
+    pub xcode_index_build: bool,
 }
 
 impl Default for BuildSettings {
     fn default() -> Self {
         // Builds open the tool window without taking focus.
-        Self { open_tool_window: "always".into(), focus_tool_window: "never".into() }
+        Self { open_tool_window: "always".into(), focus_tool_window: "never".into(), xcode_index_build: true }
     }
 }
 
@@ -559,6 +612,8 @@ pub struct DebuggerSettings {
     pub flutter_hot_reload_on_save: bool,
     /// Java: whether to reload changed classes into running debug sessions after compilation.
     pub hot_swap_after_compile: HotSwapPolicy,
+    /// Built-in Server: starting loopback port for `/api/file/<path>:<line>` requests.
+    pub built_in_server_port: u16,
     pub python: PythonDebuggerSettings,
     pub cpp: CppDebuggerSettings,
 }
@@ -582,6 +637,7 @@ impl Default for DebuggerSettings {
             debug_server_page: false,
             flutter_hot_reload_on_save: true,
             hot_swap_after_compile: HotSwapPolicy::Ask,
+            built_in_server_port: 63342,
             python: PythonDebuggerSettings::default(),
             cpp: CppDebuggerSettings::default(),
         }
@@ -652,6 +708,7 @@ pub struct TerminalSettings {
     /// Title a program sets (OSC 0/2) as the tab's name: `running` (while a command runs),
     /// `always`, or `off`.
     pub app_title_as_tab_name: String,
+    pub keep_ssh_tab_name: bool,
     pub audible_bell: bool,
     pub close_on_exit: bool,
     pub mouse_reporting: bool,
@@ -664,7 +721,6 @@ pub struct TerminalSettings {
     pub override_ide_shortcuts: bool,
     pub shell_integration: bool,
     pub highlight_hyperlinks: bool,
-    pub highlight_selection: bool,
     /// Highlights typed commands the IDE recognises; Run Highlighted Command runs them with it.
     pub run_commands_using_ide: bool,
     pub option_as_meta: bool,
@@ -694,6 +750,7 @@ impl Default for TerminalSettings {
             shell_path: String::new(),
             tab_name: "Local".into(),
             app_title_as_tab_name: "running".into(),
+            keep_ssh_tab_name: false,
             audible_bell: true,
             close_on_exit: true,
             mouse_reporting: true,
@@ -704,7 +761,6 @@ impl Default for TerminalSettings {
             override_ide_shortcuts: true,
             shell_integration: true,
             highlight_hyperlinks: true,
-            highlight_selection: true,
             run_commands_using_ide: true,
             option_as_meta: false,
             escape_to_editor: false,
@@ -726,6 +782,8 @@ impl Default for TerminalSettings {
 #[serde(default, rename_all = "camelCase")]
 pub struct ActionsOnSaveSettings {
     pub optimize_imports: bool,
+    /// Rearrange code: class members in arrangement order, for the languages that have it.
+    pub rearrange: bool,
     /// Run code cleanup (`source.fixAll`).
     pub cleanup: bool,
 }
@@ -796,6 +854,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keep_ssh_tab_name_defaults_off_and_round_trips() {
+        let old: TerminalSettings = serde_json::from_str(r#"{"appTitleAsTabName":"always"}"#).unwrap();
+        let on: TerminalSettings = serde_json::from_str(r#"{"keepSshTabName":true}"#).unwrap();
+        assert_eq!(serde_json::to_value(&on).unwrap()["keepSshTabName"], true);
+        assert_eq!(serde_json::to_value(&old).unwrap()["keepSshTabName"], false);
+    }
+
+    #[test]
     fn ruff_safe_fixes_on_commit_default_off_and_round_trip() {
         let old: CommitSettings = serde_json::from_str(r#"{"reformat":true}"#).unwrap();
         assert!(old.reformat);
@@ -819,6 +885,14 @@ mod tests {
         let off: GitSettings = serde_json::from_str(r#"{"cloneSubmodules":false}"#).unwrap();
         assert!(missing.clone_submodules);
         assert!(!off.clone_submodules);
+    }
+
+    #[test]
+    fn project_view_branches_default_on_and_keep_an_explicit_opt_out() {
+        let missing: GitSettings = serde_json::from_str("{}").unwrap();
+        let off: GitSettings = serde_json::from_str(r#"{"showBranchInProjectView":false}"#).unwrap();
+        assert!(missing.show_branch_in_project_view);
+        assert!(!off.show_branch_in_project_view);
     }
 
     #[test]

@@ -14,7 +14,7 @@ import {
   type RunId,
 } from "@/platform/ipc";
 import { downloadJdkActions } from "@/platform/jdk";
-import { followLaunchBuild } from "@/features/build/store";
+import { followLaunchBuild } from "@/workbench/contributions";
 import { useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -74,6 +74,8 @@ import { debugUnsupportedReason, launchConfigFor, withEnvFiles } from "./launch"
 import { attachConfig } from "./attach";
 import {
   isTargetAttach,
+  isXdebugListen,
+  xdebugListenConfig,
   isRemoteConfig,
   targetAttachConfig,
   REMOTE_JVM,
@@ -100,6 +102,7 @@ import {
   startPreparedSession,
   stopSession,
   stopAssociatedProcess,
+  linkProcess,
   stopTarget,
   useDebug,
   type DebugSession,
@@ -132,6 +135,8 @@ function isAttachableTarget(arg: unknown): arg is {
   show?: boolean;
   /** Merged into the attach request's arguments (Xcode's `sourceMap`). */
   extra?: Record<string, unknown>;
+  /** Re-runs the full launch + attach flow after installing a missing adapter. */
+  retry?: () => void;
 } {
   const a = (arg && typeof arg === "object" ? arg : {}) as { attachable?: Partial<AttachableProcess> };
   return typeof a.attachable?.pid === "number" && typeof a.attachable.kind === "string";
@@ -150,6 +155,10 @@ function withExtra(launch: LaunchConfig, more: Record<string, unknown> | undefin
   if (!more) return launch;
   const extra = launch.extraJson ? (JSON.parse(launch.extraJson) as Record<string, unknown>) : {};
   return { ...launch, extraJson: JSON.stringify({ ...extra, ...more }) };
+}
+
+function withPluginRun(launch: LaunchConfig, config: RunConfig, program: string): LaunchConfig {
+  return withExtra(launch, { __openideaPluginRun: { config, program } });
 }
 
 function errorText(e: unknown) {
@@ -489,19 +498,26 @@ async function startConfig(arg: unknown) {
       return;
     }
   }
-  if (isRemoteConfig(config)) {
+  const pluginConfig =
+    config.kind === "plugin" || config.kind.startsWith("plugin:") || /^(?:workspace:[^:]+:)?plugin:/.test(config.id)
+      ? config
+      : null;
+  if (!pluginConfig && isRemoteConfig(config)) {
     await startRemote(config, root, show);
     return;
   }
-  if (isBrowserConfig(config)) {
+  if (!pluginConfig && isBrowserConfig(config)) {
     await startBrowser(config, root, show);
     return;
   }
-  if (isJavaDebuggable(config)) {
+  if (!pluginConfig && isJavaDebuggable(config)) {
     await startJavaConfig(config, root, origin ?? config, show);
     return;
   }
-  if (config.kind === "plugin") config = await call(commands.pluginPrepareDebugRun(config));
+  const sessionOrigin = origin ?? config;
+  if (pluginConfig) {
+    config = await call(commands.pluginPrepareDebugRun(pluginConfig));
+  }
   const dotnet = config.kind === "dotnet" && config.debugAdapter === "netcoredbg";
   const prepared = dotnet ? await call(commands.runDotnetResolve(config, true)) : config;
   // php-debug starts the PHP chosen in Settings unless the command names one.
@@ -523,7 +539,13 @@ async function startConfig(arg: unknown) {
   await maybeEditorService()
     ?.saveAll()
     .catch(() => undefined);
-  await startSession(launch, { runConfig: origin ?? config, show });
+  await startSession(pluginConfig ? withPluginRun(launch, pluginConfig, config.command) : launch, {
+    // `aspireHost` comes from resolving the project: the session needs it to offer the dashboard.
+    runConfig: prepared.params?.aspireHost
+      ? { ...sessionOrigin, params: { ...sessionOrigin.params, aspireHost: "true" } }
+      : sessionOrigin,
+    show,
+  });
   await xdebugCheck;
 }
 
@@ -624,7 +646,7 @@ export function registerDebugActions(): () => void {
         const off = useDebug.subscribe(observe);
         try {
           await maybeEditorService()?.saveAll();
-          id = await startSession(launch, { runConfig: config });
+          id = await startSession(withPluginRun(launch, a.config, config.command), { runConfig: a.config });
           if (id === null) {
             off();
             throw new Error("Debug session did not start");
@@ -757,6 +779,23 @@ export function registerDebugActions(): () => void {
           (async () => {
             const root = useProject.getState().project?.root;
             if (!root) return;
+            if (isXdebugListen(arg)) {
+              // The debugger listens before the program starts: Xdebug connects once, at PHP's start.
+              const listen = async (): Promise<void> => {
+                const listening = await startSession(xdebugListenConfig(arg, root), {
+                  runConfig: arg.runConfig,
+                  rerunnable: false,
+                  // Installing php-debug first: then listen and start the program, not listen alone.
+                  retry: () => void listen(),
+                });
+                if (listening == null) return;
+                const started = await arg.startProcess().catch(() => null);
+                if (started == null) await stopSession(listening, { stopProcess: false });
+                else linkProcess(listening, started);
+              };
+              await listen();
+              return;
+            }
             let launch: LaunchConfig;
             if (isAttachableTarget(arg)) launch = withExtra(await attachConfig(arg.attachable, root), arg.extra);
             else if (isTargetAttach(arg)) launch = targetAttachConfig(arg, root);
@@ -767,13 +806,14 @@ export function registerDebugActions(): () => void {
             // Another JVM of the same run (a Gradle test worker, the one just detached) keeps it.
             const shared =
               process != null &&
-              (justDetached(process) ||
+              (justDetached(process, launch.adapter) ||
                 Object.values(useDebug.getState().sessions).some((s) => s.process === process && isLive(s)));
             const session = await startSession(launch, {
               process,
               runConfig: arg.runConfig,
               rerunnable: false,
               show: (arg as { show?: boolean }).show,
+              ...(isAttachableTarget(arg) && arg.retry ? { retry: arg.retry } : {}),
             });
             // The process was started for this debugger and waits for it (`suspend=y`): without
             // the attach it would never go on, and Stop on the finished session can't reach it.
@@ -814,14 +854,22 @@ export function registerDebugActions(): () => void {
       icon: "refresh",
       keywords: ["hotswap", "hot swap", "hot code replace"],
       when: "debugCanHotSwap",
-      run: ({ arg }) =>
-        reloadChangedClasses(
-          true,
-          typeof arg === "object" && arg !== null && "configId" in arg && typeof arg.configId === "string"
-            ? arg.configId
-            : undefined,
-          typeof arg === "object" && arg !== null && "allowBuildErrors" in arg && arg.allowBuildErrors === true,
-        ),
+      run: ({ arg }) => {
+        if (!arg || typeof arg !== "object") return reloadChangedClasses();
+        const strings = (v: unknown) =>
+          Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : undefined;
+        return reloadChangedClasses(true, {
+          configId: "configId" in arg && typeof arg.configId === "string" ? arg.configId : undefined,
+          allowBuildErrors: "allowBuildErrors" in arg && arg.allowBuildErrors === true,
+          built: "built" in arg && arg.built === true,
+          classFiles: "classFiles" in arg ? strings(arg.classFiles) : undefined,
+          outputDirs: "outputDirs" in arg ? strings(arg.outputDirs) : undefined,
+          onStructuralChange:
+            "onStructuralChange" in arg && typeof arg.onStructuralChange === "function"
+              ? (arg.onStructuralChange as () => Promise<void>)
+              : undefined,
+        });
+      },
     },
     {
       id: "debug.memory.refresh",

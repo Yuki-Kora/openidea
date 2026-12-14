@@ -16,18 +16,17 @@
  * - uses the clipboard, when the plugin was granted `clipboard`;
  * - passes on IDE shortcuts it doesn't handle itself (Save, Close…).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tx } from "@/platform/i18n";
 import { dispatchForwardedKey } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
-import { subscribeTheme, themeKey } from "@/platform/themeWatch";
 import { EmptyState, Spinner } from "@/ui";
-import { editorService, registerFontZoomSurface } from "@/workbench/contributions";
+import { editorService, registerFontZoomSurface, usePaneShown } from "@/workbench/contributions";
 import { notifyFocusElement } from "@/workbench/focus";
 import { ToolWindowCornerActions, useOwnToolWindowHeader } from "@/workbench/toolwindows/ToolWindows";
 import { pluginsBackend, type FileFilter } from "../backend";
 import { errorText, usePlugins } from "../store";
-import { FRAME_TAG, HEADERLESS_CORNER_INSET, frameTheme, frameThemeMessage } from "./frame";
+import { FRAME_TAG, HEADERLESS_CORNER_INSET, frameTheme, frameThemeMessage, useFrameThemeUpdates } from "./frame";
 import { syncContentTabSession } from "./contentEditor";
 import {
   PLUGIN_CONTENT_EDITOR_KIND,
@@ -43,6 +42,7 @@ import { webPtyBackend } from "./ptyBackend";
 import { onViewMessage } from "./viewStore";
 import { viewMemory } from "./viewMemory";
 import { ptyBridge } from "./ptyBridge";
+import { installWebViewFileDrop } from "./webviewFileDrop";
 import styles from "./PluginView.module.css";
 
 /** One change of a document, in UTF-16 offsets of the text it applies to. */
@@ -174,10 +174,42 @@ export const EDITOR_PANEL_QUERY = "openidea=editor-panel";
 export const OVERLAY_QUERY = "openidea=overlay";
 /** The query that gives a plugin dialog's page `openidea.dialog` (frame-bridge.js). */
 export const DIALOG_QUERY = "openidea=dialog";
+/** The query that gives a custom run-config form's page `openidea.runConfig` (frame-bridge.js). */
+export const RUN_CONFIG_QUERY = "openidea=run-config";
+/** The query that gives a keyed web tab's page `openidea.tab` (frame-bridge.js). */
+export const WEB_TAB_QUERY = "openidea=web-tab";
 
 /** A plugin dialog's frame: its page can close the dialog (`openidea.dialog.close()`). */
 export interface FrameDialog {
   close(): void;
+}
+
+/** Snapshot exposed via `openidea.tab.get()` and `openidea.tab.onChange(fn)` (API 1.23). */
+export interface WebTabSnapshot {
+  tabId: string;
+  key: string;
+  title: string;
+  params: string | null;
+  visible: boolean;
+}
+
+/** A keyed plugin web editor tab's frame (`[[contributes.webTabs]]`, API 1.23). */
+export interface FrameWebTab {
+  key: string;
+  get(): WebTabSnapshot;
+  close(): void;
+  subscribe(listener: (state: WebTabSnapshot) => void): () => void;
+  onMessage(listener: (text: string) => void): () => void;
+  sendMessage(text: string): void;
+}
+
+/** A custom run configuration form's frame (`openidea.runConfig`). */
+export interface FrameRunConfig {
+  get(): unknown;
+  patch(patch: unknown): unknown;
+  setErrors(errors: unknown): void;
+  setHeight(height: number): void;
+  subscribe(listener: (state: unknown) => void): () => void;
 }
 
 /** Where an overlay floats: one of nine anchors of the window, and its size in pixels. */
@@ -292,6 +324,15 @@ export interface WebViewProps {
   overlay?: FrameOverlay | null;
   /** A plugin dialog's page: it can close the dialog, and Escape there closes it. */
   pluginDialog?: FrameDialog | null;
+  /** A custom run-configuration form (`[[contributes.runConfigTypes]]`). */
+  runConfig?: FrameRunConfig | null;
+  /** A keyed plugin web editor tab (`[[contributes.webTabs]]`, API 1.23). */
+  webTab?: FrameWebTab | null;
+  /**
+   * Text the page posted. Returning true means it was handled here and does not
+   * reach the plugin's code (the Clone dialog's sources use it for `clone-url`).
+   */
+  onText?: (text: string) => boolean;
 }
 
 export function WebView({
@@ -305,12 +346,23 @@ export function WebView({
   editor = null,
   overlay = null,
   pluginDialog = null,
+  runConfig = null,
+  webTab = null,
+  onText,
 }: WebViewProps) {
   const plugin = usePlugins((s) => s.plugins.find((p) => p.id === pluginId));
   const page = usePageUrl(pluginId, view, plugin);
+  const shown = usePaneShown();
   const [loadedPage, setLoadedPage] = useState<PageState | null>(null);
+  const [fileDropPage, setFileDropPage] = useState<PageState | null>(null);
+  const pageRef = useRef<PageState | null>(page);
+  useLayoutEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+  const loadedPageRef = useRef<PageState | null>(null);
   const ownHeader = !document && header === "none";
   const headless = ownHeader && page !== null && "url" in page && loadedPage === page;
+  const fileDropEnabled = !overlay && page !== null && "url" in page && fileDropPage === page;
   useOwnToolWindowHeader(headless);
   const hasCode = plugin?.hasCode ?? false;
   const eventEditor = useMemo(
@@ -323,7 +375,12 @@ export function WebView({
   useEffect(() => {
     anyActionRef.current = anyAction;
   }, [anyAction]);
+  const wrap = useRef<HTMLDivElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
+  const onTextRef = useRef(onText);
+  useEffect(() => {
+    onTextRef.current = onText;
+  }, [onText]);
 
   const post = useCallback((message: object, transfer: Transferable[] = []) => {
     frame.current?.contentWindow?.postMessage({ tag: FRAME_TAG, ...message }, "*", transfer);
@@ -340,8 +397,7 @@ export function WebView({
     }
     post(frameThemeMessage(t));
   }, [ownHeader, post]);
-  const theme = useSyncExternalStore(subscribeTheme, themeKey, () => "");
-  useEffect(postTheme, [theme, postTheme]);
+  useFrameThemeUpdates(postTheme);
 
   // An iframe inside a hidden tool window can retain its viewport dimensions
   // even though Chromium resets its scroll position. Report actual visibility.
@@ -362,6 +418,8 @@ export function WebView({
   // The document's changes made elsewhere.
   useEffect(() => document?.subscribe((state) => post({ document: state })), [document, post]);
   useEffect(() => editor?.subscribe((event) => post(event)), [editor, post]);
+  useEffect(() => runConfig?.subscribe((state) => post({ runConfig: state })), [runConfig, post]);
+  useEffect(() => webTab?.subscribe((state) => post({ webTab: state })), [webTab, post]);
 
   useEffect(() => {
     let dialog = false;
@@ -446,10 +504,21 @@ export function WebView({
     window.addEventListener("pagehide", onUnload);
     const currentFrame = frame.current;
     // A navigation keeps the iframe's WindowProxy, but must drop its old sessions.
-    let loaded = false;
+    let loaded = page !== null && "url" in page && loadedPageRef.current === page;
+    const pendingTexts: string[] = [];
+    const deliverText = (text: string) => {
+      if (loaded) {
+        post({ text });
+      } else {
+        if (pendingTexts.length >= 16) pendingTexts.shift();
+        pendingTexts.push(text);
+      }
+    };
     const onLoad = () => {
       if (loaded) resetPtys();
       loaded = true;
+      loadedPageRef.current = page;
+      for (const text of pendingTexts.splice(0)) post({ text });
     };
     currentFrame?.addEventListener("load", onLoad);
 
@@ -540,6 +609,33 @@ export function WebView({
           if (!overlay) throw new Error("this view is not an overlay");
           return [op === "overlay.get" ? overlay.get() : overlay.place(args)];
         }
+        case "runConfig.get": {
+          if (!runConfig) throw new Error("this view is not a run configuration form");
+          return [runConfig.get()];
+        }
+        case "runConfig.patch": {
+          if (!runConfig) throw new Error("this view is not a run configuration form");
+          return [runConfig.patch(args.patch)];
+        }
+        case "runConfig.setErrors": {
+          if (!runConfig) throw new Error("this view is not a run configuration form");
+          runConfig.setErrors(args.errors);
+          return [null];
+        }
+        case "runConfig.setHeight": {
+          if (!runConfig) throw new Error("this view is not a run configuration form");
+          runConfig.setHeight(finite(args.height, "height"));
+          return [null];
+        }
+        case "tab.get": {
+          if (!webTab) throw new Error("this view is not a web tab");
+          return [webTab.get()];
+        }
+        case "tab.close": {
+          if (!webTab) throw new Error("this view is not a web tab");
+          webTab.close();
+          return [null];
+        }
         case "saveFile":
         case "openFile": {
           // One dialog at a time per frame.
@@ -572,11 +668,29 @@ export function WebView({
         args?: unknown;
         key?: unknown;
         focus?: unknown;
+        fileDrop?: unknown;
       } | null;
       if (m?.tag !== FRAME_TAG) return;
-      if (m.focus === true) {
-        const host = frame.current.ownerDocument;
-        if (host.activeElement === frame.current && host.hasFocus()) notifyFocusElement(frame.current);
+      if (typeof m.fileDrop === "boolean") {
+        if (!overlay) setFileDropPage(m.fileDrop ? pageRef.current : null);
+      } else if (m.focus === true) {
+        const tryNotify = (): boolean => {
+          const f = frame.current;
+          if (!f) return true;
+          const host = f.ownerDocument;
+          if (host.activeElement === f && host.hasFocus()) {
+            notifyFocusElement(f);
+            return true;
+          }
+          return false;
+        };
+        // WebKit can fire iframe `pointerdown` slightly before updating `host.activeElement`;
+        // retry on the microtask and next frame while keeping the `activeElement` guard intact.
+        if (!tryNotify()) {
+          queueMicrotask(() => {
+            if (!tryNotify()) requestAnimationFrame(() => void tryNotify());
+          });
+        }
       } else if (m.key && typeof m.key === "object") {
         // A shortcut the page didn't handle: as if pressed on the frame, for the IDE's keymap. The
         // page can post one at any time and can take the focus, but it cannot fake the user's own
@@ -584,6 +698,7 @@ export function WebView({
         const host = frame.current.ownerDocument;
         const activation = host.defaultView?.navigator.userActivation;
         if (host.activeElement !== frame.current || !host.hasFocus() || (activation && !activation.isActive)) return;
+        notifyFocusElement(frame.current);
         const k = m.key as KeyboardEventInit;
         const init: KeyboardEventInit = {};
         for (const f of ["key", "code"] as const) if (typeof k[f] === "string") init[f] = k[f];
@@ -596,11 +711,14 @@ export function WebView({
           (err: unknown) => post({ reply: id, error: errorText(err) }),
         );
       } else if (typeof m.text === "string") {
+        if (onTextRef.current?.(m.text)) return;
         if (handleLogTabMessage(m.text)) return;
         if (handleContentTabMessage(m.text)) return;
         if (handleDiffMessage(m.text)) return;
         if (ptys.handle(m.text)) return;
-        if (hasCode) {
+        if (webTab) {
+          webTab.sendMessage(m.text);
+        } else if (hasCode) {
           pluginsBackend()
             .viewEvent(pluginId, view, { kind: "message", text: m.text }, doc, eventEditor)
             .catch((err: unknown) => console.warn(`plugin ${pluginId}: ${errorText(err)}`));
@@ -608,7 +726,11 @@ export function WebView({
       }
     };
     window.addEventListener("message", onMessage);
-    const off = onViewMessage(pluginId, view, (text) => post({ text }));
+    const off = currentFrame
+      ? webTab
+        ? webTab.onMessage(deliverText)
+        : onViewMessage(pluginId, view, deliverText, { frame: true })
+      : () => {};
     return () => {
       window.removeEventListener("message", onMessage);
       off();
@@ -619,7 +741,39 @@ export function WebView({
       window.removeEventListener("pagehide", onUnload);
       currentFrame?.removeEventListener("load", onLoad);
     };
-  }, [pluginId, view, document, doc, eventEditor, editor, overlay, pluginDialog, hasCode, post, page]);
+  }, [
+    pluginId,
+    view,
+    document,
+    doc,
+    eventEditor,
+    editor,
+    overlay,
+    pluginDialog,
+    runConfig,
+    webTab,
+    hasCode,
+    post,
+    page,
+  ]);
+
+  useEffect(() => {
+    if (!fileDropEnabled || !shown || overlay) return;
+    const wrapEl = wrap.current;
+    const frameEl = frame.current;
+    if (!wrapEl || !frameEl) return;
+    return installWebViewFileDrop(wrapEl, frameEl, post);
+  }, [fileDropEnabled, shown, overlay, page, post]);
+
+  // A dialog's page is all its content: the frame takes the focus the dialog gave its buttons while
+  // the page loaded, so typing reaches the page (and the field it focuses) without a click.
+  const framed = page !== null && "url" in page;
+  useEffect(() => {
+    const f = frame.current;
+    if (!pluginDialog || !framed || !f) return;
+    const body = f.closest<HTMLElement>("[data-dialog-body]");
+    if (body && !body.contains(f.ownerDocument.activeElement)) f.focus({ preventScroll: true });
+  }, [pluginDialog, framed]);
 
   // An overlay floats over the workbench: no spinner or error card in its place.
   if (overlay && (!page || "error" in page)) return null;
@@ -635,7 +789,17 @@ export function WebView({
         {page.error}
       </EmptyState>
     );
-  const frameQuery = editor ? EDITOR_PANEL_QUERY : overlay ? OVERLAY_QUERY : pluginDialog ? DIALOG_QUERY : null;
+  const frameQuery = editor
+    ? EDITOR_PANEL_QUERY
+    : overlay
+      ? OVERLAY_QUERY
+      : pluginDialog
+        ? DIALOG_QUERY
+        : runConfig
+          ? RUN_CONFIG_QUERY
+          : webTab
+            ? WEB_TAB_QUERY
+            : null;
   // No `allow-same-origin`: an opaque origin without access to the IDE. `onLoad` sends the theme.
   const iframe = (
     <iframe
@@ -646,16 +810,18 @@ export function WebView({
       sandbox="allow-scripts"
       allow={clipboard ? "clipboard-read; clipboard-write" : undefined}
       tabIndex={overlay ? -1 : undefined}
+      // A tool window or dialog page is that surface's content: activating it focuses the page.
+      data-autofocus={pluginDialog || !(document || editor || overlay || runConfig || binaryPath) ? "" : undefined}
       src={frameQuery ? `${page.url}${page.url.includes("?") ? "&" : "?"}${frameQuery}` : page.url}
       onLoad={() => {
+        loadedPageRef.current = page;
         postTheme();
         setLoadedPage(page);
       }}
     />
   );
-  if (!ownHeader) return iframe;
   return (
-    <div className={styles.webWrap}>
+    <div ref={wrap} className={styles.webWrap}>
       {headless && <ToolWindowCornerActions className={styles.cornerActions} />}
       {iframe}
     </div>

@@ -61,6 +61,7 @@ pub(crate) fn lenient_diagnostics(server: &str, items: Value) -> Vec<lsp::Diagno
         .into_iter()
         .filter_map(|mut item| {
             crate::virtual_doc::normalize_uris(&mut item);
+            crate::convert::clamp_positions(&mut item);
             match serde_json::from_value(item) {
                 Ok(diagnostic) => Some(diagnostic),
                 Err(_) => {
@@ -262,6 +263,8 @@ impl ClientHandler {
         self.server.refresh_busy_status(mgr.sink());
         if ended {
             self.server.progress_ended();
+            // Indexing done: a symbols request sent while it ran may miss what it found.
+            mgr.forget_document_symbols(None);
         } else if kind == Some("begin") {
             self.watch_progress(mgr, token);
         }
@@ -320,6 +323,43 @@ impl ClientHandler {
         true
     }
 
+    /// kotlin-lsp's `intellij/importLog`: one line of the build tool's output while it
+    /// imports. It sends no `$/progress` report during that phase, so each line counts as
+    /// activity on its import task (a busy Gradle is not stuck), and a `> Task :…` line
+    /// becomes the task's message. Gradle running out of heap is raised as a warning.
+    fn kotlin_import_log(&self, mgr: &LspManager, params: &Value) {
+        let text = params.get("message").and_then(Value::as_str).unwrap_or_default();
+        tracing::debug!(server = ?self.server.id, generation = self.generation, "[{}] import: {text}", self.server.name);
+        let step = crate::kotlin_lsp::import_step(text);
+        // The reader thread is outside the runtime: read the clock `watch_progress` compares with.
+        let _clock = mgr.runtime.enter();
+        // Only a new step or a task marked stuck needs an event; other lines just keep it alive.
+        let reports: Vec<String> = {
+            let mut progress = self.server.progress.lock();
+            progress
+                .iter_mut()
+                .filter(|(_, p)| p.title.contains("Import"))
+                .filter_map(|(token, p)| {
+                    p.last = tokio::time::Instant::now();
+                    (step.is_some() || p.stalled).then(|| token.clone())
+                })
+                .collect()
+        };
+        for token in reports {
+            self.progress(mgr, json!({ "token": token, "value": { "kind": "report", "message": step } }));
+        }
+        if let Some(body) = crate::kotlin_lsp::gradle_out_of_memory(text)
+            && mgr.first_message(&self.server.name, "Gradle ran out of memory")
+        {
+            tracing::warn!(server = ?self.server.id, generation = self.generation, "[{}] {text}", self.server.name);
+            mgr.sink().emit(IdeEvent::Notify {
+                level: NotifyLevel::Warning,
+                title: "Gradle ran out of memory".into(),
+                body: Some(body),
+            });
+        }
+    }
+
     /// Ends every running task of a tsserver that died at its heap limit: the process
     /// behind them is gone, so no `end` will ever arrive. Without this the tasks sit
     /// as zombies until [`PROGRESS_STALE`] and the server stays "loading", holding
@@ -356,6 +396,11 @@ impl ClientHandler {
         if self.server.initialized_gen(self.generation).is_some_and(|run| !run.caps.read().restriction.diagnostics()) {
             return;
         }
+        // The HTML of a Razor document, open or closed since (a late report): Roslyn reports that
+        // document's problems, and the URI is no real file's.
+        if params.get("uri").and_then(Value::as_str).is_some_and(crate::razor::is_projection_uri) {
+            return;
+        }
         let mut params = params;
         crate::virtual_doc::normalize_uris(&mut params);
         // One malformed diagnostic must not take the others of the file with it.
@@ -377,6 +422,12 @@ impl ClientHandler {
         else {
             return;
         };
+        // Problems of a Git revision's text the file is swapped to (diff navigation) belong to
+        // no document the user edits: the working copy's come again once it is put back.
+        if mgr.revision_diagnostics(&path, params.version) {
+            return;
+        }
+        mgr.forget_document_symbols(Some(&path));
         if self.server.redirect_transient_diagnostics(&path, self.generation, params.version, &mut params.diagnostics) {
             return;
         }
@@ -398,6 +449,7 @@ impl ClientHandler {
                 params.diagnostics.retain(|d| !crate::xml_comment::false_positive(text, d));
             }
         }
+        mgr.drop_blade_markup_checks(&self.server.name, &path, &mut params.diagnostics);
         if self.server.name == "jdtls"
             && let Some(failure) = crate::jdtls::build_plan_failure(&path, &self.server.root, &params.diagnostics)
         {
@@ -471,6 +523,10 @@ impl ClientHandler {
 
     fn show_message(&self, mgr: &LspManager, params: &Value) {
         let text = params.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
+        // "Renew or activate a license" doesn't apply to a free preview build: its status offers the update.
+        if self.expired_license(mgr, &text) {
+            return;
+        }
         // rust-analyzer built from source reports its own slow main-loop turns as errors, meant for
         // its developers (`poke_rust_analyzer_developer`); nothing for the user to act on.
         if text.starts_with("overly long loop turn") {
@@ -490,6 +546,16 @@ impl ClientHandler {
             return;
         }
         mgr.sink().emit(IdeEvent::Notify { level, title: self.server.name.clone(), body: Some(text) });
+    }
+
+    /// Whether `text` says the running build's license ran out; if so, its status says so.
+    fn expired_license(&self, mgr: &LspManager, text: &str) -> bool {
+        if !crate::server::reports_expired_license(text) {
+            return false;
+        }
+        tracing::warn!(server = ?self.server.id, generation = self.generation, "[{}] {text}", self.server.name);
+        self.server.report_expired_while_running(self.generation, mgr.sink());
+        true
     }
 
     /// `window/showMessageRequest` expects `MessageActionItem | null`. Showing
@@ -558,10 +624,15 @@ impl ClientHandler {
                 // vtsls asks for the whole configuration as section `""`.
                 .map(|item| match item.get("section").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     // The server's own section: its block under `settings` (basedpyright asks
-                    // `basedpyright` and `basedpyright.analysis`), else the options themselves.
-                    Some(section) if section == self.server.name => {
-                        options.get("settings").and_then(|s| s.get(section)).unwrap_or(&options).clone()
-                    }
+                    // `basedpyright` and `basedpyright.analysis`), or the block of the same
+                    // name at the top (the wrapped form the editor saves:
+                    // `{"intelephense": {...}}`), else the options themselves (#7609).
+                    Some(section) if section == self.server.name => options
+                        .get("settings")
+                        .and_then(|s| s.get(section))
+                        .or_else(|| options.get(section))
+                        .unwrap_or(&options)
+                        .clone(),
                     // Servers that take settings under `initializationOptions.settings`
                     // (jdtls) ask for the same sections later.
                     Some(section) => [&options, options.get("settings").unwrap_or(&Value::Null)]
@@ -588,6 +659,7 @@ impl ClientHandler {
             params.get("edit").cloned().ok_or_else(|| (codes::INVALID_PARAMS, "missing edit".to_owned())).and_then(
                 |mut e| {
                     crate::virtual_doc::normalize_uris(&mut e);
+                    crate::convert::clamp_positions(&mut e);
                     serde_json::from_value(e).map_err(|e| (codes::INVALID_PARAMS, e.to_string()))
                 },
             )?;
@@ -613,10 +685,25 @@ impl ClientHandler {
         let list = params.get(key).or_else(|| params.get("unregistrations")).and_then(Value::as_array);
         let mut caps = run.caps.write();
         let mut watchers_changed = false;
+        // Its registrations by document selector name the documents it is sent, and leave
+        // the capabilities it started with alone.
+        let selective = self.server.config.dynamic_documents;
+        let mut documents_changed = false;
         for reg in list.into_iter().flatten() {
             let Some(method) = reg.get("method").and_then(Value::as_str) else { continue };
+            let id = reg.get("id").and_then(Value::as_str).unwrap_or_default();
+            if selective && method.starts_with("textDocument/") {
+                let mut documents = run.documents.write();
+                let kept = match register {
+                    true => documents.register(id, method, reg.get("registerOptions")),
+                    false => documents.unregister(id),
+                };
+                if kept {
+                    documents_changed = true;
+                    continue;
+                }
+            }
             if method == "workspace/didChangeWatchedFiles" {
-                let id = reg.get("id").and_then(Value::as_str).unwrap_or_default();
                 let mut watchers = run.watchers.write();
                 if register {
                     watchers.register(id, reg.get("registerOptions"));
@@ -625,14 +712,23 @@ impl ClientHandler {
                 }
                 watchers_changed = true;
             } else if register {
-                caps.register(method, reg.get("registerOptions"));
-            } else {
+                let id = reg.get("id").and_then(Value::as_str).unwrap_or_default();
+                // Roslyn's Razor features, for Razor documents only (see `razor.rs`).
+                let scoped = self.server.name == crate::razor::ROSLYN
+                    && caps.register_scoped(id, method, reg.get("registerOptions"));
+                if !scoped {
+                    caps.register(method, reg.get("registerOptions"));
+                }
+            } else if !caps.unregister_scoped(reg.get("id").and_then(Value::as_str).unwrap_or_default()) {
                 caps.unregister(method);
             }
         }
         drop(caps);
         if watchers_changed {
             mgr.file_watch_roots_changed();
+        }
+        if documents_changed {
+            mgr.document_selectors_changed();
         }
     }
 }
@@ -676,6 +772,15 @@ fn show_document_event(params: &Value) -> Option<IdeEvent> {
     Some(IdeEvent::LspShowDocument { uri, path: Some(path.into()), selection, take_focus })
 }
 
+/// Metals' `metals-goto-location` (its "Show logs" after a failed import opens `.metals/metals.log`).
+fn metals_client_command_event(params: &Value) -> Option<IdeEvent> {
+    if params.get("command").and_then(Value::as_str) != Some("metals-goto-location") {
+        return None;
+    }
+    let location = params.get("arguments")?.get(0)?;
+    show_document_event(&json!({ "uri": location.get("uri")?, "selection": location.get("range"), "takeFocus": true }))
+}
+
 impl Handler for ClientHandler {
     fn normalize_incoming(&self, message: &mut Value) {
         crate::uri::encode_loose_file_uris(message);
@@ -693,9 +798,24 @@ impl Handler for ClientHandler {
             "textDocument/publishDiagnostics" => self.publish_diagnostics(&mgr, params),
             "dart/textDocument/publishFlutterOutline" => self.publish_flutter_outline(&mgr, params),
             "dart/textDocument/publishClosingLabels" => self.publish_closing_labels(&mgr, params),
+            crate::spring_beans::CHANGED if self.server.is_live(self.generation) => {
+                mgr.sink().emit(IdeEvent::LspRefresh { server: self.server.id, kind: LspRefreshKind::SpringBeanMarkers })
+            }
+            crate::spring_aop::CHANGED if self.server.is_live(self.generation) => {
+                mgr.sink().emit(IdeEvent::LspRefresh { server: self.server.id, kind: LspRefreshKind::SpringAopMarkers })
+            }
+            crate::spring_events::CHANGED if self.server.is_live(self.generation) => {
+                mgr.sink().emit(IdeEvent::LspRefresh { server: self.server.id, kind: LspRefreshKind::SpringEventMarkers })
+            }
             "window/showMessage" => self.show_message(&mgr, &params),
+            "metals/executeClientCommand" => {
+                if let Some(event) = metals_client_command_event(&params) {
+                    mgr.sink().emit(event);
+                }
+            }
             "window/logMessage" => {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or_default();
+                self.expired_license(&mgr, text);
                 if self.server.config.tsserver_project && tsserver_ran_out_of_memory(text) {
                     tracing::warn!(server = ?self.server.id, generation = self.generation, "[{}] {text}", self.server.name);
                     // The tasks of the dead tsserver never see their `end`: end them now
@@ -738,6 +858,9 @@ impl Handler for ClientHandler {
                 }
             }
             "tsserver/request" => mgr.forward_tsserver_requests(self.server.clone(), self.generation, params),
+            "intellij/importLog" if self.server.name == crate::kotlin_lsp::KOTLIN_LSP => {
+                self.kotlin_import_log(&mgr, &params)
+            }
             "intellij/workspaceImportState" if self.server.name == crate::kotlin_lsp::KOTLIN_LSP => {
                 crate::kotlin_lsp::record_import_state(&self.server, self.generation, &params)
             }
@@ -799,10 +922,12 @@ impl Handler for ClientHandler {
                     "workspace/inlayHint/refresh" => LspRefreshKind::InlayHints,
                     _ => LspRefreshKind::CodeLens,
                 };
+                mgr.forget_document_symbols(None);
                 mgr.sink().emit(IdeEvent::LspRefresh { server: self.server.id, kind });
                 Ok(Value::Null)
             }
             "workspace/diagnostic/refresh" => {
+                mgr.forget_document_symbols(None);
                 mgr.refresh_pulled_diagnostics(&self.server);
                 Ok(Value::Null)
             }
@@ -811,6 +936,18 @@ impl Handler for ClientHandler {
             // reports a missing library or configuration; diagnostics already say what's wrong.
             "eslint/confirmESLintExecution" => Ok(json!(4)),
             "eslint/noLibrary" | "eslint/noConfig" | "eslint/openDoc" => Ok(json!({})),
+            // Razor cohosting (`razor.rs`): the HTML of a Razor document, and its HTML requests.
+            "razor/updateHtml" if self.server.name == crate::razor::ROSLYN => {
+                if mgr.update_razor_html(&self.server, self.generation, &params) {
+                    Ok(Value::Null)
+                } else {
+                    // For an open of the document closed since: Roslyn publishes it again.
+                    Err((codes::CONTENT_MODIFIED, "the Razor document was closed since".into()))
+                }
+            }
+            _ if self.server.name == crate::razor::ROSLYN && crate::razor::is_forwarded(&params) => {
+                Ok(mgr.forward_razor_html(&self.server, self.generation, method, &params))
+            }
             other => Err((codes::METHOD_NOT_FOUND, format!("unsupported method {other}"))),
         }
     }
@@ -920,6 +1057,24 @@ mod tests {
             Some(IdeEvent::LspShowDocument { path: None, take_focus: false, .. })
         ));
         assert!(show_document_event(&json!({ "uri": uri, "external": true })).is_none());
+    }
+
+    #[test]
+    fn metals_goto_location_opens_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("metals.log");
+        std::fs::write(&log, "a\nb\n").unwrap();
+        let uri = crate::uri::path_to_uri_string(&log);
+        let range = json!({ "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 0 } });
+        let params = json!({ "command": "metals-goto-location", "arguments": [{ "uri": uri, "range": range }] });
+        let Some(IdeEvent::LspShowDocument { path, selection, take_focus, .. }) = metals_client_command_event(&params)
+        else {
+            panic!("expected a show-document event");
+        };
+        assert_eq!(&*path.unwrap(), log.as_path());
+        assert_eq!(selection, Some(ide_core::Range::new(ide_core::Pos::new(1, 0), ide_core::Pos::new(1, 0))));
+        assert!(take_focus);
+        assert!(metals_client_command_event(&json!({ "command": "metals-model-refresh" })).is_none());
     }
 
     #[test]

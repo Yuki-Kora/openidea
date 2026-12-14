@@ -2,16 +2,13 @@ import { parseArgs, formatArgs } from "@/platform/commandLine";
 /** Run configuration → DAP launch configuration, per adapter. */
 import { workflowSettings } from "@/platform/workflowSettings";
 import { call, commands, type LaunchConfig, type RunConfig } from "@/platform/ipc";
+import { isAbsolutePath } from "@/platform/paths";
 import { hostOs } from "@/platform/remote";
 import { flutterDeviceFor, parseFlutterRun } from "@/workbench/flutterDevices";
 import { NO_TEMPLATE_BREAKPOINTS, type TemplateBreakpoints } from "./breakpoints/languages";
 
-function isAbsolute(p: string) {
-  return p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
-}
-
 function join(base: string, p: string) {
-  if (isAbsolute(p)) return p;
+  if (isAbsolutePath(p)) return p;
   const rel = p.replace(/^\.\//, "");
   return rel === "." || rel === "" ? base : `${base.replace(/\/$/, "")}/${rel}`;
 }
@@ -275,7 +272,7 @@ function delveLaunch(rc: RunConfig, cwd: string, root: string): LaunchConfig {
     const module = join(root, p.module || ".");
     const target = p.target || ".";
     out.program =
-      p.scope === "package" && !target.startsWith(".") && !isAbsolute(target)
+      p.scope === "package" && !target.startsWith(".") && !isAbsolutePath(target)
         ? target
         : join(module, target.split("|")[0]!.trim());
     const test = p.goKind === "test";
@@ -363,7 +360,8 @@ function delveLaunch(rc: RunConfig, cwd: string, root: string): LaunchConfig {
     } else targets.push(a);
   }
   const target = targets[0] ?? ".";
-  out.program = !target.startsWith(".") && !isAbsolute(target) && !target.endsWith(".go") ? target : join(cwd, target);
+  out.program =
+    !target.startsWith(".") && !isAbsolutePath(target) && !target.endsWith(".go") ? target : join(cwd, target);
   out.args = [...testFlags, ...programArgs];
   out.extraJson = JSON.stringify({
     mode: test ? "test" : "debug",
@@ -415,6 +413,8 @@ function nativeLaunch(rc: RunConfig, cwd: string, adapter: string): LaunchConfig
     out.extraJson = JSON.stringify({
       env: Object.entries(rc.env).map(([k, v]) => `${k}=${v}`),
       ...(swiftpm ? { swiftpm } : {}),
+      // The debugger of the CMake profile's toolchain (a MinGW gdb): the backend runs it.
+      ...(rc.params?.debugger ? { __adapterCommand: rc.params.debugger } : {}),
       ...(from && to && from !== to ? { sourceMap: [[from, to]] } : {}),
     });
   } else if (rc.kind === "zig-application" || rc.params?.language === "zig") {
@@ -482,6 +482,19 @@ function flutterAttach(rc: RunConfig, cwd: string, adapter: string): LaunchConfi
 
 const PHP_NAME = /^php(\d+(\.\d+)*)?(\.exe)?$/i;
 
+/** PHP's options whose value is the next argument (`-S 127.0.0.1:8000`, `-t public`). */
+const PHP_VALUE_OPTIONS = new Set(["-S", "-t", "-c", "-d", "-z"]);
+
+/** Where the script is among `php`'s arguments, after its options and their values; -1 without one. */
+function phpScriptIndex(args: string[]): number {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (PHP_VALUE_OPTIONS.has(arg)) i++;
+    else if (!arg.startsWith("-")) return i;
+  }
+  return -1;
+}
+
 /**
  * php-debug runs `runtimeExecutable runtimeArgs program args` and doesn't enable Xdebug: debug mode and
  * the connection back come from `-d` options, to the free port php-debug picks for `port: 0` (another
@@ -495,8 +508,9 @@ function phpDebugLaunch(rc: RunConfig, cwd: string, php: string | null): LaunchC
   let args: string[];
   if (PHP_NAME.test(name)) {
     // `php [options] script args`: the options stay with PHP; the script is a file (`artisan`).
+    // Its own web server (`php -S … -t public`) has none: every request is a session.
     if (name !== rc.command) runtime = resolveCommand(rc.command, cwd);
-    const at = rc.args.findIndex((a) => !a.startsWith("-"));
+    const at = phpScriptIndex(rc.args);
     runtimeArgs.push(...(at < 0 ? rc.args : rc.args.slice(0, at)));
     program = at < 0 ? "" : join(cwd, rc.args[at]!);
     args = at < 0 ? [] : rc.args.slice(at + 1);
@@ -538,6 +552,7 @@ export function launchConfigFor(
   if (adapter === "delve") return delveLaunch(rc, cwd, root);
   if (adapter === "godot") return godotLaunch(rc, cwd);
   if (adapter === "php-debug") return phpDebugLaunch(rc, cwd, php);
+  if (adapter === "netcoredbg" && rc.kind === "dotnet-test") return null;
   if (adapter === "netcoredbg" && rc.kind === "dotnet") {
     if (!rc.params?.targetPath) return null;
     return {

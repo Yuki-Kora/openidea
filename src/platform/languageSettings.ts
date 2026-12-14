@@ -3,7 +3,7 @@
  * shape, defaults and normalisation (mirrors `ide-core::settings`).
  */
 import { useMemo } from "react";
-import type { MarkdownPreviewLayout, MdxExecutionPolicy } from "@/bindings";
+import type { MarkdownPreviewLayout, MarkdownSoftLineBreaks, MdxExecutionPolicy } from "@/bindings";
 import { useProject } from "./project";
 
 export interface GoBuildTags {
@@ -148,11 +148,16 @@ export interface ModuleStructureValid {
   dependencies: ModuleDependencyValid[];
 }
 
+export const FACET_KINDS = ["groovy", "hibernate", "jpa", "javaee", "kotlin", "spring", "web"] as const;
+export type FacetKind = (typeof FACET_KINDS)[number];
+export const WEB_DESCRIPTOR_VERSIONS = ["2.4", "2.5", "3.0", "3.1", "4.0", "5.0", "6.0", "6.1"] as const;
+
 export interface FacetConfigValid {
-  kind: "web" | "spring" | "jpa";
+  kind: FacetKind;
   module: string;
   descriptor: string;
   webRoot: string;
+  descriptorVersion?: string;
 }
 
 export type ArtifactKindValid = "jar" | "war" | "warExploded";
@@ -196,6 +201,10 @@ export interface LanguagesValid {
   flutter: { sdk: string };
   /** `Xcode.app` (or its `Contents/Developer`) the project's Apple tools use; empty = `xcode-select`'s. */
   swift: { xcode: string };
+  /** Android SDK folder (empty = `local.properties` / `ANDROID_HOME` / default) and build variants by Gradle path. */
+  android: { sdk: string; buildVariants: Record<string, string> };
+  /** The running Unity Editor imports saved files. */
+  unity: { refreshOnSave: boolean };
   node: {
     runTarget: string;
     interpreter: string;
@@ -214,6 +223,7 @@ export interface LanguagesValid {
     toolchain: string;
     stdlib: string;
     checkOnSave: boolean;
+    checkOnTheFly: boolean;
     checkCommand: "check" | "clippy";
     rustfmtArgs: string;
   };
@@ -252,6 +262,7 @@ export interface LanguagesValid {
       userSettings: string;
       toolchains: string;
       localRepository: string;
+      autoDiscover: boolean;
       unlinkedProjects: string[];
       linkedProjects: string[];
       daemon: boolean;
@@ -262,6 +273,8 @@ export interface LanguagesValid {
       activeProfiles: string;
       /** Delegate IDE build/run actions to Maven (`javac`) instead of jdtls (ECJ). */
       delegateBuild: boolean;
+      /** Exact Maven goals the IDE may skip in compile phases. */
+      ignoredCompileGoals: string[];
       /** Download dependencies' `-sources.jar` when jdtls imports the project. */
       downloadSources: boolean;
       /** Always update snapshots: `-U` on Maven runs, `java.maven.updateSnapshots` for jdtls. */
@@ -274,6 +287,8 @@ export interface LanguagesValid {
     previewLayout: MarkdownPreviewLayout;
     /** Preview font size in px; `null` follows the editor font size. */
     previewFontSize: number | null;
+    /** How single newlines inside a paragraph are rendered in Markdown previews and notebook Markdown cells. */
+    softLineBreaks: MarkdownSoftLineBreaks;
     /** Whether `.mdx` previews ask before running JSX, run automatically in trusted projects, or stay disabled. */
     mdxExecution: MdxExecutionPolicy;
     /** Run icons on shell code blocks and command lines. */
@@ -305,7 +320,7 @@ export interface ProjectStructureValid {
   modules: Record<string, ModuleStructureValid>;
   /** Project-level libraries. */
   libraries: ProjectLibraryValid[];
-  /** Module framework facets (`web`, `spring`, `jpa`). */
+  /** Module framework facets. */
   facets: FacetConfigValid[];
   /** Packaging artifacts (`jar`, `war`, `warExploded`). */
   artifacts: ArtifactConfigValid[];
@@ -323,7 +338,7 @@ export type FolderListKey =
 export const PYTHON_TEST_RUNNERS = ["auto", "pytest", "unittest"] as const;
 export type PythonTestRunner = (typeof PYTHON_TEST_RUNNERS)[number];
 
-export const PYTHON_PROFILERS = ["auto", "cprofile", "py-spy"] as const;
+export const PYTHON_PROFILERS = ["auto", "cprofile", "py-spy", "yappi"] as const;
 export type PythonProfiler = (typeof PYTHON_PROFILERS)[number];
 
 export const DEFAULT_LANGUAGES: LanguagesValid = {
@@ -344,9 +359,11 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
   zig: { zig: "" },
   flutter: { sdk: "" },
   swift: { xcode: "" },
+  android: { sdk: "", buildVariants: {} },
+  unity: { refreshOnSave: true },
   node: { runTarget: "", interpreter: "", packageManager: "", runtime: "" },
   php: { runTarget: "", interpreter: "", languageLevel: "", includePaths: [], stubs: [], phpstanConfig: "" },
-  rust: { toolchain: "", stdlib: "", checkOnSave: true, checkCommand: "check", rustfmtArgs: "" },
+  rust: { toolchain: "", stdlib: "", checkOnSave: true, checkOnTheFly: false, checkCommand: "check", rustfmtArgs: "" },
   go: {
     goroot: "",
     gopath: "",
@@ -374,6 +391,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
       userSettings: "",
       toolchains: "",
       localRepository: "",
+      autoDiscover: true,
       unlinkedProjects: [],
       linkedProjects: [],
       daemon: false,
@@ -381,6 +399,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
       threads: "",
       activeProfiles: "",
       delegateBuild: false,
+      ignoredCompileGoals: [],
       downloadSources: false,
       updateSnapshots: false,
       runTestsUsing: "ide",
@@ -389,6 +408,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
   markdown: {
     previewLayout: "sideBySide",
     previewFontSize: null,
+    softLineBreaks: "standard",
     mdxExecution: "ask",
     runCommands: true,
     commandDirectory: null,
@@ -421,6 +441,8 @@ const oneOf = <T extends string>(v: unknown, allowed: readonly T[], d: T): T =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : d;
 const markdownPreviewLayout = (v: unknown): MarkdownPreviewLayout =>
   oneOf(v, ["sideBySide", "stacked"], DEFAULT_LANGUAGES.markdown.previewLayout);
+const markdownSoftLineBreaks = (v: unknown): MarkdownSoftLineBreaks =>
+  oneOf(v, ["standard", "break"], DEFAULT_LANGUAGES.markdown.softLineBreaks);
 const mdxExecutionPolicy = (v: unknown): MdxExecutionPolicy =>
   oneOf(v, ["ask", "trusted", "off"], DEFAULT_LANGUAGES.markdown.mdxExecution);
 
@@ -472,8 +494,11 @@ const folders = (v: unknown): string[] =>
     : [];
 
 /** Settings store the content root itself as `.`; roots use `""`. */
-const folderKey = (stored: string) => (stored === "." ? "" : stored);
-const storedFolder = (rel: string) => normalizeFolder(rel) || ".";
+// A folder outside the project (in a linked Maven or Gradle module) is stored by its absolute
+// path; roots compare it, like the backend, without the leading `/`.
+const folderKey = (stored: string) => (stored === "." ? "" : normalizeFolder(stored));
+const storedFolder = (rel: string) =>
+  rel.trim().startsWith("/") ? `/${normalizeFolder(rel)}` : normalizeFolder(rel) || ".";
 
 function validateFormatter(raw: unknown, d = DEFAULT_FORMATTER): ExternalFormatterValid {
   const f = obj(raw);
@@ -504,6 +529,8 @@ export function validateLanguages(raw: unknown): LanguagesValid {
   const zig = obj(l.zig);
   const flutter = obj(l.flutter);
   const swift = obj(l.swift);
+  const android = obj(l.android);
+  const unity = obj(l.unity);
   const node = obj(l.node);
   const php = obj(l.php);
   const rust = obj(l.rust);
@@ -539,6 +566,15 @@ export function validateLanguages(raw: unknown): LanguagesValid {
     zig: { zig: text(zig.zig, d.zig.zig) },
     flutter: { sdk: text(flutter.sdk, d.flutter.sdk) },
     swift: { xcode: text(swift.xcode, d.swift.xcode) },
+    android: {
+      sdk: text(android.sdk, d.android.sdk),
+      buildVariants: Object.fromEntries(
+        Object.entries(obj(android.buildVariants)).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      ),
+    },
+    unity: { refreshOnSave: bool(unity.refreshOnSave, d.unity.refreshOnSave) },
     node: {
       runTarget: text(node.runTarget, ""),
       interpreter: text(node.interpreter, d.node.interpreter),
@@ -557,6 +593,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
       toolchain: text(rust.toolchain, d.rust.toolchain),
       stdlib: text(rust.stdlib, d.rust.stdlib),
       checkOnSave: bool(rust.checkOnSave, d.rust.checkOnSave),
+      checkOnTheFly: bool(rust.checkOnTheFly, d.rust.checkOnTheFly),
       checkCommand: oneOf(rust.checkCommand, ["check", "clippy"] as const, d.rust.checkCommand),
       rustfmtArgs: typeof rust.rustfmtArgs === "string" ? rust.rustfmtArgs : d.rust.rustfmtArgs,
     },
@@ -605,6 +642,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
         userSettings: text(maven.userSettings, d.java.maven.userSettings),
         toolchains: text(maven.toolchains, d.java.maven.toolchains),
         localRepository: text(maven.localRepository, d.java.maven.localRepository),
+        autoDiscover: bool(maven.autoDiscover, d.java.maven.autoDiscover),
         unlinkedProjects: folders(maven.unlinkedProjects),
         linkedProjects: folders(maven.linkedProjects),
         daemon: bool(maven.daemon, d.java.maven.daemon),
@@ -612,6 +650,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
         threads: text(maven.threads, d.java.maven.threads),
         activeProfiles: text(maven.activeProfiles, d.java.maven.activeProfiles),
         delegateBuild: bool(maven.delegateBuild, d.java.maven.delegateBuild),
+        ignoredCompileGoals: strings(maven.ignoredCompileGoals),
         downloadSources: bool(maven.downloadSources, d.java.maven.downloadSources),
         updateSnapshots: bool(maven.updateSnapshots, d.java.maven.updateSnapshots),
         runTestsUsing: oneOf(maven.runTestsUsing, ["ide", "maven"] as const, d.java.maven.runTestsUsing),
@@ -620,6 +659,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
     markdown: {
       previewLayout: markdownPreviewLayout(markdown.previewLayout),
       previewFontSize: previewSize(markdown.previewFontSize),
+      softLineBreaks: markdownSoftLineBreaks(markdown.softLineBreaks),
       mdxExecution: mdxExecutionPolicy(markdown.mdxExecution),
       runCommands: bool(markdown.runCommands, d.markdown.runCommands),
       commandDirectory:
@@ -659,6 +699,10 @@ export function useMarkdownPreviewFontSize(): number {
 
 export function useMarkdownPreviewLayout(): MarkdownPreviewLayout {
   return useProject((s) => markdownPreviewLayout(s.settings?.languages?.markdown?.previewLayout));
+}
+
+export function useMarkdownSoftLineBreaks(): MarkdownSoftLineBreaks {
+  return useProject((s) => markdownSoftLineBreaks(s.settings?.languages?.markdown?.softLineBreaks));
 }
 
 export function useMdxExecutionPolicy(): MdxExecutionPolicy {
@@ -725,13 +769,16 @@ function validateFacetsList(raw: unknown): FacetConfigValid[] {
   const out: FacetConfigValid[] = [];
   for (const item of raw) {
     const f = obj(item);
-    const kind = oneOf(f.kind, ["web", "spring", "jpa"] as const, "web");
+    const kind = oneOf(f.kind, FACET_KINDS, "web");
     const module = normalizeFolder(text(f.module, ".")) || ".";
     out.push({
       kind,
       module,
       descriptor: text(f.descriptor, ""),
       webRoot: text(f.webRoot, ""),
+      ...(typeof f.descriptorVersion === "string" && f.descriptorVersion
+        ? { descriptorVersion: oneOf(f.descriptorVersion, WEB_DESCRIPTOR_VERSIONS, "6.1") }
+        : {}),
     });
   }
   return out;

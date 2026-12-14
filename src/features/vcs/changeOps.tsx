@@ -1,14 +1,16 @@
 /** Local change operations: commit, rollback, add, stash. */
-import { useEffect, useId, useState } from "react";
+import { Fragment, useEffect, useId, useState } from "react";
 import type { CommitApplyKind, CommitSelection, FileStatus, Stash } from "@/bindings";
 import { attachDocument } from "@/editor/api";
 import { executeAction } from "@/platform/actions";
 import { call, commands, IpcError, isTauri } from "@/platform/ipc";
 import { Button, Checkbox, Dialog, Input, Radio, T } from "@/ui";
 import { maybeEditorService, notifications } from "@/workbench/contributions";
+import { upsertTaskSoon } from "@/workbench/tasks";
+import { deleteNotice, deleteToTrash } from "@/workbench/trashDelete";
 import { groupOf, remainingOverrides, renamedFromPath } from "./changes";
 import { runCommitChecks, runCommitModifications, syncCommitEdits } from "./commitChecks";
-import { contributedCheckProblems, currentPlan, selectionOf } from "./commitSelection";
+import { commitTargetsGit, contributedCheckProblems, currentPlan, selectionOf } from "./commitSelection";
 import {
   captureCommitDraft,
   keepMessageAfterCommit,
@@ -22,20 +24,23 @@ import { workflowSettings } from "@/platform/workflowSettings";
 import { useTodoSettings } from "@/platform/todo";
 import { todoFilterSelection } from "@/platform/todoFilterSelection";
 import { notifyFileOperation } from "@/platform/fileOps";
+import { hostTrash } from "@/platform/trash";
 import { useProject } from "@/platform/project";
 import { confirmDialog, openDialog } from "./dialogs";
 import { validateBranchName } from "./branchOps";
 import { useBranches, useBranchInfo } from "./gitMenuDialogs";
 import { RepoPicker } from "./RepoPicker";
-import { baseName, effectiveKind, stripSlash } from "./model";
+import { addFilesTitle, baseName, effectiveKind, stripSlash, vcsNameOf } from "./model";
 import { errorMessage, logConsole, runOp, saveAll } from "./ops";
 import { ensureCommitIdentity } from "./commitIdentity";
 import { startPostCommitChecks, startPostCommitTests } from "./postCommitChecks";
 import { commitTestSelection } from "./commitTests";
 import { commitTodoRules } from "./commitTodo";
+import { confirmLeftOutOfMerge, leftOutOfMerge } from "./mergeCommitLeftOut";
 import { controlLabel, controlOperation } from "./operations";
 import { FileChecklist } from "./shelf";
 import { reloadLog } from "./logStore";
+import { closeCommittedDiffs } from "./committedDiffs";
 import { currentRepo, loadStashes, refreshNow, repoName, repoOf, rootOfKind, useVcs, vcsKindOf } from "./store";
 import styles from "./common.module.css";
 import rollbackStyles from "./RollbackDialog.module.css";
@@ -150,14 +155,19 @@ export async function checkCommitChanges(): Promise<void> {
   await runCommitOperation("check");
 }
 
+let commitTaskSeq = 0;
+
 async function runCommitOperation(
   operation: "commit" | "check",
   onEmpty?: () => void,
   requireSyncChecks = false,
 ): Promise<CommittedRepository[] | undefined> {
   const { amend, amendPreview, operation: active } = useCommit.getState();
-  if (active || (amend && amendPreview?.status === "loading")) return;
+  if (active || (amend && (amendPreview?.status === "loading" || !commitTargetsGit()))) return;
   useCommit.setState({ operation });
+  // The checks, hooks and commit show as one background task in the status bar, as in IDEA.
+  const task = operation === "commit" ? { id: `vcs.commit:${++commitTaskSeq}`, title: tx("Committing…") } : null;
+  if (task) upsertTaskSoon({ ...task, message: null, fraction: null, done: false });
   try {
     return await prepareAndCommit(operation === "check", onEmpty, requireSyncChecks);
   } catch (error) {
@@ -167,6 +177,7 @@ async function runCommitOperation(
     notifications().notify({ group: "vcs", level: "error", title: message });
     return undefined;
   } finally {
+    if (task) upsertTaskSoon({ ...task, message: null, fraction: 1, done: true });
     useCommit.setState({ operation: null });
   }
 }
@@ -222,6 +233,14 @@ async function prepareAndCommit(
       group: "vcs",
       level: "warning",
       title: "Staged repositories changed. Review the commit selection and try again.",
+    });
+    return undefined;
+  }
+  if (amend && plan.repositories.length && !plan.repositories.some((repo) => vcsKindOf(repo) === "git")) {
+    notifications().notify({
+      group: "vcs",
+      level: "warning",
+      title: "The repository for the amend target has changed.",
     });
     return undefined;
   }
@@ -284,12 +303,17 @@ async function prepareAndCommit(
     }
   }
   // Concluding a merge needs no further changes (e.g. every conflict resolved as "yours").
-  const merging = useVcs.getState().branch?.operation === "merge";
-  if (!plan.repositories.length || (!plan.included.length && !amend && !merging)) {
+  if (!plan.repositories.length || (!plan.included.length && !amend && !plan.concludesMerge)) {
     notifications().notify({ group: "vcs", level: "warning", title: "No changes selected for commit" });
     return undefined;
   }
-  const unresolved = plan.included.filter((f) => effectiveKind(f) === "conflicted");
+  // Git refuses to commit with any unresolved conflict in the repository, checked or not.
+  const gitRepos = onlyChecks ? [] : plan.repositories.filter((repo) => vcsKindOf(repo) === "git");
+  const unresolved = useVcs
+    .getState()
+    .status.filter(
+      (f) => effectiveKind(f) === "conflicted" && (plan.included.includes(f) || gitRepos.includes(repoOf(f.path))),
+    );
   if (unresolved.length) {
     notifications().notify({
       group: "vcs",
@@ -298,6 +322,12 @@ async function prepareAndCommit(
       body: unresolved.map((f) => baseName(f.path)).join(", "),
     });
     return undefined;
+  }
+  // Before the checks, which may already modify files.
+  if (!onlyChecks) {
+    const leftOut = await leftOutOfMerge(plan);
+    if (leftOut.length && !(await confirmLeftOutOfMerge(leftOut))) return undefined;
+    if (!current()) return;
   }
   // IDEA: failed checks show in the commit panel; the next Commit ("Commit Anyway") skips them.
   const previous = useCommit.getState().checkResult;
@@ -429,7 +459,8 @@ async function prepareAndCommit(
         const n = plan.included.length;
         const summary = firstLine(message);
         const several = selection.repositories.length;
-        const done = amend
+        // Amended only where Git amended (a working copy's files are committed anew).
+        const done = selection.repositories.some((r) => r.options.amend)
           ? several > 1
             ? n === 1
               ? tx`1 file amended in ${several} repositories`
@@ -449,7 +480,10 @@ async function prepareAndCommit(
     },
   );
   if (testSelection?.enabled && testTargets.length && projectIsOpen()) startPostCommitTests(testTargets, testSelection);
-  if (committed !== undefined) finishCommitDraft(messageDraft, plan.included, clearMessage);
+  if (committed !== undefined) {
+    finishCommitDraft(messageDraft, plan.included, clearMessage);
+    void closeCommittedDiffs(plan.included.map((file) => file.path));
+  }
   // A Git commit moves HEAD, which reloads the Log; another system's working copy has no HEAD to watch.
   if (committed?.some(({ repo }) => vcsKindOf(repo ?? useVcs.getState().root) !== "git"))
     void reloadLog({ preserve: true });
@@ -475,11 +509,12 @@ function finishCommitDraft(
   });
 }
 
-/** Delete… on unversioned files in the Changes view, as in IDEA: they move to the Trash. */
 /** Delete… in the Changes view: moves the files to the Trash (a tracked file then shows as deleted). */
 export async function deleteFiles(paths: readonly string[]) {
   if (!paths.length) return;
   const question = paths.length === 1 ? tx`Delete '${baseName(paths[0]!)}'?` : tx`Delete ${paths.length} items?`;
+  const trash = await hostTrash();
+  const permanently = trash === "none";
   const ok = await confirmDialog({
     title: "Delete",
     okLabel: "Delete",
@@ -487,18 +522,27 @@ export async function deleteFiles(paths: readonly string[]) {
     message: (
       <>
         {question}
-        <br />
-        <T>Items are moved to the Trash.</T>
+        {deleteNotice(trash).map((line) => (
+          <Fragment key={line}>
+            <br />
+            {line}
+          </Fragment>
+        ))}
       </>
     ),
   });
   if (!ok) return;
   await runOp("Delete", async () => {
-    for (const path of paths) {
-      // oxlint-disable-next-line no-await-in-loop -- deletes and their notifications are issued per path so the UI reports them in selection order
-      await call(commands.fsDelete(path));
-      notifyFileOperation({ kind: "deleted", paths: [path] });
-    }
+    const { failed } = await deleteToTrash(
+      paths,
+      async (path, permanent) => {
+        await call(commands.fsDelete(path, permanent));
+        notifyFileOperation({ kind: "deleted", paths: [path] });
+      },
+      permanently,
+    );
+    if (failed.length)
+      throw new Error(failed.map(({ path, error }) => `${baseName(path)}: ${errorMessage(error)}`).join("\n"));
   });
 }
 
@@ -538,7 +582,9 @@ export function rollbackPlan(
     const from = f.staged === "renamed" ? renamedFromPath(f) : null;
     if (f.staged) unstage.push(path, ...(from ? [from] : []));
     if (from) discard.push(path, from);
-    else if (f.staged !== "added" || deleteAdded) discard.push(path);
+    else if (effectiveKind(f) !== "added" || deleteAdded) discard.push(path);
+    // Added with no index to take it out of (a Subversion working copy's file): unscheduled, kept.
+    else if (!f.staged) unstage.push(path);
   }
   return { unstage, discard };
 }
@@ -745,7 +791,7 @@ export function addToVcsTargets(paths: readonly string[], status: readonly FileS
   return [...out];
 }
 
-/** Stages unversioned files (`git add`). */
+/** Puts unversioned files under version control (`git add`, `svn add`). */
 export async function addToVcs(paths: readonly string[]) {
   const targets = addToVcsTargets(paths, useVcs.getState().status);
   if (!targets.length) {
@@ -767,7 +813,8 @@ export async function addToVcs(paths: readonly string[]) {
   // A locked index in one repository must not skip the remaining repositories.
   for (const [repo, files] of byRepo) {
     if (useProject.getState().project !== project) return;
-    const action = files.length === 1 ? tx("Add 1 file to Git") : tx`Add ${files.length} files to Git`;
+    const { roots, kinds } = useVcs.getState();
+    const action = addFilesTitle(files.length, vcsNameOf(files, roots, kinds));
     const title = repo && byRepo.size > 1 ? `${repoName(repo)}: ${action}` : action;
     // oxlint-disable-next-line no-await-in-loop -- staging runs per repository with a project-change check so a locked index in one does not skip the others
     await runOp(title, () => call(commands.vcsStage(files)), { refresh: false });

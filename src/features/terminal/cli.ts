@@ -38,8 +38,10 @@ export interface CliData {
   cwd?: string;
   /** Live backend PTY id in a persistent remote session. */
   terminalId?: number;
+  desktopPty?: boolean;
   /** Default tab name beneath `customName`, preserved when moving back to Terminal. */
   baseName?: string;
+  generatedName?: boolean;
   /** User rename preserved when moving back to Terminal. */
   customName?: string;
   /** Predefined shell path preserved when moving back to Terminal. */
@@ -58,7 +60,9 @@ export function cliData(input: EditorInput): CliData | null {
     command: typeof d.command === "string" ? d.command.trim() : "",
     ...(typeof d.cwd === "string" && d.cwd ? { cwd: d.cwd } : {}),
     ...(terminalId !== undefined ? { terminalId } : {}),
+    ...(d.desktopPty === true ? { desktopPty: true } : {}),
     ...(typeof d.baseName === "string" && d.baseName.trim() ? { baseName: d.baseName.trim() } : {}),
+    ...(typeof d.generatedName === "boolean" ? { generatedName: d.generatedName } : {}),
     ...(typeof d.customName === "string" && d.customName.trim() ? { customName: d.customName.trim() } : {}),
     ...(typeof d.shell === "string" && d.shell ? { shell: d.shell } : {}),
   };
@@ -121,12 +125,13 @@ export async function moveTerminalToEditor(id?: string, target?: EditorDropTarge
   if (!session) return;
   const tid = session.persistedTerminalId ?? session.state.terminalId ?? undefined;
   const input = cliInput(name, "", session.state.cwd ?? undefined, tid);
-  if (tab.customName || tab.shell) {
-    Object.assign(input.data as CliData, {
-      ...(tab.customName ? { baseName: tab.name, customName: tab.customName } : {}),
-      ...(tab.shell ? { shell: tab.shell } : {}),
-    });
-  }
+  Object.assign(input.data as CliData, {
+    ...(session.desktopPty ? { desktopPty: true } : {}),
+    baseName: tab.name,
+    generatedName: tab.generatedName,
+    ...(tab.customName ? { customName: tab.customName } : {}),
+    ...(tab.shell ? { shell: tab.shell } : {}),
+  });
   rt.adoptCli(input.key, session);
   trackCliTerminalId(input);
   if (rt.useTerminals.getState().tabs.length === 0) toolWindowService().hide("terminal");
@@ -226,6 +231,7 @@ export async function moveEditorToTerminal(keyOrInput?: string | EditorInput, ta
     session,
     {
       name: data.baseName ?? data.name,
+      ...(data.generatedName !== undefined ? { generatedName: data.generatedName } : {}),
       customName: data.customName ?? null,
       shell: data.shell ?? null,
     },
@@ -241,6 +247,7 @@ export async function startTab(input: EditorInput) {
   const root = useProject.getState().project?.root;
   if (!data || !root) return;
   const rt = await loadTerminalRuntime();
+  delete (input.data as CliData).desktopPty;
   rt.startCli(input.key, data.cwd ?? root, data.command, root);
   trackCliTerminalId(input);
 }
@@ -252,7 +259,7 @@ export async function reattachCliTab(input: EditorInput) {
   const root = useProject.getState().project?.root;
   if (!data?.terminalId || !root) return;
   const rt = await loadTerminalRuntime();
-  const ok = await rt.reattachCli(input.key, data.terminalId, data.cwd ?? root, root);
+  const ok = await rt.reattachCli(input.key, data.terminalId, data.cwd ?? root, root, data.desktopPty);
   if (!ok && input.data && typeof input.data === "object") {
     delete (input.data as CliData).terminalId;
   }

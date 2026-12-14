@@ -130,14 +130,18 @@ const UNTRANSLATED = new Set<string>([
   "GOTOOLCHAIN",
   "GOWORK",
   "go1.22",
+  "_test.go",
   "integration debug",
   "loopvar,rangefunc",
   // SSH and run-target placeholders
   "SSH",
   "WSL",
   "example.com",
+  // The WebDAV settings username placeholder.
+  "user@example.com",
   "java",
   "node",
+  "php",
   "python3",
   // Command Rules pattern placeholders
   "cargo test",
@@ -282,6 +286,7 @@ const UNTRANSLATED = new Set<string>([
   "git pull --rebase",
   "go env GOPATH",
   "java.lang.IllegalStateException, com.example.Outer$Failure",
+  "System.IO.IOException",
   "kebab-case",
   "KEY=value; OTHER=value",
   "main.py",
@@ -330,6 +335,7 @@ const COMPLETE_LOCALES = new Set(["zh"]);
 const TEMPLATES_AS_WRITTEN = new Set<string>([
   "{name} (#[cfg(test)])", // Rust attribute after a module name
   "HEAD ({renamedFrom})", // Git revision and a path
+  "var({m}) = {fill}", // a CSS custom property and the color it resolves to
 ]);
 
 /**

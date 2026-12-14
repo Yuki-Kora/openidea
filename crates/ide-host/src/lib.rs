@@ -4,11 +4,15 @@
 //! runs one on a remote machine and serves it over JSON-RPC ([`rpc`]).
 
 pub mod agent_secrets;
+pub mod android_env;
 pub mod automations;
 pub mod catalogue;
+pub mod clients;
+pub(crate) mod clone;
 #[cfg(unix)]
 pub mod daemon;
 pub mod data_dirs;
+pub mod devcontainer;
 pub mod diagnostics_store;
 mod direnv;
 pub mod environment;
@@ -18,25 +22,35 @@ mod java_runtime;
 mod kotlin_bridge;
 pub mod mcp;
 pub mod menu;
+mod metals;
 pub mod notebook;
 pub mod ops;
+#[cfg(unix)]
+pub mod phones;
 mod phpstan;
 pub mod plugins;
 mod project;
 mod proxy;
+mod python_move;
+mod python_signature;
 pub mod relay;
 mod requests;
 pub mod rpc;
+pub mod settings_webdav;
 pub mod shell_env;
+pub(crate) mod singleflight;
 pub mod svn;
+pub mod swarm_machines;
 mod swiftlint;
 pub mod trust;
 mod ts_code_style;
 mod tsc_watch;
+mod views;
 pub mod web_server;
 mod xcode_env;
 
-pub use project::{Project, history_retention};
+pub use project::{OpenedProject, Project, history_retention};
+pub use views::ProjectViews;
 
 use ide_core::{CancellationToken, IdeError, IdeResult, RequestId, SharedSink};
 use ide_language::{LanguageRegistry, Syntax};
@@ -91,6 +105,7 @@ impl HostConfig {
 }
 
 pub struct Host {
+    pub(crate) local_desktop: bool,
     local_database_tunnels: bool,
     /// Finders of non-Git working copies ([`Host::with_vcs_provider`]); Git is built in.
     pub(crate) vcs_providers: Vec<Arc<dyn ide_vcs::BackendProvider>>,
@@ -106,6 +121,8 @@ pub struct Host {
     pub mcp_requests: mcp::Requests,
     /// Commands agents run in the Run tool window (`run_command`).
     pub mcp_agent_runs: mcp::AgentRuns,
+    /// Dev containers a window is attached to; the MCP tools leave them alone.
+    pub dev_containers_attached: Arc<devcontainer::AttachedContainers>,
     /// Projects the MCP server serves without a window.
     pub mcp_background: mcp::BackgroundProjects,
     /// Host-owned scheduled agent automations and in-session follow-up timers.
@@ -137,6 +154,7 @@ pub struct Host {
     pub(crate) rebase_editors: Arc<ops::vcs::RebaseEditors>,
     /// The IDE's Java build: resident javac processes shared by every window's launches.
     pub(crate) java_build: Arc<ide_build::jbuild::JavaBuildService>,
+    pub(crate) java_build_coordinator: Arc<ide_lsp::JavaBuildCoordinator>,
     pub(crate) metrics_sampler: Mutex<ops::host_metrics::HostMetricsSampler>,
     /// SSH connections of Settings › SSH Configurations.
     pub ssh: Arc<ide_ssh::SshManager>,
@@ -151,6 +169,10 @@ pub struct Host {
     pub web: ide_web::WebServer,
     /// The HTTP proxy's saved password (see `proxy.rs`).
     proxy_password: ide_ssh::secrets::SecretFile,
+    /// Settings Sync's WebDAV password (see `ops::settings_sync`).
+    settings_sync_password: ide_ssh::secrets::SecretFile,
+    /// The WebDAV password when it could not be saved (no credential store).
+    settings_sync_session_password: Mutex<Option<String>>,
     /// Tokens of the Jupyter servers notebooks run on, by server base URL.
     jupyter_tokens: ide_ssh::secrets::SecretFile,
     /// The proxy password when it could not be saved (no credential store).
@@ -158,12 +180,17 @@ pub struct Host {
     /// Values of agents' and MCP servers' environment variables and headers (see `agent_secrets.rs`).
     pub agent_secrets: Arc<agent_secrets::AgentSecrets>,
     pub(crate) sink_for: SinkFactory,
+    /// A window's own sink, without the diagnostics recording [`Self::sink_for`] adds: a project
+    /// records once for all its windows ([`ProjectViews`]).
+    window_sink_for: Arc<dyn Fn(&str) -> SharedSink + Send + Sync>,
     owner: fn(&str) -> &str,
     pub runtime: tokio::runtime::Handle,
-    /// One project per window, keyed by window label.
+    /// The project of each window, keyed by window label. Windows that opened the same folder
+    /// share one project ([`Project::views`]).
     projects: RwLock<HashMap<String, Arc<Project>>>,
     pub(crate) external_logs: RwLock<HashMap<String, Vec<Arc<ide_vcs::Repo>>>>,
-    requests: requests::Requests,
+    pub(crate) requests: Arc<requests::Requests>,
+    pub(crate) clone_tasks: Arc<clone::CloneTasks>,
     project_requests: RwLock<HashMap<String, Vec<RequestId>>>,
     /// Shutdowns of projects closed with [`Host::close_project_detached`].
     closing: parking_lot::Mutex<Vec<DetachedClose>>,
@@ -190,6 +217,17 @@ struct ShutdownWork {
     retired: Option<Arc<Project>>,
 }
 
+/// `projects` without the repeats of a project shown in several windows.
+pub(crate) fn unique(projects: impl Iterator<Item = Arc<Project>>) -> Vec<Arc<Project>> {
+    let mut out: Vec<Arc<Project>> = Vec::new();
+    for project in projects {
+        if !out.iter().any(|p| Arc::ptr_eq(p, &project)) {
+            out.push(project);
+        }
+    }
+    out
+}
+
 fn roots_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
@@ -198,6 +236,16 @@ fn roots_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
 const EXIT_SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Host {
+    const RETAINED_PREFIX: &str = "phone-held-";
+
+    pub fn is_retained(key: &str) -> bool {
+        key.starts_with(Self::RETAINED_PREFIX)
+    }
+
+    fn is_project_window(key: &str) -> bool {
+        !Self::is_retained(key) && !mcp::BackgroundProjects::is_key(key)
+    }
+
     /// Windows whose current project has this root. A project served without a window
     /// has none.
     pub(crate) fn windows_for_root(&self, root: &std::path::Path) -> Vec<String> {
@@ -205,11 +253,17 @@ impl Host {
             .projects
             .read()
             .iter()
-            .filter(|(w, p)| p.root == root && !mcp::BackgroundProjects::is_key(w))
+            .filter(|(w, p)| p.root == root && Self::is_project_window(w))
             .map(|(w, _)| w.clone())
             .collect();
         windows.sort();
         windows
+    }
+
+    /// Enables tools that control services on the local desktop.
+    pub fn with_local_desktop(mut self) -> Self {
+        self.local_desktop = true;
+        self
     }
 
     /// Enables user-approved database helper processes on the local desktop.
@@ -233,6 +287,17 @@ impl Host {
         self
     }
 
+    /// Sets the global event sink used for app-wide background task updates.
+    pub fn with_global_sink(self, sink: SharedSink) -> Self {
+        self.clone_tasks.set_sink(sink);
+        self
+    }
+
+    /// Snapshot of currently running host-level background tasks (clone / checkout).
+    pub fn active_tasks(&self) -> Vec<clone::ActiveTask> {
+        self.clone_tasks.active_tasks()
+    }
+
     /// User home directory used by agent memory discovery.
     pub fn home_dir(&self) -> Option<PathBuf> {
         self.home_dir.clone()
@@ -252,7 +317,11 @@ impl Host {
         } = config;
         // Every sink the host hands out records diagnostics into the shared store first.
         let diagnostics: Arc<diagnostics_store::DiagnosticsStore> = Arc::default();
-        let sink_for: SinkFactory = diagnostics_store::recording_sink_factory(diagnostics.clone(), sink_for);
+        let window_sink_for: Arc<dyn Fn(&str) -> SharedSink + Send + Sync> = Arc::from(sink_for);
+        let sink_for: SinkFactory = diagnostics_store::recording_sink_factory(diagnostics.clone(), {
+            let window_sink_for = window_sink_for.clone();
+            Box::new(move |window| window_sink_for(window))
+        });
         let global_settings = SettingsStore::load(&config_dir, None);
         let ssh = Arc::new(ide_ssh::SshManager::new(data_dir.join("ssh-passwords.json")));
         let migration = ssh.clone();
@@ -260,8 +329,10 @@ impl Host {
         ssh.set_configs(global_settings.effective().ssh.configs);
         let boot_override = if cfg!(test) { Some(data_dir.join("boot-services-test")) } else { None };
         let automations = automations::AutomationService::new(&data_dir, boot_override);
+        let global_sink = (sink_for)("main");
         let host = Self {
             plugin_host: RwLock::default(),
+            local_desktop: false,
             local_database_tunnels: false,
             vcs_providers: Vec::new(),
             subversion: None,
@@ -271,6 +342,7 @@ impl Host {
             mcp_reports: Default::default(),
             mcp_requests: Default::default(),
             mcp_agent_runs: Default::default(),
+            dev_containers_attached: Default::default(),
             mcp_background: Default::default(),
             automations,
             agent_catalogs: Arc::default(),
@@ -278,6 +350,8 @@ impl Host {
             mcp_approvals: Arc::new(trust::McpServerApprovals::load(&data_dir)),
             plugin_approvals: Arc::new(trust::PluginCapabilityApprovals::load(&data_dir)),
             proxy_password: ide_ssh::secrets::SecretFile::new(data_dir.join("proxy-password.json")),
+            settings_sync_password: ide_ssh::secrets::SecretFile::new(data_dir.join("settings-sync-password.json")),
+            settings_sync_session_password: Mutex::default(),
             jupyter_tokens: ide_ssh::secrets::SecretFile::new(data_dir.join("jupyter-tokens.json")),
             proxy_session_password: Mutex::default(),
             agent_secrets: Arc::new(agent_secrets::AgentSecrets::new(&data_dir)),
@@ -294,12 +368,19 @@ impl Host {
             // Sessions, runs and terminals report to the window that started them (`window_sink`).
             terminals: TerminalManager::new(),
             processes: ProcessManager::new(),
-            debugger: ide_dap::DebugManager::new(languages.clone()),
+            debugger: {
+                // Downloaded .NET symbols and Source Link files; ILSpy for assemblies without.
+                ide_dap::set_cache_root(local_data_dir.join("cache"));
+                let data = local_data_dir.clone();
+                ide_dap::set_decompiler(Box::new(move || ops::assembly::find_ilspycmd(&data)));
+                ide_dap::DebugManager::new(languages.clone())
+            },
             heap: Arc::new(ide_heap::HeapRegistry::new(ide_heap::snapshots_root(&local_data_dir))),
             heap_windows: Mutex::default(),
             heap_requests: Default::default(),
             rebase_editors: Default::default(),
             java_build: Default::default(),
+            java_build_coordinator: Arc::default(),
             metrics_sampler: Default::default(),
             languages,
             syntax,
@@ -308,11 +389,13 @@ impl Host {
             local_data_dir,
             home_dir: dirs::home_dir(),
             sink_for,
+            window_sink_for,
             owner,
             runtime,
             projects: RwLock::default(),
             external_logs: RwLock::default(),
-            requests: Default::default(),
+            requests: Arc::default(),
+            clone_tasks: Arc::new(clone::CloneTasks::new(global_sink)),
             project_requests: RwLock::default(),
             closing: Default::default(),
             agent_shutdown_reason: parking_lot::Mutex::new(ide_agent::AgentShutdownReason::Quit),
@@ -322,8 +405,11 @@ impl Host {
         host.apply_added_jdks();
         host.apply_git_executable();
         // Before any project starts jdtls; the deleting itself can take a while.
-        let unused =
-            ide_sdk::jdtls_workspaces::take_unused(&host.local_data_dir, ide_sdk::jdtls_workspaces::UNUSED_FOR);
+        let unused = ide_sdk::jdtls_workspaces::take_unused(
+            &host.local_data_dir,
+            ide_sdk::jdtls_workspaces::UNUSED_FOR,
+            ide_sdk::jdtls_workspaces::MAX_KEPT,
+        );
         if !unused.is_empty() {
             std::thread::spawn(move || ide_sdk::jdtls_workspaces::remove(unused));
         }
@@ -360,9 +446,48 @@ impl Host {
         self.plugin_host.read().upgrade()
     }
 
-    /// Every open project (all windows).
+    /// Every open project (all windows), once each.
     pub fn projects(&self) -> Vec<Arc<Project>> {
-        self.projects.read().values().cloned().collect()
+        unique(self.projects.read().values().cloned())
+    }
+
+    /// The windows that have a project open.
+    pub fn windows(&self) -> Vec<String> {
+        self.projects.read().keys().cloned().collect()
+    }
+
+    /// Keep the existing project alive without forwarding events to an inactive view.
+    /// Like a window, the holder is released with `close_project_detached`.
+    pub fn retain_project(&self, project: &Arc<Project>) -> String {
+        let holder = format!("{}{}", Self::RETAINED_PREFIX, project.views.key());
+        let mut projects = self.projects.write();
+        if !projects.contains_key(&holder) && project.views.attach(&holder, Arc::new(ide_core::NullSink)) {
+            projects.insert(holder.clone(), project.clone());
+        }
+        holder
+    }
+
+    /// A disconnected phone can leave dirty documents behind without an editor to save them.
+    /// Keep the view alive if autosave fails or would overwrite a change on disk.
+    pub async fn close_retained_project(&self, holder: &str) -> IdeResult<()> {
+        if !Self::is_retained(holder) {
+            return Err(IdeError::invalid("expected a retained project"));
+        }
+        let Ok(project) = self.project(holder) else { return Ok(()) };
+        self.blocking(move || {
+            for doc in project.documents.open_documents() {
+                if project.documents.is_dirty(doc)? {
+                    project.documents.autosave(doc)?;
+                }
+            }
+            if project.documents.has_unsaved_changes() {
+                return Err(IdeError::unavailable(format!("{} has unsaved changes", project.root.display())));
+            }
+            Ok(())
+        })
+        .await?;
+        self.close_project_detached(holder);
+        Ok(())
     }
 
     /// The project of `window` (or of the window owning it).
@@ -393,6 +518,15 @@ impl Host {
         (self.owner)(window)
     }
 
+    /// What `window`'s terminals are filed under: its project, which its other windows list
+    /// too, or the window itself without one.
+    pub fn terminal_key(&self, window: &str) -> String {
+        match self.project(window) {
+            Ok(p) => p.views.key().to_owned(),
+            Err(_) => self.owner_window(window).to_owned(),
+        }
+    }
+
     /// Event sink for things `window` starts (debug sessions, runs, terminals): its
     /// project's window-scoped sink, or a sink for that window when no project is open.
     pub fn window_sink(&self, window: &str) -> SharedSink {
@@ -413,7 +547,7 @@ impl Host {
     /// waiting for the event loop (IPC responses, window queries). Use
     /// [`Self::close_project_detached`] there.
     pub fn close_project(&self, window: &str) {
-        if let Some(shutdown) = self.begin_close(window, ide_agent::AgentShutdownReason::WindowClose) {
+        if let Some(shutdown) = self.begin_close(window, ide_agent::AgentShutdownReason::WindowClose, None) {
             self.wait_blocking(shutdown.handle);
         }
     }
@@ -427,7 +561,20 @@ impl Host {
 
     /// Like [`Self::close_project_detached`], recording `reason` on any interrupted agent turn.
     pub fn close_project_detached_with(&self, window: &str, reason: ide_agent::AgentShutdownReason) {
-        if let Some(shutdown) = self.begin_close(window, reason) {
+        self.close_project_in_background(window, reason, None);
+    }
+
+    fn close_project_for_switch(&self, window: &str, carried: &mut project::UntitledBuffers) {
+        self.close_project_in_background(window, ide_agent::AgentShutdownReason::WindowClose, Some(carried));
+    }
+
+    fn close_project_in_background(
+        &self,
+        window: &str,
+        reason: ide_agent::AgentShutdownReason,
+        carried: Option<&mut project::UntitledBuffers>,
+    ) {
+        if let Some(shutdown) = self.begin_close(window, reason, carried) {
             let mut closing = self.closing.lock();
             closing.retain(|entry| !entry.handle.is_finished());
             closing.push(shutdown);
@@ -437,7 +584,12 @@ impl Host {
     /// Detaches the project from `window` synchronously so the caller (including the UI
     /// event-loop thread) never blocks on disk I/O or process shutdown, and returns the
     /// background handle that stops its workers, agents, terminals and processes.
-    fn begin_close(&self, window: &str, agent_reason: ide_agent::AgentShutdownReason) -> Option<DetachedClose> {
+    fn begin_close(
+        &self,
+        window: &str,
+        agent_reason: ide_agent::AgentShutdownReason,
+        carried: Option<&mut project::UntitledBuffers>,
+    ) -> Option<DetachedClose> {
         self.mcp_reports.forget_window(window);
         self.mcp_requests.forget_window(window);
         self.mcp_agent_runs.forget_window(window);
@@ -456,6 +608,15 @@ impl Host {
         // After the cancels: a capture or open still running then discards what it registers.
         ops::heap::close_window_snapshots(self, window);
         let project = project?;
+        if project.views.detach(window) {
+            self.leave_project(window, &project);
+            return None;
+        }
+        // Only the last view carries drafts out of this registry. Determine that
+        // at detach, so simultaneous departures cannot both skip the transfer.
+        if let Some(carried) = carried {
+            *carried = project.documents.untitled_buffers();
+        }
         project.closed.cancel();
         if let Some(plugins) = self.plugin_host() {
             if self.windows_for_root(&project.root).is_empty() {
@@ -486,6 +647,7 @@ impl Host {
             self.environment.project_closed();
             if self.windows_for_root(&project.root).is_empty() {
                 self.environment.direnv_closed(&project.root);
+                crate::android_env::project_closed(&project);
                 crate::github_auth::clear_project_env(&project);
             }
         }
@@ -502,7 +664,6 @@ impl Host {
             watch.stop();
         }
         project.documents.clear_workspace_edit_history();
-        project.agents.detach_sinks();
         project.flutter.stop();
         project.devtools.stop();
         project.widget_preview.stop();
@@ -510,13 +671,17 @@ impl Host {
         // Detach runs and terminals synchronously so a new project opened in the same window
         // never collides with them, then terminate them and shut down agents on the background thread.
         let processes = self.processes.detach_project_kills(&project.root);
-        let terminals = self.terminals.detach_key(self.owner_window(window));
+        let mut terminals = self.terminals.detach_key(project.views.key());
+        terminals.extend(self.terminals.detach_key(self.owner_window(window)));
         let root = (!project.light).then(|| project.root.clone());
         let shutdown_agents = if !project.light
             && self.automations.retain_on_window_close(self, &project.root, &project.agents, agent_reason)
         {
+            // Keep internal automation watchers/peer bridges subscribed while dropping UI sinks.
+            project.agents.detach_ui_sinks();
             Vec::new()
         } else {
+            project.agents.detach_sinks();
             vec![project.agents.clone()]
         };
         let handle = self.spawn_project_shutdown(ShutdownWork {
@@ -532,6 +697,37 @@ impl Host {
             retired: Some(project),
         });
         Some(DetachedClose { root, handle })
+    }
+
+    /// `window` stops showing `project`, which stays open in its other windows: what the window
+    /// watched stops reaching it, what it started keeps running.
+    fn leave_project(&self, window: &str, project: &Project) {
+        if let Some(plugins) = self.plugin_host() {
+            plugins.forget_client(window);
+        }
+        if let Some(plugins) = plugins::editor_plugin_host() {
+            plugins.invalidate_client_navigation(&project.root, Some(window), None);
+            plugins.set_active_file(window, None, None);
+        }
+        self.terminals.drop_viewer(window);
+        // A disappearing window may not have closed its individual notebook tabs.
+        let (notebooks, views, leaving) = (project.notebooks.clone(), project.views.clone(), window.to_owned());
+        self.runtime.spawn(async move {
+            notebooks.close_window(&leaving, &views).await;
+        });
+        // What the window started for itself (a plugin's PTYs) ends with its view.
+        let own = self.terminals.detach_key(window);
+        if !own.is_empty() {
+            std::thread::spawn(move || own.terminate());
+        }
+        // Its agent views (`ops::agent::subscriber_key`).
+        for subscriber in project.agents.subscribers() {
+            if subscriber == window || subscriber.strip_prefix(window).is_some_and(|rest| rest.starts_with('/')) {
+                self.automations.unsubscribe_window_extras(&subscriber);
+                project.agents.unsubscribe(&subscriber);
+            }
+        }
+        tracing::info!(window, root = %project.root.display(), "window left a project open elsewhere");
     }
 
     /// Project/window destruction must finish owned kernel and agent cleanup, not enqueue
@@ -564,7 +760,13 @@ impl Host {
             // Dropping the project stops its file watcher and index worker, which first finish the
             // batch they are applying (many file events while a build writes its output), so it
             // isn't done on the closing caller's thread (the UI thread for a window close).
-            let retired = work.retired.map(|project| std::thread::spawn(move || drop(project)));
+            let retired = work.retired.map(|project| {
+                std::thread::spawn(move || {
+                    #[cfg(windows)]
+                    project.stop_language_server_watches();
+                    drop(project);
+                })
+            });
             runtime.block_on(async move {
                 for bridge in work.bridges {
                     bridge.shutdown().await;
@@ -691,6 +893,7 @@ impl Host {
     pub fn stop_processes_on_exit(&self) {
         self.processes.kill_all();
         self.terminals.kill_all();
+        self.java_build.servers.shutdown();
         for project in self.projects() {
             project.flutter.kill();
             project.devtools.kill();
@@ -705,22 +908,28 @@ impl Host {
         }
     }
 
-    /// Cleans up per-connection client state when a remote window disconnects from a
-    /// persistent daemon, leaving the project, index, language servers, terminals,
-    /// runs and agent sessions running.
-    pub fn client_disconnected(&self) {
-        let windows: Vec<String> = self.projects.read().keys().cloned().collect();
+    /// Clients of a persistent server left: `gone` names their windows, `connected` the windows
+    /// of clients still connected, and `last` says no client is left. Their windows stay open
+    /// for them to come back to; what they were shown is dropped, and a project no connected
+    /// client shows releases its clean documents (unsaved edits stay).
+    pub fn clients_left(&self, gone: &dyn Fn(&str) -> bool, connected: &dyn Fn(&str) -> bool, last: bool) {
+        let windows: Vec<String> = self.projects.read().keys().filter(|w| gone(w)).cloned().collect();
         for window in &windows {
             self.mcp_reports.forget_window(window);
             self.mcp_requests.forget_window(window);
             for request in self.project_requests.write().remove(self.owner_window(window)).unwrap_or_default() {
                 self.cancel_request(request);
             }
+            self.terminals.drop_viewer(window);
         }
-        self.terminals.detach_output();
-        self.processes.detach_output();
+        if last {
+            self.terminals.detach_output();
+            self.processes.detach_output();
+        }
         for project in self.projects() {
-            project.documents.release_client_refs();
+            if !project.views.windows().iter().any(|w| connected(w)) {
+                project.documents.release_client_refs();
+            }
         }
     }
 
@@ -732,7 +941,8 @@ impl Host {
         ops::heap::shutdown(self).await;
         self.environment.shutdown();
         self.terminals.kill_all();
-        let projects: Vec<_> = self.projects.write().drain().map(|(_, p)| p).collect();
+        self.java_build.servers.shutdown();
+        let projects = unique(self.projects.write().drain().map(|(_, p)| p));
         for project in &projects {
             project.closed.cancel();
             project.files_events_active.store(false, std::sync::atomic::Ordering::Release);
@@ -798,6 +1008,11 @@ impl Host {
     /// is fetched from public package registries the user's tools weren't pointed at.
     pub fn configured_registries_only(&self) -> bool {
         self.global_settings.effective().tool_downloads.configured_registries_only
+    }
+
+    /// Tools › Download sources.
+    pub fn tool_downloads(&self) -> ide_core::settings::ToolDownloadSettings {
+        self.global_settings.effective().tool_downloads.clone()
     }
 
     pub fn begin_project_request(&self, window: &str, id: RequestId) -> CancellationToken {
@@ -895,6 +1110,63 @@ mod tests {
         assert!(project.upgrade().is_none(), "the closed project is dropped");
         host.open_project("main", &root).unwrap();
         host.close_project("main");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_is_shared_while_another_window_shows_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let host = Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) });
+        host.open_project("main", &root).unwrap();
+        assert!(!ops::project::project_shared(&host, "main"));
+        host.open_project("mobile-a-main", &root).unwrap();
+        assert!(ops::project::project_shared(&host, "main"));
+        assert!(ops::project::project_shared(&host, "mobile-a-main"));
+        host.close_project("mobile-a-main");
+        assert!(!ops::project::project_shared(&host, "main"));
+        host.close_project("main");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_project_survives_switch_and_disconnect_until_explicit_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let host = Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) });
+        let phone = "mobile-a-main";
+        let first = host.open_project(phone, &a).unwrap();
+        let held_a = host.retain_project(&first);
+        assert!(ops::project::project_shared(&host, phone));
+        let second = host.open_project(phone, &b).unwrap();
+        let held_b = host.retain_project(&second);
+        assert!(Arc::ptr_eq(&host.open_project(phone, &a).unwrap(), &first));
+        assert_eq!(host.retain_project(&first), held_a);
+        host.close_project(phone);
+        assert_eq!(first.views.windows(), [held_a.as_str()]);
+        assert_eq!(host.projects().len(), 2);
+        let file = a.join("notes.txt");
+        std::fs::write(&file, "initial").unwrap();
+        let doc = first.documents.open(&file).unwrap().id;
+        first.documents.replace_all(doc, "from phone").unwrap();
+        host.close_retained_project(&held_a).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "from phone");
+        assert!(first.closed.is_cancelled());
+        assert!(!second.closed.is_cancelled());
+        assert_eq!(host.retain_project(&first), held_a);
+        assert!(host.project(&held_a).is_err());
+        let file = b.join("notes.txt");
+        std::fs::write(&file, "initial").unwrap();
+        let doc = second.documents.open(&file).unwrap().id;
+        second.documents.replace_all(doc, "from phone").unwrap();
+        std::fs::write(&file, "external edit").unwrap();
+        assert!(host.close_retained_project(&held_b).await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "external edit");
+        assert!(host.project(&held_b).unwrap().documents.is_dirty(doc).unwrap());
+        host.close_project(&held_b);
     }
 
     async fn minimal_debug_adapter<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(

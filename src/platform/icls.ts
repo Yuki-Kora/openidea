@@ -7,8 +7,9 @@ import {
   listSchemes,
   resolvedAttribute,
   resolvedSchemeTokens,
+  SCHEMES,
+  schemeKind,
 } from "./colorScheme";
-import { isBuiltinTheme, themeKind } from "./themes";
 import type { CustomColorScheme, CustomColorSchemes, TextAttributesOverride } from "./editorSettings";
 import { iclsColor } from "./iclsColor";
 import { DARCULA_ATTRIBUTES } from "./iclsDarcula";
@@ -24,7 +25,7 @@ const ATTRIBUTE_NAMES: Record<string, string> = {
   DEFAULT_GLOBAL_VARIABLE: "globalVariable",
   DEFAULT_CONSTANT: "constant",
   DEFAULT_INSTANCE_FIELD: "field",
-  DEFAULT_STATIC_FIELD: "constant",
+  DEFAULT_STATIC_FIELD: "staticField",
   DEFAULT_FUNCTION_DECLARATION: "functionDeclaration",
   DEFAULT_FUNCTION_CALL: "functionCall",
   DEFAULT_PREDEFINED_SYMBOL: "predefined",
@@ -138,6 +139,13 @@ Object.assign(ATTRIBUTE_NAMES, {
   KDOC_LINK: "kotlin.docCommentTagValue",
   CLASS_NAME_ATTRIBUTES: "className",
   ...JAVA_TYPE_KEYS,
+  // IntelliJ's Java › Class Fields.
+  INSTANCE_FIELD_ATTRIBUTES: "java.instanceField",
+  INSTANCE_FINAL_FIELD_ATTRIBUTES: "java.instanceFinalField",
+  STATIC_FIELD_ATTRIBUTES: "java.staticField",
+  STATIC_FINAL_FIELD_ATTRIBUTES: "java.staticFinalField",
+  REASSIGNED_LOCAL_VARIABLE_ATTRIBUTES: "java.reassignedLocal",
+  REASSIGNED_PARAMETER_ATTRIBUTES: "java.reassignedParameter",
   // IDEA DiffColors (Diff & Merge page): Import/export the four change types by their
   // exchange names, so a scheme exported here carries the same keys IDEA reads.
   DIFF_MODIFIED: "diffChanged",
@@ -226,8 +234,8 @@ const SCRIPT_KEYS: Record<string, string> = {
   LOCAL_VARIABLE: "identifier",
   PARAMETER: "parameter",
   GLOBAL_VARIABLE: "globalVariable",
-  EXPORTED_VARIABLE: "globalVariable",
-  "EXPORTED.VARIABLE": "globalVariable",
+  EXPORTED_VARIABLE: "exportedVariable",
+  "EXPORTED.VARIABLE": "exportedVariable",
   INSTANCE_MEMBER_VARIABLE: "field",
   STATIC_MEMBER_VARIABLE: "constant",
   GLOBAL_FUNCTION: "globalFunction",
@@ -264,6 +272,7 @@ const COLOR_NAMES: Record<string, [string, "foreground" | "background"]> = {
   WHITESPACES: ["whitespaces", "foreground"],
   INDENT_GUIDE: ["indentGuide", "foreground"],
   RIGHT_MARGIN_COLOR: ["rightMargin", "foreground"],
+  DOC_COMMENT_GUIDE: ["docCommentGuide", "foreground"],
   METHOD_SEPARATORS_COLOR: ["methodSeparator", "foreground"],
   CONSOLE_BACKGROUND_KEY: ["consoleBackground", "background"],
   DIFF_SEPARATOR_WAVE: ["diffSeparatorWave", "foreground"],
@@ -419,6 +428,14 @@ export function parseIcls(
     const name = entry.getAttribute("name") ?? "";
     if (!inheritedValue(entry)) continue;
     for (const id of targets(name)) {
+      // Language-specific doc comments already inherit this token. Copying its value would
+      // freeze the imported font even after the user changed Language Defaults.
+      if (
+        id.endsWith(".docComment") &&
+        ATTRIBUTE_NAMES[entry.getAttribute("baseAttributes") ?? ""] === "docComment" &&
+        !children(entry, "value").length
+      )
+        continue;
       const current = winners.get(id);
       if (!current || precedence(name) < precedence(current.getAttribute("name")!)) winners.set(id, entry);
     }
@@ -530,7 +547,8 @@ export function parseIcls(
 /** Name collisions include built-ins; imports never replace a built-in. */
 export function importScheme(customs: CustomColorSchemes, scheme: CustomColorScheme, overwrite = false) {
   const existing = Object.entries(customs).find(([, s]) => s.name === scheme.name);
-  const names = new Set(listSchemes(customs).map((s) => s.name));
+  // A theme plugin's scheme shares its theme's name: it neither blocks nor renames an import.
+  const names = new Set([...SCHEMES.map((s) => s.name), ...Object.values(customs).map((s) => s.name)]);
   let name = scheme.name;
   if (!(overwrite && existing)) for (let i = 2; names.has(name); i++) name = `${scheme.name} (${i})`;
   const id = overwrite && existing ? existing[0] : `custom-${crypto.randomUUID()}`;
@@ -624,6 +642,6 @@ export function exportIcls(
     // An empty value keeps the parent scheme's attribute from showing through.
     attributes.push(`    <option name="${key}"><value>${opts.join("")}</value></option>`);
   }
-  const parent = custom?.parent ?? (isBuiltinTheme(id) ? themeKind(id) : "dark");
+  const parent = schemeKind(id, customs) ?? "dark";
   return `<scheme name="${escapeXml(name)}" version="142" parent_scheme="${parent === "dark" ? "Darcula" : "Default"}">\n  <colors>\n${colors.join("\n")}\n  </colors>\n  <attributes>\n${attributes.join("\n")}\n  </attributes>\n</scheme>\n`;
 }

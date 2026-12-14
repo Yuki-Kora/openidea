@@ -128,20 +128,6 @@ fn copy_entry(
     })
 }
 
-#[command(trust = always)]
-pub async fn fs_copy_merge(
-    host: &Host,
-    window: &str,
-    source_root: PathBuf,
-    destination_root: PathBuf,
-    path: PathBuf,
-    overwrite: bool,
-) -> IdeResult<()> {
-    comparison_entry_path(&path)?;
-    let project = host.project(window)?;
-    host.blocking(move || copy_entry(&project, &source_root, &destination_root, &path, overwrite)).await
-}
-
 /// Runs Compare Directories' synchronisation operations in order. A failed operation is
 /// reported and the rest still run; cancellation stops before the next one.
 #[command(trust = always)]
@@ -177,8 +163,8 @@ pub async fn fs_synchronize_directories(
                 let result = match op.action {
                     CopyToLeft => copy_entry(&project, &right, &left, path, op.overwrite),
                     CopyToRight => copy_entry(&project, &left, &right, path, op.overwrite),
-                    DeleteLeft => delete_recorded(Some(&project), &left.join(path), false).map(|_| ()),
-                    DeleteRight => delete_recorded(Some(&project), &right.join(path), false).map(|_| ()),
+                    DeleteLeft => delete_recorded(Some(&project), &left.join(path), false, false).map(|_| ()),
+                    DeleteRight => delete_recorded(Some(&project), &right.join(path), false, false).map(|_| ()),
                 };
                 if let Err(e) = result {
                     failures.push(ide_vfs::DirectorySyncFailure {
@@ -225,9 +211,25 @@ pub async fn fs_read_dir(host: &Host, window: &str, path: PathBuf) -> IdeResult<
                 }
                 None => globs,
             };
+        if root != p.root {
+            // An external member is outside the primary watcher but still has its own exclusion root.
+            return ide_vfs::read_dir_in(&path, &root, &excludes);
+        }
         p.watcher.read_dir(&path, &excludes)
     })
     .await
+}
+
+fn notify_vcs_of_created_file(project: &Project, path: &Path) {
+    let paths = &[path.to_path_buf()];
+    let result = project.with_backend_of(path, |backend| match super::svn::as_svn(backend) {
+        // New SVN paths go through the same frontend confirmation as Git's.
+        Some(wc) => wc.restore_recreated_files(paths),
+        None => backend.files_added(paths),
+    });
+    if let Err(e) = result {
+        tracing::debug!("vcs files_added for {}: {e}", path.display());
+    }
 }
 
 /// Creates an empty file; inside a project, honours the EditorConfig
@@ -248,10 +250,7 @@ pub fn fs_create_file(host: &Host, window: &str, path: PathBuf) -> IdeResult<()>
             if empty && !bom.is_empty() {
                 std::fs::write(&path, bom)?;
             }
-            // A checkout backend opens the file for add; Git's hook is a no-op.
-            if let Err(e) = p.with_backend_of(&path, |r| r.files_added(std::slice::from_ref(&path))) {
-                tracing::debug!("vcs files_added for {}: {e}", path.display());
-            }
+            notify_vcs_of_created_file(&p, &path);
             Ok(())
         }
         Err(_) => ide_vfs::create_file(&path),
@@ -263,10 +262,8 @@ pub async fn fs_create_file_bytes(host: &Host, window: &str, path: PathBuf, data
     let project = host.project(window).ok();
     host.blocking(move || {
         ide_vfs::create_file_bytes(&path, &data)?;
-        if let Some(p) = project
-            && let Err(e) = p.with_backend_of(&path, |r| r.files_added(std::slice::from_ref(&path)))
-        {
-            tracing::debug!("vcs files_added for {}: {e}", path.display());
+        if let Some(p) = project {
+            notify_vcs_of_created_file(&p, &path);
         }
         Ok(())
     })
@@ -311,24 +308,49 @@ pub async fn fs_set_writable(host: &Host, window: &str, path: PathBuf, writable:
     .await
 }
 
-/// Moving to the trash can take a while (large trees): kept off the main thread.
+/// Moves an item to the Trash; `permanently` skips it. Without a Trash the item stays and the error
+/// carries `ErrorData::TrashUnavailable`. Moving to the trash can take a while (large trees): kept
+/// off the main thread.
 #[command(trust = always)]
-pub async fn fs_delete(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
-    delete_with_history(host, window, path, false).await.map(|_| ())
+pub async fn fs_delete(host: &Host, window: &str, path: PathBuf, permanently: Option<bool>) -> IdeResult<()> {
+    delete_with_history(host, window, path, false, permanently == Some(true)).await.map(|_| ())
 }
 
-/// Moves an item to the Trash and returns the snapshot for Project View Undo.
+/// Moves an item to the Trash (`permanently`: deletes it) and returns the snapshot for Project
+/// View Undo.
 #[command(trust = always)]
-pub async fn fs_delete_with_undo(host: &Host, window: &str, path: PathBuf) -> IdeResult<DeletionUndo> {
-    delete_with_history(host, window, path, true).await
+pub async fn fs_delete_with_undo(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    permanently: Option<bool>,
+) -> IdeResult<DeletionUndo> {
+    delete_with_history(host, window, path, true, permanently == Some(true)).await
 }
 
-async fn delete_with_history(host: &Host, window: &str, path: PathBuf, undoable: bool) -> IdeResult<DeletionUndo> {
+/// Whether this host, where the window's file commands run, has a Trash for [`fs_delete`].
+#[command(trust = always)]
+pub fn fs_has_trash() -> bool {
+    ide_vfs::has_trash()
+}
+
+async fn delete_with_history(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    undoable: bool,
+    permanently: bool,
+) -> IdeResult<DeletionUndo> {
     let project = if undoable { Some(host.project(window)?) } else { host.project(window).ok() };
-    host.blocking(move || delete_recorded(project.as_deref(), &path, undoable)).await
+    host.blocking(move || delete_recorded(project.as_deref(), &path, undoable, permanently)).await
 }
 
-fn delete_recorded(project: Option<&Project>, path: &Path, undoable: bool) -> IdeResult<DeletionUndo> {
+fn delete_recorded(
+    project: Option<&Project>,
+    path: &Path,
+    undoable: bool,
+    permanently: bool,
+) -> IdeResult<DeletionUndo> {
     let paths = ide_workspace::file_ops::deletion_paths(path)?;
     let mut undo = DeletionUndo::default();
     if let Some(p) = project {
@@ -340,7 +362,11 @@ fn delete_recorded(project: Option<&Project>, path: &Path, undoable: bool) -> Id
             }
         }
     }
-    ide_workspace::file_ops::delete(path)?;
+    if permanently {
+        ide_workspace::file_ops::delete_permanently(path)?;
+    } else {
+        ide_workspace::file_ops::delete(path)?;
+    }
     // A checkout backend opens the paths for delete; Git's hook is a no-op.
     if let Some(p) = project {
         let _ = p.with_backend_of(path, |r| r.files_deleted(&paths));
@@ -355,11 +381,14 @@ pub async fn fs_undo_delete(host: &Host, window: &str, undo: DeletionUndo) -> Id
         let wanted = undo.paths();
         let skipped = project.history.restore_deletion_undo(undo);
         // The Delete scheduled the files for deletion in a working copy (`files_deleted`): Undo
-        // takes that back, keeping the restored content. Git records deletions at commit time.
+        // takes that back, keeping the restored content. Git records deletions at commit time
+        // (a file it dropped from the index because it was only added comes back unversioned).
         // One call per working copy: its first folder takes the tree below with it anyway.
         let mut by_backend: Vec<(std::sync::Arc<dyn ide_vcs::Backend>, Vec<PathBuf>)> = Vec::new();
         for path in wanted.iter().filter(|p| !skipped.iter().any(|s| s.0 == **p)) {
-            let Some(backend) = project.backend_of(path) else { continue };
+            let Some(backend) = project.backend_of(path).filter(|b| b.kind() != ide_vcs::VcsKind::Git) else {
+                continue;
+            };
             match by_backend.iter_mut().find(|(b, _)| b.root() == backend.root()) {
                 Some((_, paths)) => paths.push(path.clone()),
                 None => by_backend.push((backend, vec![path.clone()])),
@@ -367,7 +396,17 @@ pub async fn fs_undo_delete(host: &Host, window: &str, undo: DeletionUndo) -> Id
         }
         for (backend, paths) in by_backend {
             // The files are back either way; still scheduled for deletion, they would go at commit.
-            if let Err(e) = backend.unstage(&paths) {
+            // Only the rows the Delete made deleted: an added or moved file it left as it was
+            // keeps its schedule (unstaging it would make it unversioned).
+            let deleted = backend.status_paths(&paths).map(|rows| {
+                rows.into_iter()
+                    .filter(|f| f.unstaged == Some(ide_vcs::ChangeKind::Deleted) && f.path.0.exists())
+                    .map(|f| f.path.0)
+                    .collect::<Vec<_>>()
+            });
+            if let Err(e) =
+                deleted.and_then(|deleted| if deleted.is_empty() { Ok(()) } else { backend.unstage(&deleted) })
+            {
                 tracing::warn!("undo of delete in {}: {e}", backend.root().display());
                 project.sink.emit(ide_core::IdeEvent::Notify {
                     level: ide_core::event::NotifyLevel::Warning,
@@ -386,28 +425,31 @@ pub async fn fs_copy(host: &Host, window: &str, from: PathBuf, to: PathBuf) -> I
     let project = host.project(window).ok();
     host.blocking(move || {
         ide_workspace::file_ops::copy(&from, &to)?;
-        // A copy is an add at the destination; Git's hook is a no-op.
-        if let Some(p) = project
-            && let Err(e) = p.with_backend_of(&to, |r| r.files_added(std::slice::from_ref(&to)))
-        {
-            tracing::debug!("vcs files_added for {}: {e}", to.display());
+        if let Some(p) = project {
+            notify_vcs_of_created_file(&p, &to);
         }
         Ok(())
     })
     .await
 }
 
+/// Whether both paths reach the same file, however they are spelled; fails when either is missing.
+#[command(trust = always)]
+pub async fn fs_same_file(host: &Host, a: PathBuf, b: PathBuf) -> IdeResult<bool> {
+    host.blocking(move || ide_vfs::same_file(&a, &b)).await
+}
+
 #[command(trust = always)]
 pub async fn fs_rename(host: &Host, window: &str, from: PathBuf, to: PathBuf) -> IdeResult<()> {
     let project = host.project(window).ok();
     host.blocking(move || {
+        let companions = super::refactor::companions(&[ide_workspace::FileMove {
+            from: from.clone().into(),
+            to: to.clone().into(),
+        }]);
         ide_workspace::file_ops::rename(&from, &to)?;
-        // A checkout backend records the rename so history follows the file;
-        // Git's hook is a no-op.
-        if let Some(p) = project
-            && let Err(e) = p.with_backend_of(&to, |r| r.file_moved(&from, &to))
-        {
-            tracing::debug!("vcs file_moved {} → {}: {e}", from.display(), to.display());
+        if let Some(p) = project {
+            super::refactor::record_moves(&p, &[(from, to)], &companions, None);
         }
         Ok(())
     })
@@ -422,6 +464,29 @@ pub async fn fs_read_text(host: &Host, window: &str, path: PathBuf) -> IdeResult
     host.blocking(move || match project {
         Some(p) => p.text_of(&path),
         None => Ok(ide_vfs::load_text(&path)?.text),
+    })
+    .await
+}
+
+/// Reads many text files in one call, as `fs_read_text` does each (usage lists show a line from
+/// each of hundreds of files): `None` for one that can't be read.
+#[command(trust = always)]
+pub async fn fs_read_texts(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<Vec<Option<String>>> {
+    let project = host.project(window).ok();
+    host.blocking(move || {
+        let read = |path: &PathBuf| match &project {
+            Some(p) => p.text_of(path).ok(),
+            None => ide_vfs::load_text(path).ok().map(|t| t.text),
+        };
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let chunk = paths.len().div_ceil(workers).max(1);
+        Ok(std::thread::scope(|scope| {
+            let parts: Vec<_> = paths
+                .chunks(chunk)
+                .map(|part| (part.len(), scope.spawn(move || part.iter().map(read).collect::<Vec<_>>())))
+                .collect();
+            parts.into_iter().flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len])).collect()
+        }))
     })
     .await
 }
@@ -528,16 +593,18 @@ ide_command::domain!(
     fs_canonicalize,
     fs_compare_directories,
     fs_copy,
-    fs_copy_merge,
     fs_create_dir,
     fs_create_file,
     fs_create_file_bytes,
     fs_delete,
     fs_delete_with_undo,
     fs_entry_kind,
+    fs_has_trash,
     fs_read_dir,
     fs_read_text,
+    fs_read_texts,
     fs_rename,
+    fs_same_file,
     fs_scratches_dir,
     fs_set_writable,
     fs_synchronize_directories,

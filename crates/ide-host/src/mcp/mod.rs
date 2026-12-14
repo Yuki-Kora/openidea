@@ -1,7 +1,10 @@
 //! Built-in IDE tools. Transport and discovery live in `ide-mcp`.
+mod automations;
 mod background;
 mod check;
+mod database;
 mod debug;
+mod devcontainer;
 mod edit;
 mod editors;
 mod requests;
@@ -12,6 +15,7 @@ pub use requests::Requests;
 mod files;
 mod http;
 mod page;
+mod plugins;
 pub mod reports;
 mod search;
 pub mod service;
@@ -27,7 +31,7 @@ use ide_mcp::{ToolCallError, ToolRegistry};
 pub use reports::{
     FileProblems, FocusedEditor, Reports, mcp_report_problems, mcp_set_focused_editor, mcp_set_open_editors,
 };
-pub use run::agent::{AGENT_PARAM, AgentRun, AgentRuns, NAME_PREFIX, SHELL_PARAM};
+pub use run::agent::{AGENT_PARAM, AgentRun, AgentRuns, NAME_PREFIX, SHELL_PARAM, TARGET_PARAM};
 use serde_json::json;
 pub use service::{McpServerStatus, McpService};
 use std::path::{Path, PathBuf};
@@ -40,20 +44,38 @@ impl Registry {
     }
 }
 
-fn tools() -> Vec<tool::Tool> {
-    let mut tools = files::tools();
-    tools.extend(search::tools());
-    tools.extend(editors::tools());
-    tools.push(check::check_files());
-    tools.extend(debug::tools());
-    tools.push(symbols::get_symbol_info());
-    tools.push(symbols::find_references());
-    tools.push(symbols::get_call_hierarchy());
-    tools.extend(edit::tools());
-    tools.extend(run::tools());
-    tools.extend(vcs::tools());
-    tools.extend(http::tools());
-    tools
+/// The built-in tools by the group Settings › Exposed IDE Tools lists them under.
+fn tool_groups(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
+    let mut groups = vec![
+        ("Files", files::tools()),
+        ("Search", search::tools()),
+        ("Editors", editors::tools()),
+        (
+            "Code Insight",
+            vec![
+                check::check_files(),
+                symbols::get_symbol_info(),
+                symbols::find_references(),
+                symbols::get_call_hierarchy(),
+            ],
+        ),
+        ("Code Editing", edit::tools()),
+        ("Run", run::tools()),
+        ("Debug", debug::tools()),
+        ("Version Control", vcs::tools()),
+        ("HTTP Client", http::tools()),
+        ("Database", database::tools()),
+    ];
+    if local_desktop {
+        groups.push(("Dev Containers", devcontainer::tools()));
+    }
+    groups.push(("Automations", automations::tools()));
+    groups.push(("Plugins", plugins::tools()));
+    groups
+}
+
+fn tools(local_desktop: bool) -> Vec<tool::Tool> {
+    tool_groups(local_desktop).into_iter().flat_map(|(_, tools)| tools).collect()
 }
 
 // What a project lists. A call checks the trust it has then (`call_with_client`), so a later
@@ -62,12 +84,26 @@ fn allowed(tool: &ide_mcp::Tool, trusted: bool) -> bool {
     trusted || tool.read_only
 }
 
-fn tools_for(host: &Host, root: &Path, trusted: bool) -> Vec<ide_mcp::Tool> {
-    let mut all: Vec<_> = tools().into_iter().map(|t| t.metadata).collect();
+/// The tools turned off in Settings › Exposed IDE Tools (the IDE's own settings, never a project's).
+fn disabled_tools(host: &Host) -> Vec<String> {
+    host.global_settings.effective().mcp_server.disabled_tools
+}
+
+/// Every tool `root` may list, by group, including the ones turned off in the settings.
+fn tool_list(host: &Host, root: &Path, trusted: bool) -> Vec<(&'static str, ide_mcp::Tool)> {
+    let mut all: Vec<_> = tool_groups(host.local_desktop)
+        .into_iter()
+        .flat_map(|(group, tools)| tools.into_iter().map(move |t| (group, t.metadata)))
+        .collect();
     if let Some(plugins) = host.plugin_host() {
-        all.extend(plugins.mcp_tools(root).into_iter().map(|(_, _, tool)| with_project_path(tool)));
+        all.extend(plugins.mcp_tools(root).into_iter().map(|(_, _, tool)| ("Plugins", with_project_path(tool))));
     }
-    all.into_iter().filter(|t| allowed(t, trusted)).collect()
+    all.into_iter().filter(|(_, t)| allowed(t, trusted)).collect()
+}
+
+fn tools_for(host: &Host, root: &Path, trusted: bool) -> Vec<ide_mcp::Tool> {
+    let disabled = disabled_tools(host);
+    tool_list(host, root, trusted).into_iter().map(|(_, t)| t).filter(|t| !disabled.contains(&t.name)).collect()
 }
 
 /// A plugin's tool as clients see it: it takes `projectPath` like every other tool, which the
@@ -95,11 +131,12 @@ impl Found {
     }
 }
 
-/// Lists the built-in IDE and plugin-contributed MCP tools visible to `window`.
-pub(crate) fn list_tools_for_window(host: &Host, window: &str) -> Vec<ide_mcp::Tool> {
+/// Lists the built-in IDE and plugin-contributed MCP tools visible to `window`, by group, the
+/// ones turned off in the settings included.
+pub(crate) fn list_tools_for_window(host: &Host, window: &str) -> Vec<(&'static str, ide_mcp::Tool)> {
     match host.project(window).ok().filter(|p| !p.light) {
-        Some(project) => tools_for(host, &project.root, project.is_trusted()),
-        None => tools_for(host, Path::new(""), true),
+        Some(project) => tool_list(host, &project.root, project.is_trusted()),
+        None => tool_list(host, Path::new(""), true),
     }
 }
 
@@ -110,7 +147,7 @@ impl Registry {
             return Err("project is on a remote host; connect to the MCP server on that host".into());
         }
         let projects = self.0.projects.read();
-        let open = || projects.iter().filter(|(w, p)| !p.light && !BackgroundProjects::is_key(w));
+        let open = || projects.iter().filter(|(w, p)| !p.light && Host::is_project_window(w));
         let mut windows: Vec<_> = open().filter(|(_, p)| p.root == root).map(|(w, p)| (w.clone(), p.clone())).collect();
         if windows.is_empty() {
             // A project attached to an open one: the window it is attached in.
@@ -144,7 +181,7 @@ impl Registry {
         {
             return Some(Found::Plugin { plugins, plugin, tool, metadata });
         }
-        tools().into_iter().find(|t| t.metadata.name == name).map(Found::Builtin)
+        tools(self.0.local_desktop).into_iter().find(|t| t.metadata.name == name).map(Found::Builtin)
     }
 
     /// Whether the tools listed for `root` include those that write and run. Opens nothing:
@@ -168,8 +205,8 @@ impl ToolRegistry for Registry {
         // request that names no folder still means the only window.
         let open: Vec<_> = {
             let projects = self.0.projects.read();
-            let windows = projects.iter().filter(|(w, p)| !p.light && !BackgroundProjects::is_key(w));
-            windows.map(|(_, p)| p.clone()).collect()
+            let windows = projects.iter().filter(|(w, p)| !p.light && Host::is_project_window(w));
+            crate::unique(windows.map(|(_, p)| p.clone()))
         };
         // Attached projects are listed too, so a `projectPath` inside one names it.
         let attached: Vec<_> = open.iter().flat_map(|p| tool::attached_projects(&p.root)).collect();
@@ -190,6 +227,63 @@ impl ToolRegistry for Registry {
     fn tools_without_project(&self) -> Vec<ide_mcp::Tool> {
         tools_for(&self.0, Path::new(""), true)
     }
+    fn tools_for_session_nonce(&self, session_nonce: &str) -> Option<Vec<ide_mcp::Tool>> {
+        let caller = self.0.automations.resolve_mcp_caller(&self.0, session_nonce)?;
+        Some(if caller.is_automation_session {
+            automations::standalone_task_tools()
+        } else {
+            self.tools_without_project()
+        })
+    }
+    fn call_for_session_nonce(
+        &self,
+        session_nonce: &str,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+        _client: &str,
+    ) -> Option<Result<String, ToolCallError>> {
+        let Some(caller) = self.0.automations.resolve_mcp_caller(&self.0, session_nonce) else {
+            return Some(Err(ToolCallError::Failed("invalid or expired MCP session nonce".into())));
+        };
+        match name {
+            "schedule_next_run" => {
+                if cancel.is_cancelled() {
+                    return Some(Err(ToolCallError::Failed(IdeError::cancelled().message)));
+                }
+                let args: serde_json::Value = match serde_json::from_str(arguments) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(ToolCallError::Failed(e.to_string()))),
+                };
+                Some(
+                    automations::run_schedule_next_run_sync(&self.0, Some(&caller), &args)
+                        .map(|o| o.0)
+                        .map_err(|e| ToolCallError::Failed(e.message)),
+                )
+            }
+            "preview_automation_schedule" if caller.active_automation_id.is_some() => {
+                if cancel.is_cancelled() {
+                    return Some(Err(ToolCallError::Failed(IdeError::cancelled().message)));
+                }
+                let args: serde_json::Value = match serde_json::from_str(arguments) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(ToolCallError::Failed(e.to_string()))),
+                };
+                Some(
+                    automations::run_preview_schedule_sync(&self.0, &args)
+                        .map(|o| o.0)
+                        .map_err(|e| ToolCallError::Failed(e.message)),
+                )
+            }
+            "save_automation" | "control_automation" if caller.in_scheduled_turn => {
+                Some(Err(ToolCallError::Failed(
+                    "Unattended scheduled runs cannot create, modify, enable, delete, or trigger automations; use schedule_next_run if self-scheduling is enabled on this automation"
+                        .into(),
+                )))
+            }
+            _ => None,
+        }
+    }
     fn call(
         &self,
         root: &Path,
@@ -207,7 +301,32 @@ impl ToolRegistry for Registry {
         cancel: CancellationToken,
         client: &str,
     ) -> Result<String, ToolCallError> {
+        self.call_from(root, name, arguments, cancel, client, None)
+    }
+    fn call_from(
+        &self,
+        root: &Path,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+        client: &str,
+        session_nonce: Option<&str>,
+    ) -> Result<String, ToolCallError> {
+        let caller_session = match session_nonce {
+            Some(nonce) => Some(
+                self.0
+                    .automations
+                    .resolve_mcp_caller(&self.0, nonce)
+                    .ok_or_else(|| ToolCallError::Failed("invalid or expired MCP session nonce".into()))?,
+            ),
+            None => None,
+        };
         let unknown = || ToolCallError::UnknownTool(format!("unknown tool: {name}"));
+        if disabled_tools(&self.0).iter().any(|t| t == name) {
+            return Err(ToolCallError::Failed(format!(
+                "{name} is turned off in the IDE's Settings › Agents › MCP › IDE Server › Exposed IDE Tools"
+            )));
+        }
         // Before the project loads, so the refusal neither loads a background project nor
         // unloads an idle one at the limit to make room.
         if self.find(root, name).ok_or_else(unknown)?.writes() && self.lists_as_trusted(root) == Ok(false) {
@@ -236,6 +355,7 @@ impl ToolRegistry for Registry {
             args,
             cancel: cancel.clone(),
             client: client.to_owned(),
+            caller_session,
             tool: name.to_owned(),
         };
         if cancel.is_cancelled() {
@@ -246,15 +366,6 @@ impl ToolRegistry for Registry {
             return Err(ToolCallError::Failed(IdeError::cancelled().message));
         }
         result.map(|out| out.0).map_err(|e| ToolCallError::Failed(e.message))
-    }
-}
-
-impl Host {
-    fn mcp_windows(&self, root: &Path) -> Vec<String> {
-        let mut windows: Vec<_> =
-            self.projects.read().iter().filter(|(_, p)| p.root == root).map(|(w, _)| w.clone()).collect();
-        windows.sort();
-        windows
     }
 }
 
@@ -281,6 +392,7 @@ impl Registry {
                 args,
                 cancel: cancel.clone(),
                 client: client.into(),
+                caller_session: None,
                 tool: metadata.name,
             };
             if cancel.is_cancelled() {
@@ -293,7 +405,7 @@ impl Registry {
                 project.require_trust()?;
             }
             let invocation = ide_plugin::Invocation {
-                client: Some(window),
+                client: Host::is_project_window(&window).then_some(window),
                 workspace_root: Some(project.root.clone()),
                 ..Default::default()
             };
@@ -307,10 +419,21 @@ impl Registry {
 mod tests {
     #[test]
     fn restricted_mode_excludes_execution_tools() {
-        let mut tool = super::tools().remove(0).metadata;
+        let mut tool = super::tools(false).remove(0).metadata;
         assert!(super::allowed(&tool, false));
         tool.read_only = false;
         assert!(!super::allowed(&tool, false));
         assert!(super::allowed(&tool, true));
+    }
+
+    #[test]
+    fn dev_container_tools_that_start_run_or_stop_are_not_read_only() {
+        let tools = super::devcontainer::tools();
+        let read_only = |name: &str| tools.iter().find(|t| t.metadata.name == name).unwrap().metadata.read_only;
+        assert!(read_only("devcontainer_status") && read_only("devcontainer_logs"));
+        for name in ["devcontainer_up", "devcontainer_exec", "devcontainer_stop"] {
+            assert!(!read_only(name), "{name}");
+        }
+        assert_eq!(tools.len(), 5);
     }
 }

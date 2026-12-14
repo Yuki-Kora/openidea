@@ -44,6 +44,7 @@ fn client(identifier: &str, args: &[String]) -> Result<(), String> {
         }
         Command::Version => {
             println!("OpenIDEA {}", env!("CARGO_PKG_VERSION"));
+            println!("Build #{}", option_env!("OPENIDEA_BUILD").unwrap_or("dev"));
             return Ok(());
         }
         Command::Open(targets) | Command::Diff(targets) => targets,
@@ -117,9 +118,10 @@ pub fn serve(app: &AppHandle, identifier: &str) {
             if request.diff {
                 let mut targets = request.targets.into_iter();
                 if let (Some(left), Some(right)) = (targets.next(), targets.next()) {
+                    let base = targets.next().map(|base| base.path.into());
                     crate::windows::open_diff_files(
                         &handle,
-                        crate::windows::DiffFilesLaunch { left: left.path.into(), right: right.path.into() },
+                        crate::windows::DiffFilesLaunch { left: left.path.into(), right: right.path.into(), base },
                     );
                 }
             } else {

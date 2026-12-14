@@ -279,6 +279,109 @@ const zig = group(
   ],
 );
 
+/*
+ * C / C++ (CLion's set plus common C++ idioms). The C group also applies to
+ * C++ and Objective-C(++), since they accept the same statements.
+ */
+const C_LANGS = ["c", "cpp", "objective-c", "objective-cpp"];
+const CPP_LANGS = ["cpp", "objective-cpp"];
+const guard = v("GUARD", "capitalizeAndUnderscore(fileName())", '"HEADER_H"', true);
+const cFamily = group("C / C++", "c", C_LANGS, [
+  { abbrev: "main", description: "main function", body: "int main(int argc, char *argv[]) {\n\t$END$\n\treturn 0;\n}" },
+  {
+    abbrev: "fori",
+    description: "Indexed for loop",
+    body: "for (int $I$ = 0; $I$ < $N$; ++$I$) {\n\t$END$\n}",
+    variables: [v("N"), v("I", undefined, '"i"')],
+  },
+  { abbrev: "if", description: "if statement", body: "if ($COND$) {\n\t$END$\n}" },
+  { abbrev: "ife", description: "if / else", body: "if ($COND$) {\n\t$END$\n} else {\n\t\n}" },
+  { abbrev: "while", description: "while loop", body: "while ($COND$) {\n\t$END$\n}" },
+  { abbrev: "do", description: "do / while loop", body: "do {\n\t$END$\n} while ($COND$);" },
+  {
+    abbrev: "sw",
+    description: "switch statement",
+    body: "switch ($EXPR$) {\n\tcase $VAL$:\n\t\t$END$\n\t\tbreak;\n\tdefault:\n\t\tbreak;\n}",
+  },
+  { abbrev: "st", description: "struct", body: "struct $NAME$ {\n\t$END$\n};" },
+  { abbrev: "tds", description: "typedef struct", body: "typedef struct $NAME$ {\n\t$END$\n} $NAME$;" },
+  { abbrev: "en", description: "enum", body: "enum $NAME$ {\n\t$END$\n};" },
+  { abbrev: "inc", description: "#include <…>", body: "#include <$END$>" },
+  { abbrev: "incl", description: '#include "…"', body: '#include "$END$"' },
+  {
+    abbrev: "incg",
+    description: "Include guard",
+    body: "#ifndef $GUARD$\n#define $GUARD$\n\n$END$\n\n#endif // $GUARD$",
+    variables: [guard],
+  },
+  { abbrev: "ifdef", description: "#ifdef … #endif", body: "#ifdef $NAME$\n$END$\n#endif" },
+  { abbrev: "ifndef", description: "#ifndef … #endif", body: "#ifndef $NAME$\n$END$\n#endif" },
+  { abbrev: "pf", description: "printf", body: 'printf("$FMT$\\n"$END$);', variables: [v("FMT", undefined, '"%d"')] },
+]);
+const cpp = group("C++", "cpp", CPP_LANGS, [
+  {
+    abbrev: "iter",
+    description: "Range-based for loop",
+    body: "for ($TYPE$ $ITEM$ : $RANGE$) {\n\t$END$\n}",
+    variables: [v("RANGE"), v("TYPE", undefined, '"auto &"'), v("ITEM", "suggestVariableName()", '"item"')],
+  },
+  {
+    abbrev: "itit",
+    description: "Iterate with begin() / end()",
+    body: "for (auto $IT$ = $C$.begin(); $IT$ != $C$.end(); ++$IT$) {\n\t$END$\n}",
+    variables: [v("C"), v("IT", undefined, '"it"')],
+  },
+  {
+    abbrev: "ritit",
+    description: "Iterate with rbegin() / rend()",
+    body: "for (auto $IT$ = $C$.rbegin(); $IT$ != $C$.rend(); ++$IT$) {\n\t$END$\n}",
+    variables: [v("C"), v("IT", undefined, '"it"')],
+  },
+  { abbrev: "cl", description: "class", body: "class $NAME$ {\npublic:\n\t$END$\n};" },
+  {
+    abbrev: "cls",
+    description: "class with constructor and virtual destructor",
+    body: "class $NAME$ {\npublic:\n\t$NAME$();\n\tvirtual ~$NAME$();\n\t$END$\n};",
+  },
+  { abbrev: "nsp", description: "namespace", body: "namespace $NAME$ {\n$END$\n} // namespace $NAME$" },
+  {
+    abbrev: "tmpl",
+    description: "template <typename T>",
+    body: "template <typename $T$>\n$END$",
+    variables: [v("T", undefined, '"T"')],
+  },
+  {
+    abbrev: "lam",
+    description: "Lambda",
+    body: "[$CAPTURE$]($PARAMS$) {\n\t$END$\n}",
+    variables: [v("CAPTURE", undefined, '"&"')],
+  },
+  {
+    abbrev: "try",
+    description: "try / catch",
+    body: "try {\n\t$END$\n} catch (const $EXC$ &$E$) {\n\t\n}",
+    variables: [v("EXC", undefined, '"std::exception"'), v("E", undefined, '"e"')],
+  },
+  { abbrev: "cout", description: "std::cout", body: "std::cout << $END$ << std::endl;" },
+  { abbrev: "cerr", description: "std::cerr", body: "std::cerr << $END$ << std::endl;" },
+  { abbrev: "cin", description: "std::cin", body: "std::cin >> $END$;" },
+  { abbrev: "uptr", description: "std::make_unique", body: "auto $NAME$ = std::make_unique<$TYPE$>($END$);" },
+  { abbrev: "sptr", description: "std::make_shared", body: "auto $NAME$ = std::make_shared<$TYPE$>($END$);" },
+  { abbrev: "sc", description: "static_cast", body: "static_cast<$TYPE$>($END$)" },
+  {
+    abbrev: "test",
+    description: "GoogleTest test",
+    body: "TEST($SUITE$, $NAME$) {\n\t$END$\n}",
+    variables: [v("SUITE", undefined, '"Suite"'), v("NAME", undefined, '"Works"')],
+  },
+  {
+    abbrev: "tc",
+    description: "Catch2 / doctest test case",
+    body: 'TEST_CASE("$NAME$") {\n\t$END$\n}',
+    variables: [v("NAME", undefined, '"it works"')],
+  },
+]);
+
 const java = group(
   "Java",
   "java",
@@ -287,8 +390,10 @@ const java = group(
     { abbrev: "psvm", description: "main() method", body: "public static void main(String[] args) {\n\t$END$\n}" },
     { abbrev: "main", description: "main() method", body: "public static void main(String[] args) {\n\t$END$\n}" },
     { abbrev: "sout", description: "System.out.println", body: "System.out.println($END$);" },
+    { abbrev: "soutc", description: "System.out::println", body: "System.out::println" },
     { abbrev: "souf", description: "System.out.printf", body: 'System.out.printf("$END$");' },
     { abbrev: "serr", description: "System.err.println", body: "System.err.println($END$);" },
+    { abbrev: "serrc", description: "System.err::println", body: "System.err::println" },
     {
       abbrev: "soutm",
       description: "Print class and method name",
@@ -307,9 +412,12 @@ const java = group(
       body: "for ($TYPE$ $ITEM$ : $ITER$) {\n\t$END$\n}",
       variables: [v("ITER"), v("TYPE", undefined, '"var"'), v("ITEM", "suggestVariableName()", '"item"')],
     },
+    { abbrev: "St", description: "String", body: "String $END$" },
     { abbrev: "psf", description: "public static final", body: "public static final $END$" },
+    { abbrev: "psfi", description: "public static final int", body: "public static final int $END$" },
     { abbrev: "psfs", description: "public static final String", body: "public static final String $END$" },
     { abbrev: "prsf", description: "private static final", body: "private static final $END$" },
+    { abbrev: "else-if", description: "Add else-if branch", body: "else if ($CONDITION$) {\n\t$END$\n}" },
     { abbrev: "ifn", description: "if (x == null)", body: "if ($VAR$ == null) {\n\t$END$\n}" },
     { abbrev: "inn", description: "if (x != null)", body: "if ($VAR$ != null) {\n\t$END$\n}" },
     { abbrev: "thr", description: "throw new", body: "throw new $END$" },
@@ -329,8 +437,68 @@ const kotlin = group(
   [
     { abbrev: "main", description: "main() function", body: "fun main() {\n\t$END$\n}" },
     { abbrev: "maina", description: "main(args) function", body: "fun main(args: Array<String>) {\n\t$END$\n}" },
+    { abbrev: "psvma", description: "main(args) function", body: "fun main(args: Array<String>) {\n\t$END$\n}" },
+    {
+      abbrev: "maino",
+      description: "main(args) function",
+      body: "@JvmStatic\nfun main(args: Array<String>) {\n\t$END$\n}",
+    },
+    {
+      abbrev: "psvmo",
+      description: "main(args) function",
+      body: "@JvmStatic\nfun main(args: Array<String>) {\n\t$END$\n}",
+    },
     { abbrev: "fun", description: "Function", body: "fun $NAME$($PARAMS$) {\n\t$END$\n}" },
+    { abbrev: "void", description: "Function returning nothing", body: "fun $NAME$($PARAMS$) {\n\t$END$\n}" },
+    {
+      abbrev: "fun0",
+      description: "Function with no parameters",
+      body: "fun $NAME$(): $RETURN$ {\n\t$END$\n}",
+      variables: [v("NAME"), v("RETURN", undefined, '"Unit"')],
+    },
     { abbrev: "fun1", description: "Function with return type", body: "fun $NAME$($PARAMS$): $RET$ {\n\t$END$\n}" },
+    {
+      abbrev: "fun2",
+      description: "Function with two parameters",
+      body: "fun $NAME$($PARAM1$: $PARAM1TYPE$, $PARAM2$: $PARAM2TYPE$): $RETURN$ {\n\t$END$\n}",
+      variables: [
+        v("NAME"),
+        v("PARAM1", undefined, '"x"'),
+        v("PARAM1TYPE", undefined, '"Any"'),
+        v("PARAM2", undefined, '"y"'),
+        v("PARAM2TYPE", undefined, '"Any"'),
+        v("RETURN", undefined, '"Unit"'),
+      ],
+    },
+    {
+      abbrev: "closure",
+      description: "Closure (function without name)",
+      body: "{ $PARAM$ -> $PARAM_COPY$ }",
+      variables: [v("PARAM", undefined, '"x"'), v("PARAM_COPY", "PARAM")],
+    },
+    {
+      abbrev: "exfun",
+      description: "Extension function",
+      body: "fun $RECEIVER$.$NAME$($PARAMS$): $RETURN$ {\n\t$END$\n}",
+      variables: [
+        v("RECEIVER", undefined, '"Any"'),
+        v("NAME", undefined, '"f"'),
+        v("PARAMS"),
+        v("RETURN", undefined, '"Unit"'),
+      ],
+    },
+    {
+      abbrev: "exval",
+      description: "Extension read-only property",
+      body: "val $RECEIVER$.$NAME$: $TYPE$\n\tget() {\n\t\t$END$\n\t}",
+      variables: [v("RECEIVER", undefined, '"Any"'), v("NAME", undefined, '"v"'), v("TYPE", undefined, '"Any"')],
+    },
+    {
+      abbrev: "exvar",
+      description: "Extension read-write property",
+      body: "var $RECEIVER$.$NAME$: $TYPE$\n\tget() {\n\t\t$END$\n\t}\n\tset(value) {\n\t\t\n\t}",
+      variables: [v("RECEIVER", undefined, '"Any"'), v("NAME", undefined, '"v"'), v("TYPE", undefined, '"Any"')],
+    },
     { abbrev: "val", description: "val declaration", body: "val $NAME$ = $END$" },
     { abbrev: "var", description: "var declaration", body: "var $NAME$ = $END$" },
     { abbrev: "sout", description: "println", body: "println($END$)" },
@@ -350,6 +518,8 @@ const kotlin = group(
     { abbrev: "ifn", description: "if (x == null)", body: "if ($VAR$ == null) {\n\t$END$\n}" },
     { abbrev: "inn", description: "if (x != null)", body: "if ($VAR$ != null) {\n\t$END$\n}" },
     { abbrev: "cls", description: "Class", body: "class $NAME$ {\n\t$END$\n}" },
+    { abbrev: "interface", description: "Interface", body: "interface $NAME$ {\n\t$END$\n}" },
+    { abbrev: "singleton", description: "Singleton", body: "object $NAME$ {\n\t$END$\n}" },
     { abbrev: "dcls", description: "Data class", body: "data class $NAME$($PARAMS$)$END$" },
     { abbrev: "obj", description: "Object", body: "object $NAME$ {\n\t$END$\n}" },
     { abbrev: "comp", description: "Companion object", body: "companion object {\n\t$END$\n}" },
@@ -440,7 +610,7 @@ const surround = [
   ...group(
     "Surround",
     "surround.html",
-    ["html", "xml", "axaml", "vue", "svelte", "markdown", "mdx"],
+    ["html", "jinja-html", "xml", "axaml", "vue", "svelte", "markdown", "mdx"],
     [
       {
         abbrev: "T",
@@ -591,6 +761,8 @@ export const BUILTIN_TEMPLATES: readonly LiveTemplate[] = [
   ...python,
   ...go,
   ...zig,
+  ...cFamily,
+  ...cpp,
   ...java,
   ...kotlin,
   ...php,

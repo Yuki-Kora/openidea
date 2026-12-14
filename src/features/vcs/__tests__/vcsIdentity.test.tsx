@@ -19,7 +19,8 @@ describe("which version control system a root is", () => {
       const content = window().component;
       // A mixed project follows the selected root.
       useVcs.setState({ repo: "/p/wc" });
-      expect([window().title, window().icon]).toEqual(["SVN", "subversion"]);
+      // IntelliJ's stripe has the version control icon for every system.
+      expect([window().title, window().icon]).toEqual(["SVN", "toolwindow-git"]);
       expect(window().component).toBe(content);
       useVcs.setState({ repo: "/p/app" });
       expect([window().title, window().icon]).toEqual(["Git", "toolwindow-git"]);
@@ -27,6 +28,19 @@ describe("which version control system a root is", () => {
       dispose();
     }
     expect(useContributions.getState().toolWindows.has("git")).toBe(false);
+  });
+
+  // Issue #7433: the button sat above Terminal; IDEA keeps it last, below Terminal (10) and
+  // Problems (30), and below the windows that appear there on use (TODO, Remote Ports: 40).
+  it("puts its stripe button last in the bottom group", () => {
+    const dispose = registerVcsToolWindow();
+    try {
+      const window = useContributions.getState().toolWindows.get("git")!;
+      expect(window.anchor).toBe("bottom");
+      expect(window.order).toBeGreaterThan(40);
+    } finally {
+      dispose();
+    }
   });
 
   it("has a 20×20 stripe icon of its own", () => {

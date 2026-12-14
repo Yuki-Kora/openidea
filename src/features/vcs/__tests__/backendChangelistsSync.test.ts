@@ -90,6 +90,46 @@ describe("writing the IDE's changelists to working copies", () => {
     }
   });
 
+  it("tries a failed move again when another move into the same working copy went through (Review #3)", async () => {
+    // Working copy a: x.txt goes to "ui", z.txt to "other", which fails once.
+    useVcs.setState({ status: [file("/p/a/x.txt"), file("/p/a/z.txt")] });
+    useChangelists.setState((s) => ({
+      state: { ...s.state, lists: [...s.state.lists, { id: "other", name: "other", comment: "" }] },
+    }));
+    const inList = new Map<string, string>();
+    ipc.lists.mockImplementation(async (root: string) =>
+      root === "/p/a"
+        ? [...new Set(inList.values())].map((name) => ({
+            id: `list:${name}`,
+            name,
+            comment: "",
+            files: [...inList].filter(([, n]) => n === name).map(([p]) => p),
+          }))
+        : [],
+    );
+    let fail = true;
+    ipc.move.mockImplementation(async (paths: string[], id: string) => {
+      if (id === "list:other" && fail) throw new Error("the working copy is locked");
+      for (const path of paths) inList.set(path, id.slice(5));
+    });
+    const dispose = installBackendChangelists();
+    try {
+      await vi.waitFor(() => expect(ipc.lists).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      useChangelists.setState((s) => ({ state: { ...s.state, files: { "a/x.txt": "ui", "a/z.txt": "other" } } }));
+      await vi.waitFor(() => expect(ipc.move).toHaveBeenCalledTimes(2));
+      await new Promise((r) => setTimeout(r, 20));
+      // The next look moves z.txt again, now that the working copy takes it.
+      fail = false;
+      ipc.move.mockClear();
+      useVcs.setState({ status: [file("/p/a/x.txt"), file("/p/a/z.txt")] });
+      await vi.waitFor(() => expect(ipc.move).toHaveBeenCalledWith(["/p/a/z.txt"], "list:other"));
+      await vi.waitFor(() => expect(inList.get("/p/a/z.txt")).toBe("other"));
+    } finally {
+      dispose();
+    }
+  });
+
   it("moves the other working copy's files when one move fails, says so once, and retries", async () => {
     // Working copy a refuses (locked); b takes its file.
     ipc.move.mockImplementation(async (paths: string[]) => {
@@ -122,6 +162,37 @@ describe("writing the IDE's changelists to working copies", () => {
       expect(ipc.notify).toHaveBeenCalledTimes(1);
       expect(useChangelists.getState().state.files?.["a/x.txt"]).toBe("ui");
       expect(DEFAULT_LIST_ID).toBe("default");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("keeps a folder row assigned to another changelist across an IDE restart", async () => {
+    // Re-mounting installBackendChangelists simulates restarting the IDE with persisted changelists.
+    const folder: FileStatus = { ...file("/p/a"), dir: true };
+    useVcs.setState({
+      root: "/p/a",
+      roots: ["/p/a"],
+      kinds: { "/p/a": "subversion" },
+      statusLoaded: true,
+      status: [folder, file("/p/a/x.txt")],
+    });
+    const state = initialChangelists();
+    useChangelists.setState({
+      loaded: true,
+      state: {
+        ...state,
+        lists: [...state.lists, { id: "ui", name: "ui", comment: "" }],
+        files: { "/p/a": "ui", "x.txt": "ui" },
+      },
+    });
+    ipc.lists.mockResolvedValue([{ id: "list:ui", name: "ui", comment: "", files: ["/p/a/x.txt"] }]);
+    const dispose = installBackendChangelists();
+    try {
+      await vi.waitFor(() => expect(ipc.lists).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(useChangelists.getState().state.files).toEqual({ "/p/a": "ui", "x.txt": "ui" });
+      expect(ipc.move).not.toHaveBeenCalled();
     } finally {
       dispose();
     }

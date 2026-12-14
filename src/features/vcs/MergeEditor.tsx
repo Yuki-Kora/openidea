@@ -1,11 +1,12 @@
 /** Three-pane merge editor: Yours | Result | Theirs, after IntelliJ's merge tool. */
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Transaction, type EditorState, type Extension, type TransactionSpec } from "@codemirror/state";
+import { LanguageSupport } from "@codemirror/language";
+import { Compartment, Transaction, type EditorState, type Extension, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { history, historyKeymap, undoDepth } from "@codemirror/commands";
-import { unifiedMergeView } from "@codemirror/merge";
 import type { MergeSides } from "@/bindings";
 import { embeddedEditorExtensions } from "@/editor/api";
+import { formatAsFile } from "@/editor/lsp/format";
 import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { tx, useTxTemplate } from "@/platform/i18n";
@@ -15,25 +16,34 @@ import { Button, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
 import { editorService, type EditorInput } from "@/workbench/contributions";
 import { blameSlot, toggleAnnotations } from "./blame";
 import { firstLineOf, languageFor, viewerBase } from "./cm";
-import { ideaDiffConfig } from "./diffOptions";
+import { applyDiffFontZoom, currentDiffSurfaceFontZoom, useDiffFontZoomSurface } from "./diffFontZoom";
+import { loadDiffOptions, saveDiffOptions } from "./diffOptions";
+import { codeSoftWraps, softWrapActive } from "@/editor/core/cm/prefs";
+import { editorPrefs } from "@/platform/editorSettings";
+import { useProject } from "@/platform/project";
+import { registerSoftWrapSurface } from "@/workbench/softWrap";
 import { confirmDialog } from "./dialogs";
 import { focusedDiffNavigator, setFocusedDiffNavigator, type DiffNavigator } from "./diffNavigator";
+import { bindDividerWheel } from "./diffScroll";
 import { mergeDividers } from "./mergeDividers";
 import { syncMergeScroll } from "./mergeScroll";
 import { mergeTitles } from "./conflicts";
-import { acceptConflictSide } from "./conflictsUi";
+import { acceptConflictSide, showRemainingConflicts } from "./conflictsUi";
 import {
   mergeChanged,
   mergeStripe,
   mergeTheme,
+  mergeWords,
   resultControls,
   resultMarks,
   sideControls,
+  sideMarks,
   syncSide,
   type MergeControls,
 } from "./mergeGutters";
 import { COMPARISONS, showCompareMenu, showResultMenu, showSettingsMenu, showSideMenu } from "./mergeMenus";
-import { openVcsDiff } from "./diffInput";
+import { resolveJavaImportConflicts } from "./mergeJavaImports";
+import { openDiffOverEditor } from "./diffInput";
 import {
   clearFocusedMergeEditor,
   refreshMergeActions,
@@ -96,9 +106,23 @@ const writeAutoApply = (on: boolean) => {
   }
 };
 
-// Each side against the base is compared line by line, as in the diff viewer. The default diff
-// gives up on long files and marks the whole file as one changed block.
-const SIDE_DIFF = ideaDiffConfig("none", "words");
+// IntelliJ's "Resolve Conflicts in Import Statements" (Tools | Diff & Merge); off by default.
+const RESOLVE_IMPORTS_KEY = "openidea.merge.resolveImportConflicts";
+const readResolveImports = () => {
+  try {
+    return localStorage.getItem(RESOLVE_IMPORTS_KEY) === "true";
+  } catch {
+    return false;
+  }
+};
+const writeResolveImports = (on: boolean) => {
+  try {
+    localStorage.setItem(RESOLVE_IMPORTS_KEY, String(on));
+  } catch {
+    // The choice then lasts only until the editor closes.
+  }
+};
+
 /** A file without a language; one value, so finding none again doesn't rebuild the panes. */
 const NO_LANGUAGE: Extension = [];
 
@@ -115,28 +139,55 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const [lang, setLang] = useState<Extension | null>(null);
   const [summary, setSummary] = useState<MergeSummary>(NOTHING_LEFT);
   const [autoApply, setAutoApply] = useState(readAutoApply);
+  const [resolveImports, setResolveImports] = useState(readResolveImports);
   const [resolved, setResolved] = useState(false);
   const accepting = useRef(false);
   const paneId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
+  const { surfaceKey: fontZoomKey, fontZoom } = useDiffFontZoomSurface(rootRef, {
+    enabled: !binary,
+  });
   const paneRef = useRef<MergeSide | "result">("result");
   const [actionHost] = useState<MergeActionHost>(() => ({
     enabled: () => false,
     run: () => {},
     autoApply: () => false,
+    resolveImportConflicts: () => false,
   }));
   const oursRef = useRef<HTMLDivElement>(null);
   const resultRef = useRef<HTMLDivElement>(null);
   const theirsRef = useRef<HTMLDivElement>(null);
   const leftDividerRef = useRef<HTMLDivElement>(null);
   const rightDividerRef = useRef<HTMLDivElement>(null);
+  const leftHandleRef = useRef<HTMLDivElement>(null);
+  const rightHandleRef = useRef<HTMLDivElement>(null);
   const resultView = useRef<EditorView | null>(null);
   const oursView = useRef<EditorView | null>(null);
   const theirsView = useRef<EditorView | null>(null);
+  // Shared with the diff viewer's "Use Soft Wraps"; unset follows the editor's soft-wrap setting.
+  const editorSoftWrap = useProject((s) => softWrapActive(s.settings?.editor?.softWrap, editorPrefs(s.settings), path));
+  const softWrapIndent = useProject((s) => editorPrefs(s.settings).general.softWrapIndent);
+  const [savedSoftWrap, setSavedSoftWrap] = useState(() => loadDiffOptions().softWrap);
+  const softWrap = savedSoftWrap ?? editorSoftWrap;
+  const wrapRef = useRef({ on: softWrap, indent: softWrapIndent });
+  useEffect(() => {
+    wrapRef.current = { on: softWrap, indent: softWrapIndent };
+  }, [softWrap, softWrapIndent]);
+  const [wrapSlot] = useState(() => new Compartment());
+  const toggleSoftWrap = useCallback(() => {
+    const next = !wrapRef.current.on;
+    saveDiffOptions({ ...loadDiffOptions(), softWrap: next });
+    setSavedSoftWrap(next);
+  }, []);
   const autoApplyRef = useRef(autoApply);
   useEffect(() => {
     autoApplyRef.current = autoApply;
   }, [autoApply]);
+  const resolveImportsRef = useRef(resolveImports);
+  useEffect(() => {
+    resolveImportsRef.current = resolveImports;
+  }, [resolveImports]);
+  const supportsImportResolve = lang instanceof LanguageSupport && lang.language.name === "java";
   const txt = useTxTemplate();
   const titles = mergeTitles(state?.sides);
 
@@ -180,6 +231,8 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     if (!state || lang === null || !oursRef.current || !resultRef.current || !theirsRef.current) return;
     // Like IntelliJ, the result starts as the base, with every change waiting to be decided.
     const start = startMerge(state.ours, state.base ?? "", state.theirs);
+    // Each side against the base, line by line and then by words, as in the diff viewer.
+    const words = state.base === null ? null : mergeWords(state.base, state.ours, state.theirs);
     const change = (index: number, action: MergeAction) => {
       setFocusedMergeEditor(actionHost);
       void executeAction("merge.change", { indexes: [index], action });
@@ -189,16 +242,22 @@ export function MergeEditor({ input }: { input: EditorInput }) {
       ignore: (index, side, resolve) => change(index, { type: "ignore", side: resolve ? null : side }),
       resolveAutomatically: (index) => change(index, { type: "auto", side: "base" }),
     };
+    const wrap = () => wrapSlot.of(codeSoftWraps(wrapRef.current.on, wrapRef.current.indent));
     const side = (which: MergeSide): Extension[] => [
-      viewerBase({ readOnly: true }),
+      // The left pane's gutter is on its right, by the divider, as in the side-by-side diff.
+      viewerBase({
+        readOnly: true,
+        path,
+        fontZoom: currentDiffSurfaceFontZoom(fontZoomKey),
+        lineNumbers: which === "left" ? "after" : true,
+      }),
+      wrap(),
       lang,
       blameSlot(),
       EditorView.updateListener.of((u) => {
         if (u.selectionSet) refreshMergeActions(actionHost);
       }),
-      state.base !== null
-        ? unifiedMergeView({ original: state.base, mergeControls: false, gutter: true, diffConfig: SIDE_DIFF })
-        : [],
+      sideMarks(which, words),
       sideControls(which, controls),
       mergeStripe(which),
       mergeTheme,
@@ -209,14 +268,16 @@ export function MergeEditor({ input }: { input: EditorInput }) {
       doc: start.text,
       parent: resultRef.current,
       extensions: [
-        viewerBase({ readOnly: false }),
+        viewerBase({ readOnly: false, path, fontZoom: currentDiffSurfaceFontZoom(fontZoomKey) }),
+        wrap(),
         history(),
         keymap.of(historyKeymap),
         mergeField.init(() => start.changes),
         mergeHistory,
         embeddedEditorExtensions(path),
+        formatAsFile.of(path),
         lang,
-        resultMarks,
+        resultMarks(words),
         mergeStripe("result"),
         resultControls(controls),
         mergeTheme,
@@ -241,12 +302,20 @@ export function MergeEditor({ input }: { input: EditorInput }) {
       // The starting point, not a step to undo.
       if (spec) result.dispatch({ ...spec, annotations: Transaction.addToHistory.of(false) });
     }
+    if (supportsImportResolve && resolveImportsRef.current) {
+      const spec = resolveJavaImportConflicts(result.state, state.ours, state.theirs);
+      if (spec) result.dispatch({ ...spec, annotations: Transaction.addToHistory.of(false) });
+    }
     // Scroll the three panes together, lined up through their changes.
     const stopSync = syncMergeScroll({ ours, result, theirs });
+    const stopWheel = [leftHandleRef.current, rightHandleRef.current].map((handle) =>
+      handle ? bindDividerWheel(handle, result) : undefined,
+    );
     const left = leftDividerRef.current;
     const right = rightDividerRef.current;
     const stopDividers = left && right ? mergeDividers({ ours, result, theirs }, { left, right }) : () => {};
     return () => {
+      stopWheel.forEach((stop) => stop?.());
       stopSync();
       stopDividers();
       ours.destroy();
@@ -256,7 +325,24 @@ export function MergeEditor({ input }: { input: EditorInput }) {
       oursView.current = null;
       theirsView.current = null;
     };
-  }, [state, lang, path, actionHost]);
+  }, [state, lang, path, actionHost, supportsImportResolve, fontZoomKey, wrapSlot]);
+
+  useEffect(() => {
+    for (const view of [oursView.current, resultView.current, theirsView.current]) {
+      view?.dispatch({ effects: wrapSlot.reconfigure(codeSoftWraps(softWrap, softWrapIndent)) });
+    }
+  }, [softWrap, softWrapIndent, wrapSlot]);
+
+  // View › Soft-Wrap (and the panes' context menus) toggle the merge tool's soft wraps.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || !state) return;
+    return registerSoftWrapSurface(root, { enabled: () => wrapRef.current.on, toggle: toggleSoftWrap });
+  }, [state, toggleSoftWrap]);
+
+  useEffect(() => {
+    applyDiffFontZoom([oursView.current, resultView.current, theirsView.current], fontZoom);
+  }, [fontZoom]);
 
   /**
    * Puts the caret at a change, brings it into view and focuses the pane: CodeMirror draws the
@@ -294,6 +380,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     setResolved(true);
     await refreshNow();
     await editorService().closeInput?.(input.key);
+    showRemainingConflicts(path);
   };
 
   /** Saves the edited merge result as text and marks the conflict resolved (`git add`, `svn resolve`). */
@@ -403,6 +490,14 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     if (on) command((s) => applyNonConflicting(s, "base"), true);
   };
 
+  const setResolveImportConflicts = (on: boolean) => {
+    setResolveImports(on);
+    writeResolveImports(on);
+    if (on && supportsImportResolve && state) {
+      command((s) => resolveJavaImportConflicts(s, state.ours, state.theirs), true);
+    }
+  };
+
   const activePane = () => {
     const which = paneRef.current;
     return (which === "left" ? oursView : which === "right" ? theirsView : resultView).current;
@@ -461,6 +556,8 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         return !!activePane() && !activePane()!.state.selection.main.empty;
       case "paste":
         return paneRef.current === "result";
+      case "resolveImportConflicts":
+        return supportsImportResolve;
       default:
         return true;
     }
@@ -497,9 +594,11 @@ export function MergeEditor({ input }: { input: EditorInput }) {
       case "compare":
         return showCompareMenu(menuPosition("compare"));
       case "settings":
-        return showSettingsMenu(menuPosition("settings"));
+        return showSettingsMenu(menuPosition("settings"), { softWrap, toggleSoftWrap });
       case "autoApply":
         return setAutoApplyNonConflicting(!autoApply);
+      case "resolveImportConflicts":
+        return setResolveImportConflicts(!resolveImports);
       case "accept":
       case "resolveUsingYours":
       case "resolveUsingTheirs":
@@ -554,13 +653,24 @@ export function MergeEditor({ input }: { input: EditorInput }) {
           theirs: { text: state.theirs, label: txt(titles.theirs) },
         };
         const [a, b] = COMPARISONS[id as keyof typeof COMPARISONS];
-        await openVcsDiff({ path, left: { type: "text", ...versions[a] }, right: { type: "text", ...versions[b] } });
+        // Over the merge tool, as IntelliJ IDEA opens them: a diff tab would replace this one and
+        // reopening it would start again from the conflicted file, losing what was resolved.
+        await openDiffOverEditor({
+          path,
+          left: { type: "text", ...versions[a] },
+          right: { type: "text", ...versions[b] },
+        });
       }
     }
   };
 
   useEffect(() => {
-    Object.assign(actionHost, { enabled, run: runAction, autoApply: () => autoApply });
+    Object.assign(actionHost, {
+      enabled,
+      run: runAction,
+      autoApply: () => autoApply,
+      resolveImportConflicts: () => resolveImports,
+    });
     refreshMergeActions(actionHost);
   });
 
@@ -680,7 +790,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
               onContextMenu={(e) => oursView.current && showSideMenu(e, oursView.current, "left")}
             />
           </SplitPanel>
-          <SplitHandle className={styles.divider} aria-label={tx("Resize left merge pane")}>
+          <SplitHandle elementRef={leftHandleRef} className={styles.divider} aria-label={tx("Resize left merge pane")}>
             <div ref={leftDividerRef} className={styles.band} aria-hidden />
           </SplitHandle>
           <SplitPanel id={`${paneId}-result`} role="region" aria-label={resultTitle} minSize="24%" defaultSize="40%">
@@ -691,7 +801,11 @@ export function MergeEditor({ input }: { input: EditorInput }) {
               onContextMenu={(e) => resultView.current && showResultMenu(e, resultView.current)}
             />
           </SplitPanel>
-          <SplitHandle className={styles.divider} aria-label={tx("Resize right merge pane")}>
+          <SplitHandle
+            elementRef={rightHandleRef}
+            className={styles.divider}
+            aria-label={tx("Resize right merge pane")}
+          >
             <div ref={rightDividerRef} className={styles.band} aria-hidden />
           </SplitHandle>
           <SplitPanel

@@ -211,7 +211,9 @@ const parseSecs = (v: string) => {
 };
 
 const windowsAbsolutePath = /^(?:[A-Za-z]:[/\\]|[/\\]{2})/;
-const jdbcUrlPlaceholder = /<[^>]+>|\{(?:host|port|database|file)\}/;
+// `{name:pattern:default}`: the pattern is ignored, the default runs to the closing brace.
+const jdbcTemplatePlaceholder = /\{(host|port|database|file)(?::[^:}]*(?::([^}]*))?)?\}/g;
+const jdbcUrlPlaceholder = /<[^>]+>|\{(?:host|port|database|file)(?::[^}]*)?\}/;
 
 function absoluteDatabaseFile(path: string, root: string | undefined): boolean {
   return root && windowsAbsolutePath.test(root)
@@ -643,12 +645,13 @@ export function SourceDialog({
   const externalTunnel = lakeMode ? null : s.externalTunnel;
   const setExternalTunnel = (patch: Partial<DbExternalTunnel>) =>
     setS((x) => (x.externalTunnel ? { ...x, externalTunnel: { ...x.externalTunnel, ...patch } } : x));
-  const externalAvailable = postgres && isTauri() && !remote && !s.pluginOwner;
   /** Drivers that can list every database on the host (tree level + Schemas tab). */
   const serverDatabases = postgres || s.driver === "sqlServer" || s.driver === "snowflake";
   const clickhouse = s.driver === "clickhouse";
   const oracle = s.driver === "oracle";
   const snowflake = s.driver === "snowflake";
+  // Same drivers an SSH tunnel carries: a helper such as `kubectl port-forward` forwards a TCP port.
+  const externalAvailable = !sqlite && !snowflake && !jdbc && isTauri() && !remote && !s.pluginOwner;
   const sf: DbSnowflake = { ...blankSnowflake(), ...s.snowflake };
   const urlOnly = !sqlite && !jdbc && !!s.urlOnly;
   const parsedUrl = urlOnly ? parseSourceUrl(s.url ?? "") : null;
@@ -682,7 +685,7 @@ export function SourceDialog({
   };
   const externalError = externalTunnel
     ? !externalAvailable
-      ? tx("External TCP tunnels require a local desktop window and a user-managed PostgreSQL source.")
+      ? tx("External TCP tunnels require a local desktop window and a user-managed network database source.")
       : urlOnly
         ? tx("External TCP tunnels use the host and port from the default connection type.")
         : s.ssl === "verifyFull"
@@ -690,10 +693,12 @@ export function SourceDialog({
           : null
     : null;
   const template = jdbcProfile?.urlTemplate ?? "";
-  const templateFields = (["host", "port", "database", "file"] as const).filter((key) => template.includes(`{${key}}`));
+  const templateKeys = new Set([...template.matchAll(jdbcTemplatePlaceholder)].map((match) => match[1]));
+  const templateFields = (["host", "port", "database", "file"] as const).filter((key) => templateKeys.has(key));
   const renderedUrl = template.replace(
-    /\{(host|port|database|file)\}/g,
-    (token, key: "host" | "port" | "database" | "file") => String(s[key] || token),
+    jdbcTemplatePlaceholder,
+    (token, key: "host" | "port" | "database" | "file", fallback: string | undefined) =>
+      String(s[key] || (fallback ?? token)),
   );
   const fromTemplate = !duckdb && !!templateFields.length && (s.url === template || s.url === renderedUrl);
   const duckDbFile = duckdb && duckDbMode === "file" ? jdbcDatabaseFile(s.file, projectRoot) : null;
@@ -1997,7 +2002,7 @@ export function SourceDialog({
                 <span className={styles.formHint}>
                   <T>
                     {
-                      "Use one field per argument. Include {localPort} for the loopback port. {host} and {port} use the PostgreSQL destination."
+                      "Use one field per argument. Include {localPort} for the loopback port. {host} and {port} use the database destination."
                     }
                   </T>
                 </span>
@@ -2346,7 +2351,7 @@ export function SourceDialog({
         >
           {busy && !shownTest
             ? busyKind === "external"
-              ? tx("Testing external TCP tunnel and PostgreSQL connection…")
+              ? tx("Testing external TCP tunnel and database connection…")
               : busyKind === "creatingLake"
                 ? tx("Creating DuckLake…")
                 : tx("Connecting…")

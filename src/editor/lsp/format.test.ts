@@ -14,9 +14,10 @@ import {
 import { indentExtension } from "@/editor/core/cm/setup";
 import { commands, IpcError } from "@/platform/ipc";
 import type { TextEdit } from "@/bindings";
-import { dedentsToColumnZero, formatDocument, formatOptionsOf, formattedLines } from "./format";
+import { dedentsToColumnZero, formatAsFile, formatDocument, formatOptionsOf, formattedLines } from "./format";
 import { formatsOnSave, registerFormatOnSave, ruffFixesOnSave } from "./actions";
 import * as lsp from "./lsp";
+import { setInvokeRoute } from "@/platform/tauriCore";
 
 const ruffFix = vi.hoisted(() => vi.fn());
 vi.mock("@/platform/ipc", async (original) => {
@@ -315,6 +316,64 @@ describe("formatting given ranges (Only VCS changed text)", () => {
   });
 });
 
+describe("reformatting keeps the caret's place on screen", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** jsdom has no layout: a line's top in document coordinates, less the scroll offset, stands in for its screen row. */
+  const screenRow = (view: EditorView, scroll: () => number) =>
+    view.lineBlockAt(view.state.selection.main.head).top - scroll();
+
+  function trackScroll(view: EditorView, start: number) {
+    let top = start;
+    Object.defineProperty(view.scrollDOM, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (x: number) => (top = x),
+    });
+    vi.spyOn(view, "coordsAtPos").mockImplementation((pos) => {
+      const row = view.lineBlockAt(pos).top - top;
+      return { left: 0, right: 0, top: row, bottom: row + view.defaultLineHeight } as DOMRect;
+    });
+    return () => top;
+  }
+
+  it("scrolls by the lines formatting added above the caret", async () => {
+    vi.spyOn(lsp, "lspRequest").mockResolvedValue([
+      { range: { start: { line: 0, col: 0 }, end: { line: 0, col: 6 } }, new_text: "a\nb\nc" },
+    ]);
+    const view = viewOf();
+    try {
+      view.dispatch({ selection: { anchor: view.state.doc.line(3).from } });
+      const top = trackScroll(view, 100);
+      const before = screenRow(view, top);
+      expect((await formatDocument(view, { explicit: false })).applied).toBe(true);
+      // Two lines were added above the caret: the view scrolls down by as much, so the caret keeps its row.
+      expect(view.state.doc.lineAt(view.state.selection.main.head).number).toBe(5);
+      expect(screenRow(view, top)).toBe(before);
+      expect(top()).toBe(100 + 2 * view.defaultLineHeight);
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("leaves the view where it is when the caret is above the changed lines", async () => {
+    vi.spyOn(lsp, "lspRequest").mockResolvedValue([
+      { range: { start: { line: 2, col: 1 }, end: { line: 2, col: 3 } }, new_text: " " },
+    ]);
+    const view = viewOf();
+    try {
+      view.dispatch({ selection: { anchor: 0 } });
+      const top = trackScroll(view, 100);
+      expect((await formatDocument(view, { explicit: false })).applied).toBe(true);
+      expect(top()).toBe(100);
+    } finally {
+      view.destroy();
+    }
+  });
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -392,5 +451,49 @@ describe("a document edited while the formatter runs", () => {
       await Promise.allSettled([pending]);
       view.destroy();
     }
+  });
+});
+
+describe("Reformat Code in a view shown as a file (a merge result)", () => {
+  const text = "class A {\nint x;\n}\n";
+  const edit: TextEdit = {
+    range: { start: { line: 1, col: 0 }, end: { line: 1, col: 0 } },
+    new_text: "    ",
+  };
+  const viewOf = (extensions: Parameters<typeof EditorState.create>[0] = {}) =>
+    new EditorView({ state: EditorState.create({ doc: text, ...extensions }) });
+
+  // Requests are sent as in the app (the commands themselves are mocked).
+  beforeEach(() => setInvokeRoute(() => null));
+  afterEach(() => {
+    setInvokeRoute(null);
+    vi.restoreAllMocks();
+  });
+
+  it("formats the text as a snapshot of that file", async () => {
+    const formatText = vi.spyOn(commands, "lspFormatText").mockResolvedValue({ status: "ok", data: [edit] });
+    const view = viewOf({ extensions: formatAsFile.of("/p/A.java") });
+    const result = await formatDocument(view, { explicit: true });
+    expect(formatText).toHaveBeenCalledWith("/p/A.java", text, expect.objectContaining({ insertSpaces: true }));
+    expect(result.applied).toBe(true);
+    expect(view.state.doc.toString()).toBe("class A {\n    int x;\n}\n");
+    view.destroy();
+  });
+
+  it("keeps only the edits in the selection", async () => {
+    vi.spyOn(commands, "lspFormatText").mockResolvedValue({ status: "ok", data: [edit] });
+    const view = viewOf({ extensions: formatAsFile.of("/p/A.java"), selection: { anchor: 0, head: 5 } });
+    expect((await formatDocument(view, { explicit: true })).applied).toBe(false);
+    expect(view.state.doc.toString()).toBe(text);
+    view.destroy();
+  });
+
+  it("leaves a read-only view and a view of no file alone", async () => {
+    const formatText = vi.spyOn(commands, "lspFormatText");
+    const views = [viewOf({ extensions: [formatAsFile.of("/p/A.java"), EditorState.readOnly.of(true)] }), viewOf()];
+    const results = await Promise.all(views.map((view) => formatDocument(view, { explicit: true })));
+    expect(results.map((r) => r.applied)).toEqual([false, false]);
+    views.forEach((view) => view.destroy());
+    expect(formatText).not.toHaveBeenCalled();
   });
 });

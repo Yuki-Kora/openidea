@@ -417,8 +417,10 @@ describe("the ACP Registry in the agent list", () => {
 });
 
 class FakeCommands implements CommandsBackend {
+  installCli = vi.fn<CommandsBackend["installCli"]>();
   checkCli = vi.fn<CommandsBackend["checkCli"]>();
   updateCli = vi.fn<CommandsBackend["updateCli"]>();
+  removeManagedCli = vi.fn<NonNullable<CommandsBackend["removeManagedCli"]>>();
   cancel = vi.fn<CommandsBackend["cancel"]>();
   list: AgentProvider[] = [];
   saved: [string, string | null][] = [];
@@ -429,6 +431,7 @@ class FakeCommands implements CommandsBackend {
   refreshModels?: CommandsBackend["refreshModels"];
   previewCopilotModels?: CommandsBackend["previewCopilotModels"];
   chooseExecutable = vi.fn(async () => "/chosen/agent");
+  executables?: CommandsBackend["executables"];
   saveCustom = vi.fn(async () => {});
   setAdditionalArgs = vi.fn<CommandsBackend["setAdditionalArgs"]>();
   removeCustom = vi.fn(async () => {});
@@ -492,10 +495,60 @@ describe("Built-in executable overrides", () => {
       component: () => <RegistryPage backend={backend} commandBackend={commands} onChanged={onChanged} />,
     });
     render(<SettingsDialog />);
+    if (!screen.queryByRole("region", { name })) {
+      fireEvent.mouseDown(await screen.findByRole("option", { name: (label) => label.startsWith(name) }));
+    }
     return screen.findByRole("region", { name });
   };
   const apply = () => screen.getByRole("button", { name: "Apply" });
-  const field = () => screen.getByRole("textbox", { name: "Executable" });
+  const field = () => screen.getByRole("combobox", { name: "Executable" });
+
+  it("shows the remote command before installing and enables sign-in once the CLI is found", async () => {
+    enableRemote({
+      target: { kind: "ssh", config: "devbox" },
+      root: "/home/alice/repo",
+      host: "devbox",
+      os: "linux",
+      commands: ["agent_cli_install"],
+    });
+    try {
+      const commands = new FakeCommands();
+      const provider = claudeProvider("claude");
+      const command = "npm install -g --prefix /home/alice/.openidea/data/agents/cli/claude @anthropic-ai/claude-code";
+      commands.list = [{ ...provider, installed: false, cliInstallCommand: command }];
+      commands.installCli.mockResolvedValueOnce({ status: "nodeRequired" });
+      let finish!: () => void;
+      commands.installCli.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => {
+              commands.list = [{ ...provider, canSignIn: true }];
+              resolve({ status: "installed" });
+            };
+          }),
+      );
+      const panel = within(await openCommands(commands));
+      expect(panel.getByText("Claude Code is not installed on devbox.")).toBeInTheDocument();
+      expect(panel.getByText(command)).toBeInTheDocument();
+      expect(panel.getByRole("button", { name: "Sign In…" })).toBeDisabled();
+      expect(commands.installCli).not.toHaveBeenCalled();
+
+      fireEvent.click(panel.getByRole("button", { name: "Install CLI" }));
+      expect(await panel.findByRole("alert")).toHaveTextContent("Install Node.js with npm on the project host");
+      const install = panel.getByRole("button", { name: "Install CLI" });
+      install.focus();
+      fireEvent.click(install);
+      install.blur();
+      expect(panel.getByRole("progressbar")).toBeInTheDocument();
+      expect(commands.installCli).toHaveBeenLastCalledWith(provider.id, command, expect.any(Number));
+      act(finish);
+      await waitFor(() => expect(panel.getByRole("button", { name: "Sign In…" })).toHaveFocus());
+      expect(panel.getByRole("button", { name: "Sign In…" })).toBeEnabled();
+      expect(panel.getByRole("button", { name: "Check for updates" })).toBeEnabled();
+    } finally {
+      disableRemote();
+    }
+  });
 
   it("checks only on click and updates only after the user chooses the offered version", async () => {
     const commands = new FakeCommands();
@@ -536,6 +589,78 @@ describe("Built-in executable overrides", () => {
     expect(panel.queryByRole("alert")).toBeNull();
   });
 
+  it("offers installing an OpenIDEA-managed copy for non-npm PATH CLIs and keeps confirmation after refresh", async () => {
+    const commands = new FakeCommands();
+    const provider = claudeProvider("claude");
+    const managedPath = "/home/alice/.openidea/data/agents/cli/claude/bin/claude";
+    const offer = {
+      status: "installManaged" as const,
+      current: "1.0.110",
+      latest: "1.0.118",
+      prefix: "/home/alice/.openidea/data/agents/cli/claude",
+      managedInstall: true,
+    };
+    commands.list = [provider];
+    commands.checkCli.mockResolvedValueOnce(offer);
+    commands.updateCli.mockImplementationOnce(async () => {
+      commands.list = [{ ...provider, program: managedPath, command: `${managedPath} --acp` }];
+      return { status: "updated", current: "1.0.118" };
+    });
+    commands.removeManagedCli.mockImplementationOnce(async () => {
+      commands.list = [provider];
+    });
+    const panel = within(await openCommands(commands));
+    fireEvent.click(panel.getByRole("button", { name: "Check for updates" }));
+    const installManaged = await panel.findByRole("button", { name: "Install 1.0.118 in OpenIDEA" });
+    expect(
+      panel.getByText(
+        "Installed: 1.0.110 · npm latest: 1.0.118. OpenIDEA can install and manage 1.0.118 at /home/alice/.openidea/data/agents/cli/claude.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(installManaged);
+    await panel.findByText("Updated to 1.0.118. New sessions will use this version.");
+    expect(commands.updateCli).toHaveBeenCalledWith(provider.id, offer, expect.any(Number));
+
+    const removeButton = await panel.findByRole("button", { name: "Remove OpenIDEA copy" });
+    fireEvent.click(removeButton);
+    await waitFor(() => expect(commands.removeManagedCli).toHaveBeenCalledWith(provider.id));
+    await waitFor(() => expect(panel.queryByRole("button", { name: "Remove OpenIDEA copy" })).toBeNull());
+  });
+
+  it("offers a managed install fallback on permission errors and shows versions on unmanaged installs", async () => {
+    const commands = new FakeCommands();
+    const provider = claudeProvider("claude");
+    const managedOffer = {
+      current: "1.0.0",
+      latest: "1.1.0",
+      prefix: "/home/alice/.openidea/data/agents/cli/claude",
+      managedInstall: true,
+    };
+    commands.list = [provider];
+    commands.checkCli
+      .mockResolvedValueOnce({
+        status: "permission",
+        current: "1.0.0",
+        latest: "1.1.0",
+        prefix: "/usr/local",
+        managedOffer,
+      })
+      .mockResolvedValueOnce({ status: "unmanaged", current: "1.0.0", latest: "1.1.0" });
+    commands.updateCli.mockResolvedValueOnce({ status: "updated", current: "1.1.0" });
+    const panel = within(await openCommands(commands));
+
+    fireEvent.click(panel.getByRole("button", { name: "Check for updates" }));
+    expect(await panel.findByRole("button", { name: "View permission fixes" })).toBeInTheDocument();
+    fireEvent.click(panel.getByRole("button", { name: "Install 1.1.0 in OpenIDEA" }));
+    await panel.findByText("Updated to 1.1.0. New sessions will use this version.");
+    expect(commands.updateCli).toHaveBeenCalledWith(provider.id, managedOffer, expect.any(Number));
+
+    fireEvent.click(panel.getByRole("button", { name: "Check for updates" }));
+    await panel.findByText(
+      "Installed: 1.0.0 · npm latest: 1.1.0. This is not a global npm install OpenIDEA can update. Use its original installer.",
+    );
+  });
+
   it("follows locale changes and renders login commands as inline code", async () => {
     const commands = new FakeCommands();
     commands.list = [
@@ -574,7 +699,22 @@ describe("Built-in executable overrides", () => {
     commands.providers.mockRejectedValue(new IpcError({ kind: "unavailable", message: "restricted" }));
     render(<AgentRegistryPage backend={new FakeBackend()} commandBackend={commands} />);
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("restricted"));
-    expect(screen.queryByRole("textbox", { name: "Executable" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Executable" })).toBeNull();
+  });
+
+  it("retries loading providers after an initial failure", async () => {
+    const commands = new FakeCommands();
+    commands.list = [claudeProvider("claude")];
+    commands.providers
+      .mockRejectedValueOnce(new IpcError({ kind: "unavailable", message: "restricted" }))
+      .mockResolvedValue(commands.list);
+    render(<AgentRegistryPage backend={new FakeBackend()} commandBackend={commands} />);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("restricted"));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Search agents" })).toBeInTheDocument());
+    expect(screen.getByRole("option", { name: "Claude Code" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(commands.providers).toHaveBeenCalledTimes(2);
   });
 
   it.each(["Apply", "OK"])("stages a binary path and writes it only on %s", async (button) => {
@@ -1103,7 +1243,7 @@ describe("Built-in executable overrides", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(commands.saved).toEqual([]);
     act(() => openSettings(REGISTRY_PAGE));
-    expect(await screen.findByRole("textbox", { name: "Executable" })).toHaveValue("/saved/claude");
+    expect(await screen.findByRole("combobox", { name: "Executable" })).toHaveValue("/saved/claude");
     expect(apply()).toBeDisabled();
   });
 
@@ -1149,11 +1289,11 @@ describe("Built-in executable overrides", () => {
       expect(apply()).toBeEnabled();
       if (mounted) {
         act(() => selectPage(REGISTRY_PAGE));
-        expect(await screen.findByRole("textbox", { name: "Executable" })).toHaveValue("/custom/claude");
+        expect(await screen.findByRole("combobox", { name: "Executable" })).toHaveValue("/custom/claude");
       }
       await act(async () => fireEvent.click(apply()));
       act(() => selectPage(REGISTRY_PAGE));
-      expect(await screen.findByRole("textbox", { name: "Executable" })).toHaveValue("/custom/claude");
+      expect(await screen.findByRole("combobox", { name: "Executable" })).toHaveValue("/custom/claude");
       expect(screen.getByRole("option", { name: /Claude Code Custom/ })).toBeInTheDocument();
       expect(commands.saved).toEqual([["claude", "/custom/claude"]]);
       expect(apply()).toBeDisabled();
@@ -1229,7 +1369,7 @@ describe("Built-in executable overrides", () => {
     ];
     render(<AgentRegistryPage backend={new FakeBackend()} commandBackend={commands} />);
     expect(await screen.findByText("npx -y adapter")).toBeInTheDocument();
-    expect(screen.queryByRole("textbox", { name: "Executable" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Executable" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Browse…" })).toBeNull();
     expect(
       screen.getByText(
@@ -1237,6 +1377,42 @@ describe("Built-in executable overrides", () => {
       ),
     ).toBeInTheDocument();
     expect(commands.saved).toEqual([]);
+  });
+
+  it("offers the installs found and names the one auto-detection uses", async () => {
+    const commands = new FakeCommands();
+    commands.list = [
+      {
+        ...claudeProvider("claude"),
+        canSignIn: true,
+        env: { CLAUDE_CONFIG_DIR: "/home/me/.claude-4" },
+      },
+    ];
+    commands.executables = vi.fn(async () => ({
+      installs: [
+        { path: "/home/me/.local/bin/claude", version: "2.1.3", managed: false, auto: true },
+        { path: "/opt/homebrew/bin/claude", version: "1.0.9", managed: false, auto: false },
+      ],
+      loginProgram: "/home/me/.local/bin/claude",
+    }));
+    const panel = within(await openCommands(commands));
+    expect(
+      await panel.findByText("Empty: uses /home/me/.local/bin/claude (2.1.3). Applies to new sessions."),
+    ).toBeInTheDocument();
+    const hint = panel.getByText(/Sign-in executable: \/home\/me\/\.local\/bin\/claude/);
+    expect(hint).toHaveTextContent("Sign in here to use the configured environment.");
+    expect(hint).not.toHaveTextContent("/home/me/.claude-4");
+    expect(panel.queryByRole("button", { name: "Copy command" })).not.toBeInTheDocument();
+    fireEvent.keyDown(field(), { key: "ArrowDown" });
+    const popup = await screen.findByRole("listbox", { name: "Executable" });
+    expect(field()).toHaveAttribute("aria-controls", popup.id);
+    const list = within(popup);
+    expect(list.getByRole("option", { name: /Auto-detect \(claude\)/ })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(list.getByRole("option", { name: /\/opt\/homebrew\/bin\/claude/ }));
+    expect(field()).toHaveValue("/opt/homebrew/bin/claude");
+    expect(commands.saved).toEqual([]);
+    await act(async () => fireEvent.click(apply()));
+    expect(commands.saved).toEqual([["claude", "/opt/homebrew/bin/claude"]]);
   });
 
   it("stages a browsed executable", async () => {
@@ -1571,5 +1747,173 @@ describe("custom agents", () => {
       "Imported My Agent from acp.json. Skipped Taken (there is already a custom agent 'taken').",
     );
     expect(commands.importAcp).toHaveBeenCalledTimes(1);
+  });
+
+  describe("copies of a built-in agent", () => {
+    const claude = (): AgentProvider => ({ ...claudeProvider("claude"), canDuplicate: true });
+    const copy = (partial: Partial<AgentProvider> = {}): AgentProvider => ({
+      ...claudeProvider("claude"),
+      id: "claude-work",
+      name: "Claude Work",
+      base: "claude",
+      defaultProgram: null,
+      defaultArgs: [],
+      commandOverridden: false,
+      commandEditable: false,
+      commandReadOnlyReason: "customAgent",
+      canSignIn: true,
+      canCheckCliUpdate: false,
+      env: { CLAUDE_CONFIG_DIR: "/Users/me/.claude-work" },
+      source: { kind: "custom" },
+      ...partial,
+    });
+    const duplicate = async () => {
+      await waitFor(() => expect(row("Claude Code")).toBeInTheDocument());
+      fireEvent.click(within(row("Claude Code")).getByRole("button", { name: "Duplicate…" }));
+      return screen.findByRole("dialog", { name: "Duplicate Claude Code" });
+    };
+    const logo = (id: string) => {
+      const expected = document.createElement("div");
+      expected.innerHTML = iconMarkup(id)!;
+      return expected.querySelector("svg")?.innerHTML;
+    };
+
+    it("offers Duplicate… only on agents that can be duplicated", async () => {
+      const commands = new FakeCommands();
+      commands.list = [
+        claude(),
+        { ...claudeProvider("gemini"), id: "gemini", name: "Gemini CLI", defaultProgram: "gemini" },
+        customProvider(),
+        copy(),
+      ];
+      openList(commands);
+      await waitFor(() => expect(row("Claude Code")).toBeInTheDocument());
+      expect(within(row("Claude Code")).getByRole("button", { name: "Duplicate…" })).toBeEnabled();
+      for (const name of ["Gemini CLI", "Mine", "Claude Work"])
+        expect(within(row(name)).queryByRole("button", { name: "Duplicate…" })).toBeNull();
+    });
+
+    it("suggests a free name and id, and follows the name until the id is edited", async () => {
+      const commands = new FakeCommands();
+      commands.list = [claude(), copy({ id: "claude-code-2", name: "Claude Code 2" })];
+      openList(commands);
+      const dialog = await duplicate();
+      const name = within(dialog).getByRole("textbox", { name: "Name" });
+      const id = within(dialog).getByRole("textbox", { name: "ID" });
+      expect(name).toHaveValue("Claude Code 3");
+      expect(id).toHaveValue("claude-code-3");
+      expect(name).toHaveFocus();
+      expect(within(dialog).queryByRole("textbox", { name: "Command" })).toBeNull();
+      expect(within(dialog).queryByRole("textbox", { name: "Arguments" })).toBeNull();
+      expect(dialog).toHaveTextContent("Set CLAUDE_CONFIG_DIR to give this copy its own configuration and sign-in.");
+      expect(dialog).toHaveTextContent("Paths must be absolute: ~ is not expanded.");
+      fireEvent.change(name, { target: { value: "Claude Work" } });
+      expect(id).toHaveValue("claude-work");
+      fireEvent.change(id, { target: { value: "work" } });
+      fireEvent.change(name, { target: { value: "Claude at Work" } });
+      expect(id).toHaveValue("work");
+      fireEvent.change(id, { target: { value: "" } });
+      expect(within(dialog).getByRole("button", { name: "Duplicate" })).toBeDisabled();
+    });
+
+    it("keeps the environment hint generic for an agent without a known configuration variable", async () => {
+      const commands = new FakeCommands();
+      commands.list = [{ ...claudeProvider("gemini"), id: "gemini", name: "Gemini CLI", canDuplicate: true }];
+      openList(commands);
+      await waitFor(() => expect(row("Gemini CLI")).toBeInTheDocument());
+      fireEvent.click(within(row("Gemini CLI")).getByRole("button", { name: "Duplicate…" }));
+      const dialog = await screen.findByRole("dialog", { name: "Duplicate Gemini CLI" });
+      expect(dialog).toHaveTextContent(
+        "Variables this copy starts with, such as its own configuration directory. Paths must be absolute: ~ is not expanded.",
+      );
+    });
+
+    it("saves the copy with its base and no command, then selects it", async () => {
+      const onChanged = vi.fn();
+      const commands = new FakeCommands();
+      commands.list = [claude()];
+      commands.saveCustom.mockImplementation(async () => {
+        commands.list = [...commands.list, copy()];
+      });
+      const backend = new FakeBackend();
+      dispose = registerSettingsPage({
+        id: REGISTRY_PAGE,
+        title: "Agents",
+        group: "Tools",
+        component: () => <RegistryPage backend={backend} commandBackend={commands} onChanged={onChanged} />,
+      });
+      render(<SettingsDialog />);
+      const dialog = await duplicate();
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), { target: { value: "Claude Work" } });
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Environment variables" }), {
+        target: { value: "CLAUDE_CONFIG_DIR=/Users/me/.claude-work" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Duplicate" }));
+      await waitFor(() =>
+        expect(commands.saveCustom).toHaveBeenCalledWith({
+          id: "claude-work",
+          name: "Claude Work",
+          command: "",
+          base: "claude",
+          env: { CLAUDE_CONFIG_DIR: "/Users/me/.claude-work" },
+        }),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Duplicate Claude Code" })).toBeNull());
+      expect(await screen.findByRole("region", { name: "Claude Work" })).toBeInTheDocument();
+      expect(item("Claude Work")).toHaveAttribute("aria-selected", "true");
+      await waitFor(() => expect(screen.getByRole("listbox", { name: "Agents" })).toHaveFocus());
+      expect(onChanged).toHaveBeenCalled();
+    });
+
+    it("shows why the copy cannot be saved and keeps the dialog open", async () => {
+      const commands = new FakeCommands();
+      commands.list = [claude()];
+      commands.saveCustom.mockRejectedValueOnce(new Error("there is already an agent 'claude-code-2'"));
+      openList(commands);
+      const dialog = await duplicate();
+      const env = within(dialog).getByRole("textbox", { name: "Environment variables" });
+      fireEvent.change(env, { target: { value: "BROKEN" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Duplicate" }));
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent("Expected NAME=value: BROKEN");
+      expect(commands.saveCustom).not.toHaveBeenCalled();
+      fireEvent.change(env, { target: { value: "" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Duplicate" }));
+      await waitFor(() =>
+        expect(within(dialog).getByRole("alert")).toHaveTextContent("there is already an agent 'claude-code-2'"),
+      );
+      expect(screen.getByRole("dialog", { name: "Duplicate Claude Code" })).toBeInTheDocument();
+    });
+
+    it("names the copy's base, edits its environment, signs it in and removes it", async () => {
+      const commands = new FakeCommands();
+      commands.list = [claude(), copy()];
+      openList(commands);
+      await waitFor(() => expect(row("Claude Work")).toBeInTheDocument());
+      const page = row("Claude Work");
+      expect(within(page).getByText("Based on Claude Code · Agent file")).toBeInTheDocument();
+      expect(within(page).getByText("Runs the same command as Claude Code.")).toBeInTheDocument();
+      const launch = within(page).getByRole("region", { name: "Launch" });
+      expect(within(launch).getByText("claude", { selector: "code" })).toBeInTheDocument();
+      expect(within(page).getByRole("button", { name: "Sign In…" })).toBeEnabled();
+      const env = within(page).getByRole("textbox", { name: "Environment variables" });
+      expect(env).toHaveValue("CLAUDE_CONFIG_DIR=/Users/me/.claude-work");
+      fireEvent.change(env, { target: { value: "CLAUDE_CONFIG_DIR=/Users/me/.claude-other" } });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Apply" })));
+      expect(commands.savedEnv).toEqual([["claude-work", { CLAUDE_CONFIG_DIR: "/Users/me/.claude-other" }]]);
+      fireEvent.click(within(row("Claude Work")).getByRole("button", { name: "Remove" }));
+      const confirm = await screen.findByRole("dialog", { name: "Remove Claude Work" });
+      fireEvent.click(within(confirm).getByRole("button", { name: "Remove" }));
+      await waitFor(() => expect(commands.removeCustom).toHaveBeenCalledWith("claude-work"));
+    });
+
+    it("shows a copy with the logo of the agent it copies", async () => {
+      const commands = new FakeCommands();
+      commands.list = [claude(), copy(), customProvider()];
+      openList(commands);
+      await waitFor(() => expect(row("Claude Work")).toBeInTheDocument());
+      expect(item("Claude Work").querySelector("svg")?.innerHTML).toBe(logo("agent-claude"));
+      expect(row("Claude Work").querySelector("header svg")?.innerHTML).toBe(logo("agent-claude"));
+      expect(item("Mine").querySelector("svg")?.innerHTML).toBe(logo("toolwindow-agents"));
+    });
   });
 });

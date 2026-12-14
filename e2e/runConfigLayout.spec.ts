@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { BeforeLaunchTask } from "../src/bindings";
-import { expect, test } from "./fixtures";
+import { expect, ipcCalls, stubDesktop, test } from "./fixtures";
 
 test("expands VM options beside the field and returns edited text to the configuration", async ({
   workbench: page,
@@ -63,6 +63,116 @@ test("expands VM options beside the field and returns edited text to the configu
   await editor.press("Control+Enter");
   await expect(expanded).toBeHidden();
   await expect(field).toHaveValue(original + "\n-Ddemo.mode=local");
+});
+
+async function openComposeConfigurations(page: Page) {
+  await page.evaluate(async () => {
+    const projectModule = "/src/platform/project.ts";
+    const runModule = "/src/features/run/store.ts";
+    const { useProject } = await import(/* @vite-ignore */ projectModule);
+    const { useRun } = await import(/* @vite-ignore */ runModule);
+    const target = {
+      id: "stack",
+      kind: "compose",
+      name: "Shared service",
+      ports: ["8019:8069"],
+      runOptions: "--no-deps",
+    };
+    useProject.setState({
+      settings: { ...useProject.getState().settings, run: { defaultTarget: target.id }, runTargets: [target] },
+    });
+    const base = {
+      kind: "shell",
+      command: "echo",
+      args: [],
+      env: {},
+      cwd: null,
+      detected: false,
+      isTest: false,
+      debugAdapter: null,
+    };
+    useRun.setState({
+      configs: [
+        { ...base, id: "blue", name: "Blue" },
+        { ...base, id: "green", name: "Green" },
+        { ...base, id: "staging", name: "Staging", target: target.id },
+      ],
+      loaded: true,
+      editorOpen: true,
+      editTarget: "green",
+    });
+  });
+}
+
+test("changing Run on drops the old Compose pair but leaves siblings and the target alone", async ({
+  workbench: page,
+}) => {
+  await openComposeConfigurations(page);
+  const dialog = page.getByRole("dialog", { name: "Run/Debug Configurations", exact: true });
+  const inherit = dialog.getByRole("checkbox", { name: "Inherit ports and run options from target" });
+  const ports = dialog.getByRole("textbox", { name: "Published ports" });
+  const options = dialog.getByRole("textbox", { name: "Run options" });
+  await expect(inherit).toBeChecked();
+  await inherit.uncheck();
+  await ports.fill("8020:8069");
+  await options.fill("");
+  await dialog.getByRole("treeitem", { name: /^Blue/ }).click();
+  await expect(ports).toHaveValue("8019:8069");
+  await expect(options).toHaveValue("--no-deps");
+  await dialog.getByRole("treeitem", { name: /^Green/ }).click();
+  await expect(ports).toHaveValue("8020:8069");
+  await expect(options).toHaveValue("");
+  const runOn = dialog.getByRole("button", { name: "Run on", exact: true });
+  await runOn.click();
+  await page.getByRole("option", { name: "Local machine", exact: true }).click();
+  await expect(inherit).toHaveCount(0);
+  await runOn.click();
+  await page.getByRole("option", { name: "Shared service", exact: true }).click();
+  await expect(inherit).toBeChecked();
+  await expect(ports).toHaveValue("8019:8069");
+  await expect(options).toHaveValue("--no-deps");
+});
+
+test("overlapping Compose host ports warn without blocking the run configuration", async ({ workbench: page }) => {
+  await stubDesktop(page);
+  await page.evaluate(() => {
+    let saved: unknown = [];
+    window.__ipc.handlers.run_save_configs = ({ configs }) => {
+      saved = configs;
+    };
+    window.__ipc.handlers.run_configs = () => saved;
+  });
+  await openComposeConfigurations(page);
+  const dialog = page.getByRole("dialog", { name: "Run/Debug Configurations", exact: true });
+  const ports = dialog.getByRole("textbox", { name: "Published ports" });
+  const inherit = dialog.getByRole("checkbox", { name: "Inherit ports and run options from target" });
+  const warning = dialog.getByRole("status").filter({ hasText: "is also published by" });
+  await expect(ports).toHaveValue("8019:8069");
+  await expect(warning).toBeVisible();
+  await inherit.uncheck();
+  await ports.fill("8019:80");
+  await expect(warning).toContainText("8019/TCP");
+  await expect(warning).toContainText("Blue, Staging");
+  await expect(warning).not.toContainText("Green");
+  await expect(dialog.getByRole("button", { name: "Apply", exact: true })).toBeEnabled();
+  await expect(dialog.getByRole("button", { name: "Run", exact: true })).toBeEnabled();
+  await ports.fill("8020:80");
+  await expect(warning).toHaveCount(0);
+  await dialog.getByRole("treeitem", { name: /^Blue/ }).click();
+  await expect(warning).toContainText("Staging");
+  await expect(warning).not.toContainText("Green");
+  await dialog.getByRole("treeitem", { name: /^Green/ }).click();
+  await dialog.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect
+    .poll(() => ipcCalls(page, "run_save_configs"))
+    .toMatchObject([
+      {
+        configs: expect.arrayContaining([
+          expect.objectContaining({ id: "green", composeOverride: { ports: ["8020:80"], runOptions: "--no-deps" } }),
+        ]),
+      },
+    ]);
+  await expect(dialog).toBeVisible();
 });
 
 async function openConfigurations(page: Page, target?: string, beforeLaunch?: BeforeLaunchTask[]) {
@@ -295,6 +405,53 @@ test("run configuration fields share a control column including the name", async
   const boxes = await Promise.all(fields.map((field) => field.boundingBox()));
   for (const box of boxes) expect(box!.x).toBeCloseTo(boxes[0]!.x, 0);
   expect(boxes[0]!.width).toBeGreaterThan(80);
+});
+
+test("on Linux, Python configuration fields stay aligned with long arguments when resizing", async ({
+  workbench: page,
+}) => {
+  const args = '-c "conf/development settings.conf" -d DEMO_DEVELOPMENT -u demo_module --log-level debug';
+  await page.evaluate(async (args) => {
+    // WebKitGTK's subgrid tracks shift with a scrollbar (#7469): Linux has its own fixed label column.
+    document.documentElement.dataset.os = "linux";
+    const store = "/src/features/run/store.ts";
+    const types = "/src/features/run/types.ts";
+    const { useRun } = await import(/* @vite-ignore */ store);
+    const { newConfigOfType, typeFor, withParams } = await import(/* @vite-ignore */ types);
+    const type = typeFor("python")!;
+    const base = newConfigOfType(type, []);
+    const config = withParams(
+      { ...base, name: "Python demo", target: "development", env: { APP_ENV: "development" } },
+      { ...base.params, script: "src/main.py", args },
+      type,
+    );
+    useRun.setState({ configs: [config], selectedId: config.id, loaded: true, editorOpen: true });
+  }, args);
+
+  const dialog = page.getByRole("dialog", { name: "Run/Debug Configurations", exact: true });
+  const content = dialog.locator("#run-config-content");
+  const argumentField = dialog.getByRole("textbox", { name: "Arguments", exact: true });
+  const fields = ["Name", "Arguments", "Working directory", "Environment variables"].map((name) =>
+    dialog.getByRole("textbox", { name, exact: true }),
+  );
+  for (const field of fields) await expect(field).toBeVisible();
+  await expect(argumentField).toHaveValue(args);
+  const initial = (await content.boundingBox())!;
+  const argumentsBeforeResize = (await argumentField.boundingBox())!;
+  const offset = argumentsBeforeResize.x - initial.x;
+
+  const grip = (await dialog.getByRole("separator", { name: "Resize", exact: true }).boundingBox())!;
+  await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(grip.x - 160, grip.y - 180, { steps: 5 });
+  await page.mouse.up();
+
+  const resized = (await content.boundingBox())!;
+  expect(resized.width).toBeLessThan(initial.width);
+  expect((await argumentField.boundingBox())!.width).toBeLessThan(argumentsBeforeResize.width);
+  const boxes = await Promise.all(fields.map((field) => field.boundingBox()));
+  for (const box of boxes) expect(box!.x - resized.x).toBeCloseTo(offset, 0);
+  await expect(argumentField).toHaveValue(args);
 });
 
 test("resizing the configuration dialog grows its panes and keeps the footer visible", async ({ workbench: page }) => {

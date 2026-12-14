@@ -76,15 +76,15 @@ fn bundled_lombok_replaces_legacy_installs_on_every_platform_without_downloads()
             fs::create_dir_all(legacy.parent().unwrap()).unwrap();
             fs::write(&legacy, b"old official agent").unwrap();
             fs::write(env.root.join("lombok").join(MANIFEST), r#"{"version":"1.18.48"}"#).unwrap();
-            let previous = env.root.join("lombok/bin/lombok-1.18.48-openidea.2.jar");
+            let previous = env.root.join("lombok/bin/lombok-1.18.48-openidea.3.jar");
             fs::write(&previous, b"previous bundled agent").unwrap();
             let tools = Tools::with_paths(env.root.clone(), OsString::new(), Platform { os, arch });
             let info = tools.info("lombok", &[]).unwrap();
             let path = managed_bundle(env.root.parent().unwrap(), "lombok").unwrap();
             assert_eq!(info.status, ToolStatus::Installed);
-            assert_eq!(info.version.as_deref(), Some("1.18.48-openidea.3"));
+            assert_eq!(info.version.as_deref(), Some("1.18.48-openidea.4"));
             assert_eq!(info.path, Some(path.clone().into()));
-            assert_eq!(path.file_name().unwrap(), "lombok-1.18.48-openidea.3.jar");
+            assert_eq!(path.file_name().unwrap(), "lombok-1.18.48-openidea.4.jar");
             assert!(!info.can_install && !info.can_uninstall);
             assert_eq!(tools.unavailable_reason(registry::find("lombok").unwrap()), None);
             assert_eq!(fs::read(&legacy).unwrap(), b"old official agent", "other windows may still use it");
@@ -197,8 +197,9 @@ fn interchangeable_servers_list_their_alternatives() {
         assert_eq!(find(&list, name).alternatives, python);
     }
     assert_eq!(find(&list, "vtsls").alternatives, ["vtsls", "typescript-language-server"]);
-    for name in ["jdtls", "java-analyzer", "kmp-lsp"] {
-        assert_eq!(find(&list, name).alternatives, ["jdtls", "java-analyzer", "kmp-lsp"]);
+    let java = ["java-analyzer", "jdtls", "kmp-lsp"];
+    for name in java {
+        assert_eq!(find(&list, name).alternatives, java);
         assert_eq!(find(&list, name).languages, if name == "kmp-lsp" { &["Java", "Kotlin"][..] } else { &["Java"] });
     }
     for name in ["kotlin-lsp", "kotlin-language-server"] {
@@ -640,6 +641,52 @@ exit 1"#,
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(calls.lines().count(), 1, "{calls}");
     assert!(!calls.contains("registry.npmjs.org"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn vue_installs_the_selected_release_without_replacing_other_projects() {
+    let env = Env::new();
+    env.script(&env.sys, "node", "exit 0");
+    env.script(
+        &env.sys,
+        "npm",
+        r#"prefix=""; version=""
+for arg in "$@"; do
+  [ "$previous" = "--prefix" ] && prefix="$arg"
+  case "$arg" in
+    @vue/language-server@3.0.x) version=3.0.8;;
+    @vue/language-server@3.1.2) version=3.1.2;;
+    @vue/language-server@latest) version=3.2.0;;
+  esac
+  previous="$arg"
+done
+[ -n "$version" ] || exit 1
+/bin/mkdir -p "$prefix/node_modules/.bin" "$prefix/node_modules/@vue/language-server"
+printf '{"version":"%s"}\n' "$version" > "$prefix/node_modules/@vue/language-server/package.json"
+printf '#!/bin/sh\necho %s\n' "$version" > "$prefix/node_modules/.bin/vue-language-server"
+/bin/chmod +x "$prefix/node_modules/.bin/vue-language-server""#,
+    );
+    let project = env._tmp.path().join("vue-two");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("package.json"), r#"{"dependencies":{"vue":"^2.7.16"}}"#).unwrap();
+    let tools = env.tools();
+    let legacy = tools.clone().with_work_dir(Some(project));
+    let manual = legacy
+        .clone()
+        .with_downloads(ToolDownloadSettings { vue_language_server_version: "3.1.2".into(), ..Default::default() });
+    let install = |tools: &Tools| tools.install(vue::SERVER, &langs(), &CancellationToken::new(), &|_| {}).unwrap();
+    let stable_info = install(&tools);
+    let legacy_info = install(&legacy);
+    let manual_info = install(&manual);
+    assert_eq!(stable_info.version.as_deref(), Some("3.2.0"));
+    assert_eq!(legacy_info.version.as_deref(), Some("3.0.8"));
+    assert_eq!(manual_info.version.as_deref(), Some("3.1.2"));
+    let path = |release| vue::managed_command(env.root.parent().unwrap(), release);
+    assert_eq!(legacy_info.path.as_deref(), Some(path("3.0.x").as_path()));
+    assert_eq!(manual_info.path.as_deref(), Some(path("3.1.2").as_path()));
+    assert_eq!(tools.info_for(vue::SERVER, None).unwrap().version.as_deref(), Some("3.2.0"));
+    assert_eq!(legacy.info_for(vue::SERVER, None).unwrap().version.as_deref(), Some("3.0.8"));
 }
 
 /// Servers that load TypeScript as a library get one with its JS API: `@latest`
@@ -1124,6 +1171,28 @@ fn rust_analyzer_prefers_rustup_and_installs_component() {
 
 #[cfg(unix)]
 #[test]
+fn rustup_checks_and_installs_the_component_for_the_projects_toolchain() {
+    let _guard = RUST_ANALYZER_INSTALL.lock();
+    let env = Env::new();
+    let project = env.sys.parent().unwrap().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.100.1\"\n").unwrap();
+    // Both act on the toolchain `rust-toolchain.toml` selects, so they must run in the project.
+    env.script(
+        &env.sys,
+        "rustup",
+        "test -f rust-toolchain.toml && test \"$*\" = 'component add rust-analyzer' && : > added",
+    );
+    env.script(&env.sys, "rust-analyzer", "test -f added && echo 'rust-analyzer 1.100.1'");
+    let tools = env.tools().with_work_dir(Some(project.clone()));
+    assert_eq!(tools.info("rust-analyzer", &langs()).unwrap().status, ToolStatus::Missing);
+    tools.install("rust-analyzer", &langs(), &CancellationToken::new(), &|_| {}).unwrap();
+    let info = tools.info("rust-analyzer", &langs()).unwrap();
+    assert_eq!((info.status, info.version.as_deref()), (ToolStatus::Installed, Some("1.100.1")));
+}
+
+#[cfg(unix)]
+#[test]
 fn rust_analyzer_managed_copy_survives_rustup_becoming_available() {
     let _guard = RUST_ANALYZER_INSTALL.lock();
     let env = Env::new();
@@ -1340,6 +1409,36 @@ fn a_cancelled_install_leaves_the_previous_one_in_place() {
     assert!(aside.join("old").exists(), "the previous install is moved aside");
 }
 
+#[test]
+fn moving_a_locked_tool_folder_is_retried_until_it_is_free() {
+    let cancel = CancellationToken::new();
+    let delays = [std::time::Duration::ZERO; 3];
+    let locked = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let mut tries = 0;
+    let result = retry_while_locked(&cancel, &delays, locked, || {
+        tries += 1;
+        if tries < 3 { Err(denied()) } else { Ok(tries) }
+    });
+    assert_eq!(result.unwrap(), 3);
+
+    let mut tries = 0;
+    let result: std::io::Result<()> = retry_while_locked(&cancel, &delays, locked, || {
+        tries += 1;
+        Err(denied())
+    });
+    assert!(result.is_err());
+    assert_eq!(tries, 4, "the first try and one per delay");
+
+    let mut tries = 0;
+    let result: std::io::Result<()> = retry_while_locked(&cancel, &delays, locked, || {
+        tries += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    });
+    assert!(result.is_err());
+    assert_eq!(tries, 1, "other errors are not retried");
+}
+
 /// An npm tool the IDE installed is offered the version the user's npm registry has now.
 #[cfg(unix)]
 #[test]
@@ -1437,6 +1536,27 @@ esac"#,
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn advertised_checksum_must_be_read_and_match_an_entry() {
+    let env = Env::new();
+    let cancel = CancellationToken::new();
+    let download = sources::Download {
+        version: "1".into(),
+        name: "tool.zip".into(),
+        url: "https://example.test/tool.zip".into(),
+        size: None,
+        sha256: None,
+        checksum_url: Some("https://example.test/checksums".into()),
+    };
+    for script in ["exit 1", "echo missing"] {
+        env.script(&env.sys, "curl", script);
+        let http = env.tools().http().unwrap();
+        assert!(expected_sha256(&http, &download, &cancel).is_err());
+        assert!(http.get_text("http://example.test/tool.zip", &cancel).unwrap_err().message.contains("HTTPS"));
+    }
+}
+
 /// A mirror may only deliver bytes something can vouch for; the official host may not.
 #[test]
 fn a_mirror_never_installs_what_it_alone_vouches_for() {
@@ -1528,4 +1648,116 @@ fn an_npm_tsserver_plugin_is_installed_at_its_pinned_version_only() {
     fs::write(pkg.join("package.json"), r#"{"version":"0.0.1"}"#).unwrap();
     assert_eq!(status().status, ToolStatus::Missing);
     assert_eq!(managed_npm_plugin(app_data, "css-modules-kit"), None);
+}
+
+#[test]
+fn netcoredbg_is_installable_only_where_samsung_publishes_a_build() {
+    for (os, arch, no_build) in [
+        (Os::Mac, platform::Arch::Arm64, None),
+        (Os::Mac, platform::Arch::X64, Some("for Intel Macs")),
+        (Os::Linux, platform::Arch::X64, None),
+        (Os::Linux, platform::Arch::Arm64, None),
+        (Os::Windows, platform::Arch::X64, None),
+        (Os::Windows, platform::Arch::Arm64, Some("for Windows on ARM64")),
+    ] {
+        let env = Env::new();
+        // curl exists, so a platform with a build is installable.
+        let curl = env.sys.join(if os == Os::Windows { "curl.exe" } else { "curl" });
+        fs::write(&curl, "").unwrap();
+        #[cfg(unix)]
+        archive::make_executable(&curl).unwrap();
+        let path = std::env::join_paths([&env.sys]).unwrap();
+        let tools = Tools::with_paths(env.root.clone(), path, Platform { os, arch });
+        let info = tools.info("netcoredbg", &langs()).unwrap();
+        let reason = info.unavailable_reason.unwrap_or_default();
+        match no_build {
+            Some(platform) => {
+                assert!(!info.can_install, "{os:?} {arch:?}");
+                assert!(reason.contains(platform) && reason.contains("Build it from source"), "{reason}");
+                // Refused before anything is downloaded, so offline says the same.
+                let error = tools.install("netcoredbg", &langs(), &CancellationToken::new(), &|_| {}).unwrap_err();
+                assert_eq!(error.message, reason);
+            }
+            None => assert!(!reason.contains("netcoredbg"), "{os:?} {arch:?}: {reason}"),
+        }
+    }
+}
+
+#[test]
+fn an_intel_mac_cannot_install_an_arm64_only_release() {
+    let method = registry::find("netcoredbg").unwrap().method;
+    for (arch, buildable) in [(platform::Arch::X64, false), (platform::Arch::Arm64, true)] {
+        let env = Env::new();
+        // No curl on the fake PATH: a platform with a build asks for it, one without says so.
+        let tools = Tools::with_paths(env.root.clone(), OsString::new(), Platform { os: Os::Mac, arch });
+        let reason = tools.method_missing(method).unwrap();
+        assert_eq!(reason.contains("curl"), buildable, "{reason}");
+    }
+}
+
+/// The Rust server fallback languages use: listed with their language, installable
+/// from GitHub releases, and covered for every platform they publish a build for.
+#[test]
+fn rust_server_fallbacks_are_listed_with_their_language_and_installable() {
+    let env = Env::new();
+    env.script(&env.sys, "curl", "exit 0");
+    let tools = env.tools();
+    let list = tools.list(&langs());
+    let (name, command, language, homepage) = ("shuck", "shuck", "Shell Script", "https://github.com/ewhauser/shuck");
+    let info = find(&list, name);
+    assert_eq!(info.command, command, "{name}");
+    assert_eq!(info.languages, [language], "{name}");
+    assert_eq!(info.homepage.as_deref(), Some(homepage), "{name}");
+    assert_eq!(info.status, ToolStatus::Missing, "{name}");
+    assert!(info.can_install, "{name}: {}", info.unavailable_reason.clone().unwrap_or_default());
+    assert!(!info.alternatives.is_empty(), "{name}: the primary server it stands in for");
+}
+
+/// Asset rules stay honest: every rule picks a file the server actually publishes,
+/// and platforms without a native build (shuck on x64 macOS) are not installable.
+#[test]
+fn rust_server_release_assets_match_published_builds() {
+    let mac_arm = Platform { os: Os::Mac, arch: platform::Arch::Arm64 };
+    let mac_x64 = Platform { os: Os::Mac, arch: platform::Arch::X64 };
+    let linux_arm = Platform { os: Os::Linux, arch: platform::Arch::Arm64 };
+    let linux_x64 = Platform { os: Os::Linux, arch: platform::Arch::X64 };
+    let win_x64 = Platform { os: Os::Windows, arch: platform::Arch::X64 };
+
+    let published = |spec_name: &str, platform: Platform| {
+        let spec = registry::find(spec_name).unwrap();
+        let Method::Release { assets, .. } = spec.method else { panic!("{spec_name} is not a release tool") };
+        assets
+            .iter()
+            .filter(|r| r.os == platform.os && r.arch.is_none_or(|a| a == platform.arch))
+            .map(|r| r.pattern)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    // shuck publishes no x64 macOS build: nothing must be selected there.
+    assert_eq!(published("shuck", mac_x64), "");
+    assert!(published("shuck", mac_arm).contains("shuck-cli-aarch64-apple-darwin.tar.xz"));
+    assert!(published("shuck", linux_arm).contains("shuck-cli-aarch64-unknown-linux-gnu.tar.xz"));
+    assert!(published("shuck", linux_x64).contains("shuck-cli-x86_64-unknown-linux-gnu.tar.xz"));
+    assert!(published("shuck", win_x64).contains("shuck-cli-x86_64-pc-windows-msvc.zip"));
+}
+
+#[cfg(unix)]
+#[test]
+fn netcoredbg_on_path_or_in_settings_is_used_without_a_prebuilt_release() {
+    let env = Env::new();
+    env.script(&env.sys, "netcoredbg", "echo");
+    let chosen = env.sys.join("netcoredbg");
+    let intel = Platform { os: Os::Mac, arch: platform::Arch::X64 };
+    let path = std::env::join_paths([&env.sys]).unwrap();
+    let info = Tools::with_paths(env.root.clone(), path, intel).info("netcoredbg", &langs()).unwrap();
+    assert_eq!(info.status, ToolStatus::OnPath);
+    assert_eq!(info.path, Some(chosen.clone().into()));
+
+    let info = Tools::with_paths(env.root.clone(), OsString::new(), intel)
+        .with_custom_paths([("netcoredbg".to_owned(), chosen.clone())].into())
+        .info("netcoredbg", &langs())
+        .unwrap();
+    assert_eq!(info.status, ToolStatus::Custom);
+    assert_eq!(info.path, Some(chosen.into()));
 }

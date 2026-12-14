@@ -15,13 +15,22 @@
  * its requests only from the frames of editor panels. Overlays
  * (`[[contributes.overlays]]`) load theirs with `?openidea=overlay` and get
  * `openidea.overlay` the same way, and dialogs (`[[contributes.dialogs]]`,
- * `?openidea=dialog`) `openidea.dialog`.
+ * `?openidea=dialog`) `openidea.dialog`, run-configuration forms
+ * (`[[contributes.runConfigTypes]]`, `?openidea=run-config`) `openidea.runConfig`,
+ * keyed web editor tabs (`[[contributes.webTabs]]`, `?openidea=web-tab`) `openidea.tab`,
+ * and progress bar skins (`[[contributes.progressBar]]`, `?openidea=progress`)
+ * `openidea.progress`.
  */
 (initialTheme) => {
   const TAG = "openidea-view";
   const listeners = [];
   const themeListeners = [];
   const documentListeners = [];
+  const runConfigListeners = [];
+  const tabListeners = [];
+  const progressListeners = [];
+  const fileDropListeners = [];
+  const fileDragStateListeners = [];
   const editorListeners = {
     target: [],
     viewport: [],
@@ -34,11 +43,17 @@
   const editorPanel = /(?:^|[?&])openidea=editor-panel(?:&|$)/.test(location.search.slice(1));
   const overlayFrame = /(?:^|[?&])openidea=overlay(?:&|$)/.test(location.search.slice(1));
   const dialogFrame = /(?:^|[?&])openidea=dialog(?:&|$)/.test(location.search.slice(1));
+  const runConfigFrame = /(?:^|[?&])openidea=run-config(?:&|$)/.test(location.search.slice(1));
+  const webTabFrame = /(?:^|[?&])openidea=web-tab(?:&|$)/.test(location.search.slice(1));
+  const progressFrame = /(?:^|[?&])openidea=progress(?:&|$)/.test(location.search.slice(1));
   const pending = new Map();
   const root = document.documentElement;
   let theme = null;
   let applied = [];
   let nextCall = 1;
+  let progressDocument;
+  let progressPort;
+  let progressReady;
 
   const safely = (fn, value) => {
     try {
@@ -70,6 +85,13 @@
       pending.set(id, { resolve, reject });
       window.parent.postMessage({ tag: TAG, call: id, op, args }, "*", transfer || []);
     });
+  const sendProgressReady = () => call("progress.ready", { ready: progressReady, documentVersion: progressDocument });
+  if (progressFrame) {
+    window.addEventListener("pagehide", () => progressPort?.postMessage(null));
+  }
+  window.addEventListener("pagehide", () => {
+    if (fileDropListeners.length > 0) window.parent.postMessage({ tag: TAG, fileDrop: false }, "*");
+  });
 
   const bytesOf = async (data) => {
     if (typeof data === "string") return new TextEncoder().encode(data);
@@ -93,6 +115,21 @@
   const notifyFocus = () => window.parent.postMessage({ tag: TAG, focus: true }, "*");
   window.addEventListener("focus", notifyFocus);
   window.addEventListener("pointerdown", notifyFocus, true);
+
+  // A sandboxed page can't focus a field before the user acts on it (WebKit ignores `autofocus`
+  // and `focus()` there), so a key typed while nothing in the page has the focus goes to the
+  // page's `autofocus` field, as it would have had the field kept the focus.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key === "Tab" || e.key === "Escape") return;
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement) return;
+      const field = document.querySelector("[autofocus]");
+      if (field && typeof field.focus === "function") field.focus();
+    },
+    true,
+  );
 
   // IDE shortcuts (Save, Close, Find Action…) pressed while the page has focus:
   // the ones the page left alone go to the workbench. Editing keys stay here.
@@ -122,10 +159,25 @@
       if (p) "error" in m ? p.reject(new Error(String(m.error))) : p.resolve(m.value);
     } else if (m.document) {
       for (const l of documentListeners) safely(l, m.document);
+    } else if (runConfigFrame && m.runConfig && typeof m.runConfig === "object") {
+      for (const l of runConfigListeners) safely(l, m.runConfig);
+    } else if (webTabFrame && m.webTab && typeof m.webTab === "object") {
+      for (const l of tabListeners) safely(l, m.webTab);
+    } else if (progressFrame && typeof m.progressDocument === "number") {
+      progressDocument = m.progressDocument;
+      progressPort = e.ports[0];
+      if (progressReady !== undefined) void sendProgressReady();
+    } else if (progressFrame && "progress" in m && typeof m.progress === "object") {
+      for (const l of [...progressListeners]) safely(l, m.progress);
     } else if (editorPanel && typeof m.editor === "string") {
       // Only those lists: not `constructor` and the like.
       const list = editorListeners[m.editor];
       if (Array.isArray(list)) for (const l of list) safely(l, m.value);
+    } else if (Array.isArray(m.fileDrop)) {
+      for (const l of [...fileDropListeners]) safely(l, m.fileDrop);
+    } else if (m.fileDragState && typeof m.fileDragState === "object" && typeof m.fileDragState.active === "boolean") {
+      const state = { active: m.fileDragState.active };
+      for (const l of [...fileDragStateListeners]) safely(l, state);
     } else if (typeof m.text === "string") {
       for (const l of listeners) safely(l, m.text);
     }
@@ -203,10 +255,50 @@
     place: ({ anchor, width, height } = {}) => call("overlay.place", { anchor, width, height }),
   });
 
+  /** The run configuration being edited (`[[contributes.runConfigTypes]]`). */
+  const runConfigApi = Object.freeze({
+    get: () => call("runConfig.get"),
+    patch: (patch) => call("runConfig.patch", { patch }),
+    setErrors: (errors) => call("runConfig.setErrors", { errors }),
+    setHeight: (height) => call("runConfig.setHeight", { height: Number(height) }),
+    onChange: listen(runConfigListeners),
+  });
+
+  /** The keyed web editor tab hosting this page (`[[contributes.webTabs]]`, API 1.23). */
+  const tabApi = Object.freeze({
+    /** `{ tabId, key, title, params, visible }` of this tab. */
+    get: () => call("tab.get"),
+    /** Called when `title`, `params`, or `visible` changes. */
+    onChange: listen(tabListeners),
+    /** Closes this tab. */
+    close: () => call("tab.close"),
+  });
+
+  /** The operation this progress skin shows (`[[contributes.progressBar]]`). */
+  const progressApi = Object.freeze({
+    /** `{ title, message, fraction, done }`: `fraction` is 0..1 or null while the task can't say. */
+    get: () => call("progress.get"),
+    /** Called with changes at most once a frame. Returns an unsubscribe function. */
+    onChange: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      const listener = (value) => fn(value);
+      progressListeners.push(listener);
+      return () => {
+        const i = progressListeners.indexOf(listener);
+        if (i !== -1) progressListeners.splice(i, 1);
+      };
+    },
+    /** Show the skin after drawing, or pass false to restore the native indicator. */
+    ready: (ready = true) => {
+      progressReady = ready !== false;
+      return progressDocument === undefined ? Promise.resolve(null) : sendProgressReady();
+    },
+  });
+
   window.openidea = Object.freeze({
-    /** To the plugin's code (`ViewEvent::Message`). */
+    /** To the plugin's code (`ViewEvent::Message`, or `ViewEvent::TabMessage` inside a web tab). */
     postMessage: (text) => window.parent.postMessage({ tag: TAG, text: String(text) }, "*"),
-    /** From the plugin's code (`host::post_view_message`). */
+    /** From the plugin's code (`host::post_view_message`, or `host::post_tab_message` inside a web tab). */
     onMessage: (fn) => {
       if (typeof fn === "function") listeners.push(fn);
     },
@@ -228,8 +320,39 @@
     },
     /** Asks the user for a file; resolves with `{ name, data }` (bytes), or null when cancelled. */
     openFile: ({ filters } = {}) => call("openFile", { filters }),
+    /**
+     * Opts this frame into receiving dropped files (`Array<{ name, data }>`).
+     * Returns an unsubscribe function; when all listeners unsubscribe, default
+     * IDE file-drop handling resumes.
+     */
+    onFileDrop: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      const listener = (files) => fn(files);
+      const wasEmpty = fileDropListeners.length === 0;
+      fileDropListeners.push(listener);
+      if (wasEmpty) window.parent.postMessage({ tag: TAG, fileDrop: true }, "*");
+      return () => {
+        const i = fileDropListeners.indexOf(listener);
+        if (i === -1) return;
+        fileDropListeners.splice(i, 1);
+        if (fileDropListeners.length === 0) window.parent.postMessage({ tag: TAG, fileDrop: false }, "*");
+      };
+    },
+    /** Called with `{ active: boolean }` while files are dragged over this frame. Returns an unsubscribe function. */
+    onFileDragState: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      const listener = (state) => fn(state);
+      fileDragStateListeners.push(listener);
+      return () => {
+        const i = fileDragStateListeners.indexOf(listener);
+        if (i !== -1) fileDragStateListeners.splice(i, 1);
+      };
+    },
     ...(editorPanel ? { editor: editorApi } : {}),
     ...(overlayFrame ? { overlay: overlayApi } : {}),
     ...(dialogFrame ? { dialog: Object.freeze({ close: () => call("dialog.close") }) } : {}),
+    ...(runConfigFrame ? { runConfig: runConfigApi } : {}),
+    ...(webTabFrame ? { tab: tabApi } : {}),
+    ...(progressFrame ? { progress: progressApi } : {}),
   });
 };

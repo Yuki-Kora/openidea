@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorSelection, EditorState, StateEffect, type Extension } from "@codemirror/state";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
+import { java } from "@codemirror/lang-java";
 import type { CompletionItem } from "@/bindings";
 import { remoteChange, type EditorDocContext } from "@/editor/api";
 import { lspDoc } from "./lsp";
+import * as signature from "./signature";
 import { insertTab, tabOut, tabOutOfScope } from "@/editor/core/cm/smartKeys";
 import {
   completionSymbolKind,
@@ -22,10 +24,13 @@ import {
   explicitCompletion,
   makeCompletion,
   matchRanges,
+  mergeResults,
   completionValidFor,
   pruneItems,
   positionCompletionInfo,
+  compareNearest,
   sortAlphabetically,
+  sortByNearest,
 } from "./completion";
 import {
   acceptCompletion,
@@ -34,6 +39,7 @@ import {
   currentCompletions,
   snippet,
   startCompletion,
+  type CompletionResult,
   type CompletionSource,
 } from "@codemirror/autocomplete";
 import { useProject } from "@/platform/project";
@@ -246,6 +252,14 @@ describe("completion helpers", () => {
     expect(triggerCharacter("if (", "java")).toBeNull();
     expect(triggerCharacter("foo(", "kotlin")).toBeNull();
     expect(triggerCharacter("foo(")).toBeNull();
+    // `new ` opens the class lookup in Java, as in IDEA.
+    expect(triggerCharacter("Foo foo = new ", "java")).toBe(" ");
+    expect(triggerCharacter("return new ", "java")).toBe(" ");
+    expect(triggerCharacter("new ", "java")).toBe(" ");
+    expect(triggerCharacter("renew ", "java")).toBeNull();
+    expect(triggerCharacter("a.new ", "java")).toBeNull();
+    expect(triggerCharacter("new  ", "java")).toBeNull();
+    expect(triggerCharacter("x = new ", "kotlin")).toBeNull();
   });
 
   it("finds identifier ends", () => {
@@ -303,9 +317,48 @@ describe("applying completions", () => {
   ])("applies a Java interface completion in $doc", ({ doc, prefix, label, expected }) => {
     const { view, req, pos } = setup(doc);
     const suggestion = item({ label, kind: "interface", insertText: `${label} `, isSnippet: true });
-    apply(view, makeCompletion(suggestion, { ...req, language: "java" }), pos - prefix.length);
+    apply(view, makeCompletion(suggestion, { ...req, languageId: "java" }), pos - prefix.length);
     expect(view.state.doc.toString()).toBe(expected.replace("|", ""));
     expect(view.state.selection.main.head).toBe(expected.indexOf("|"));
+  });
+
+  it.each([
+    {
+      name: "break in a switch case",
+      doc: "switch (c) {\n  case A:\n    bre|\n  default:\n}",
+      label: "break",
+      expected: "switch (c) {\n  case A:\n    break;|\n  default:\n}",
+    },
+    {
+      name: "continue in a loop",
+      doc: "for (var e : list) {\n  if (e == null) cont|\n}",
+      label: "continue",
+      expected: "for (var e : list) {\n  if (e == null) continue;|\n}",
+    },
+    {
+      name: "break inside a labeled loop, which can name the label",
+      doc: "outer:\nfor (int i = 0; i < n; i++) {\n  while (true) {\n    bre|\n  }\n}",
+      label: "break",
+      expected: "outer:\nfor (int i = 0; i < n; i++) {\n  while (true) {\n    break |\n  }\n}",
+    },
+    { name: "break before its semicolon", doc: "bre|;", label: "break", expected: "break|;" },
+    { name: "break before a label", doc: "bre| outer;", label: "break", expected: "break| outer;" },
+  ])("completes a Java $name as IDEA does (#7358)", ({ doc, label, expected }) => {
+    const { view, req, pos } = setup(doc);
+    const typed = doc.slice(0, doc.indexOf("|")).match(/\w+$/)![0];
+    apply(
+      view,
+      makeCompletion(item({ label, kind: "keyword", insertText: label }), { ...req, languageId: "java" }),
+      pos - typed.length,
+    );
+    expect(view.state.doc.toString()).toBe(expected.replace("|", ""));
+    expect(view.state.selection.main.head).toBe(expected.indexOf("|"));
+  });
+
+  it("leaves other languages' break alone", () => {
+    const { view, req, pos } = setup("bre|");
+    apply(view, makeCompletion(item({ label: "break", kind: "keyword", insertText: "break" }), req), pos - 3);
+    expect(view.state.doc.toString()).toBe("break");
   });
 
   it("replaces a Java annotation name before its existing arguments with Tab", () => {
@@ -318,7 +371,7 @@ describe("applying completions", () => {
       replaceRange: { start: { line: 0, col: 1 }, end: { line: 0, col: pos } },
       replaceRangeTab: { start: { line: 0, col: 1 }, end: { line: 0, col: 17 } },
     });
-    applyLspCompletion(view, makeCompletion(suggestion, { ...req, language: "java" }), 1, pos, "replace");
+    applyLspCompletion(view, makeCompletion(suggestion, { ...req, languageId: "java" }), 1, pos, "replace");
     expect(view.state.doc.toString()).toBe('@SuppressWarnings("unused")');
     expect(view.state.selection.main.head).toBe(17);
   });
@@ -326,7 +379,7 @@ describe("applying completions", () => {
   it("keeps spacing in a Java annotation attribute completion", () => {
     const { view, req } = setup("@Tag(va|)");
     const suggestion = item({ label: "value", kind: "field", insertText: "value = ", isSnippet: true });
-    apply(view, makeCompletion(suggestion, { ...req, language: "java" }), 5);
+    apply(view, makeCompletion(suggestion, { ...req, languageId: "java" }), 5);
     expect(view.state.doc.toString()).toBe("@Tag(value = )");
     expect(view.state.selection.main.head).toBe(13);
   });
@@ -335,7 +388,7 @@ describe("applying completions", () => {
     const { view, req } = setup("@Ov|\n@Ovpublic void run() {}", "", [EditorState.allowMultipleSelections.of(true)]);
     view.dispatch({ selection: EditorSelection.create([EditorSelection.cursor(3), EditorSelection.cursor(7)]) });
     const suggestion = item({ label: "Override", kind: "interface", insertText: "Override ", isSnippet: true });
-    applyLspCompletion(view, makeCompletion(suggestion, { ...req, language: "java" }), 1, 3, "insert");
+    applyLspCompletion(view, makeCompletion(suggestion, { ...req, languageId: "java" }), 1, 3, "insert");
     expect(view.state.doc.toString()).toBe("@Override\n@Override public void run() {}");
     expect(view.state.selection.ranges.map((r) => r.head)).toEqual([9, 20]);
   });
@@ -508,6 +561,39 @@ describe("applying completions", () => {
     expect(view.state.selection.ranges.map((r) => r.head)).toEqual([9, 19]);
   });
 
+  it.each([false, true])("keeps Java references free of parameter hints with multiple carets: %s", async (multiple) => {
+    const { view, req } = setup(multiple ? "Demo::getOr|\ndemo.getOr" : "Demo::getOr|", "", [
+      EditorState.allowMultipleSelections.of(true),
+    ]);
+    if (multiple) {
+      view.dispatch({
+        selection: EditorSelection.create([
+          EditorSelection.cursor(req.pos),
+          EditorSelection.cursor(view.state.doc.length),
+        ]),
+      });
+    }
+    const hints = vi.spyOn(signature, "triggerSignatureHelp").mockImplementation(() => {});
+    try {
+      const method = item({
+        insertText: "getOrderNo",
+        labelDetail: "()",
+        command: { title: "Show parameter hints", command: "editor.action.triggerParameterHints", arguments: [] },
+      });
+      applyLspCompletion(view, makeCompletion(method, { ...req, languageId: "java" }), 6, req.pos, "insert");
+      const reference = "Demo::getOrderNo";
+      const expected = multiple ? reference + "\ndemo.getOrderNo()" : reference;
+      expect(view.state.doc.toString()).toBe(expected);
+      expect(view.state.selection.ranges.map((range) => range.head)).toEqual(
+        multiple ? [reference.length, expected.length] : [reference.length],
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(hints).not.toHaveBeenCalled();
+    } finally {
+      hints.mockRestore();
+    }
+  });
+
   it("does not register a scope when jumping outside closing brackets is off", () => {
     const { view, req } = setup("service.cr|");
     applyLspCompletion(view, makeCompletion(item(), req), 8, 10, "insert");
@@ -573,6 +659,114 @@ describe("applying completions", () => {
     } finally {
       setInvokeRoute(null);
     }
+  });
+
+  it.each([
+    { doc: "    @Over|\n", label: "Override", kind: "interface" as const, expected: "    @Override\n" },
+    { doc: "for (;;) { brea|\n}", label: "break", kind: "keyword" as const, expected: "for (;;) { break;\n}" },
+  ])("applies Java-specific text for $label in a Java editor", async ({ doc, label, kind, expected }) => {
+    const { view } = setup(doc);
+    setInvokeRoute((cmd) => {
+      if (cmd === "cancel_request") return Promise.resolve(null);
+      if (cmd === "lsp_completion") {
+        const insertText = kind === "interface" ? `${label} ` : label;
+        return Promise.resolve({ isIncomplete: false, items: [item({ label, kind, insertText, isSnippet: true })] });
+      }
+      return Promise.resolve(null);
+    });
+    try {
+      view.dispatch({
+        effects: StateEffect.appendConfig.of([
+          lspDoc.of({ doc: 7234, path: "/p/Demo.java", language: "java", uiMode: "Java", readOnly: false }),
+          completionExtension(),
+        ]),
+      });
+      startCompletion(view);
+      await vi.waitFor(() => expect(currentCompletions(view.state)).toHaveLength(1));
+      // The lookup ignores an accept right after it opens.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(acceptCompletion(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(expected);
+    } finally {
+      setInvokeRoute(null);
+    }
+  });
+
+  it.each([
+    { source: "Demo::getOr|", insertText: "getOrderNo", isSnippet: false, expected: "Demo::getOrderNo" },
+    { source: "Demo::getOr|", insertText: "getOrderNo(${1:index})", isSnippet: true, expected: "Demo::getOrderNo" },
+    { source: "Demo::getOr|", insertText: "getOrderNo$0", isSnippet: true, expected: "Demo::getOrderNo" },
+    {
+      source: "Demo::<String>getOr|",
+      insertText: "getOrderNo",
+      isSnippet: false,
+      expected: "Demo::<String>getOrderNo",
+    },
+    {
+      source: "Demo:: /* getter */ getOr|",
+      insertText: "getOrderNo",
+      isSnippet: false,
+      expected: "Demo:: /* getter */ getOrderNo",
+    },
+    { source: "demo.getOr|", insertText: "getOrderNo", isSnippet: false, expected: "demo.getOrderNo()" },
+    {
+      source: "demo.getOr|::anotherMethod",
+      insertText: "getOrderNo",
+      isSnippet: false,
+      expected: "demo.getOrderNo()::anotherMethod",
+    },
+  ])("accepts $insertText at $source in Java", async ({ source, insertText, isSnippet, expected }) => {
+    const { view } = setup(source, "", [java()]);
+    setInvokeRoute((cmd) =>
+      Promise.resolve(
+        cmd === "lsp_completion"
+          ? {
+              isIncomplete: false,
+              items: [item({ label: "getOrderNo", kind: "method", insertText, isSnippet })],
+            }
+          : null,
+      ),
+    );
+    try {
+      view.dispatch({
+        effects: StateEffect.appendConfig.of([
+          lspDoc.of({ doc: 7512, path: "/p/Demo.java", language: "java", uiMode: "Java", readOnly: false }),
+          completionExtension(),
+        ]),
+      });
+      startCompletion(view);
+      await vi.waitFor(() => expect(currentCompletions(view.state)).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(acceptCompletion(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(expected);
+    } finally {
+      setInvokeRoute(null);
+    }
+  });
+
+  it.each([
+    { prefix: "€pri", name: "€price", isSnippet: false },
+    { prefix: "‿val", name: "‿value", isSnippet: true },
+    { prefix: "get€", name: "get€code", isSnippet: false },
+    { prefix: "co\u200C", name: "co\u200Cde", isSnippet: true },
+  ])("inserts only the Java reference name $name", ({ prefix, name, isSnippet }) => {
+    const qualifier = "Demo::";
+    const { view, req } = setup(`${qualifier}${prefix}|`, "", [java()]);
+    const method = item({
+      kind: "method",
+      label: name,
+      insertText: isSnippet ? name + "(${1:value})" : name,
+      labelDetail: "()",
+      isSnippet,
+    });
+    applyLspCompletion(
+      view,
+      makeCompletion(method, { ...req, languageId: "java" }),
+      qualifier.length,
+      req.pos,
+      "insert",
+    );
+    expect(view.state.doc.toString()).toBe(qualifier + name);
   });
 
   it("lists same-name Java imports from different packages", async () => {
@@ -786,6 +980,95 @@ describe("applying completions", () => {
     });
   }
 
+  it.each(['return render(request, "shop/pro|", context)', '{% include "shop/pro|" %}'])(
+    "keeps the full path range ahead of word templates in %s",
+    async (doc) => {
+      const { view, pos } = setup(doc);
+      const word: CompletionSource = () => ({
+        from: pos - 3,
+        options: [{ label: "todo" }, { label: "date" }],
+        validFor: /^\w*$/,
+      });
+      const path: CompletionSource = () => ({
+        from: pos - "shop/pro".length,
+        options: [{ label: "shop/product_list.html", type: "file" }],
+        validFor: /^[^"'\n]*$/,
+      });
+      view.dispatch({
+        effects: StateEffect.appendConfig.of([
+          completionExtension(),
+          EditorState.languageData.of(() => [{ openideaCompletion: word }, { openideaCompletion: path }]),
+        ]),
+      });
+      startCompletion(view);
+      await vi.waitFor(() =>
+        expect(currentCompletions(view.state).map((option) => option.label)).toEqual(["shop/product_list.html"]),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(acceptCompletion(view)).toBe(true);
+      expect(view.state.doc.toString()).toBe(doc.replace("shop/pro|", "shop/product_list.html"));
+    },
+  );
+
+  it("preserves filter: false and extra metadata when a single longest-prefix source wins", () => {
+    const shorter: CompletionResult = {
+      from: 8,
+      options: [{ label: "todo" }],
+      validFor: /^\w*$/,
+    };
+    const validFor = () => true;
+    const getMatch = () => [0, 2];
+    const update = () => null;
+    const longest: CompletionResult = {
+      from: 5,
+      to: 10,
+      options: [{ label: "^4.19.0" }],
+      filter: false,
+      validFor,
+      getMatch,
+      update,
+      commitCharacters: ["."],
+    };
+    const merged = mergeResults([shorter, longest]);
+    expect(merged).toBe(longest);
+    expect(merged?.filter).toBe(false);
+    expect(merged?.validFor).toBe(validFor);
+    expect(merged?.getMatch).toBe(getMatch);
+    expect(merged?.update).toBe(update);
+    expect(merged?.commitCharacters).toEqual(["."]);
+  });
+
+  it("merges equal-prefix winners in registration order and drops shorter prefixes", () => {
+    const first: CompletionResult = {
+      from: 4,
+      to: 9,
+      options: [{ label: "first-a" }, { label: "first-b" }],
+      validFor: /^\w*$/,
+    };
+    const shorter: CompletionResult = {
+      from: 7,
+      options: [{ label: "shorter" }],
+      validFor: /^\w*$/,
+    };
+    const second: CompletionResult = {
+      from: 4,
+      to: 10,
+      options: [{ label: "second-a" }],
+      validFor: /^\w*$/,
+    };
+    const merged = mergeResults([first, shorter, second]);
+    expect(merged).toEqual({
+      from: 4,
+      to: 9,
+      options: [{ label: "first-a" }, { label: "first-b" }, { label: "second-a" }],
+      validFor: /^\w*$/,
+    });
+
+    const differentValidFor = mergeResults([first, { ...second, validFor: /^[\w-]*$/ }]);
+    expect(differentValidFor?.options.map((o) => o.label)).toEqual(["first-a", "first-b", "second-a"]);
+    expect(differentValidFor?.validFor).toBeUndefined();
+  });
+
   it("applies additional edits (imports) in the same change", () => {
     const { view, req } = setup("\nfoo.ba|");
     const c = makeCompletion(
@@ -827,6 +1110,7 @@ describe("insert parentheses", () => {
   const line = (text: string) => ({ from: 0, text });
   it("applies to plain callables only", () => {
     expect(callParens(item(), line("a.cr"), 2, 4)).toBe("inside");
+    expect(callParens(item(), line("a.cr𠮷"), 2, 4)).toBeNull();
     expect(callParens(item({ kind: "field" }), line("a.cr"), 2, 4)).toBeNull();
     expect(callParens(item({ isSnippet: true }), line("a.cr"), 2, 4)).toBeNull();
     expect(callParens(item({ insertText: "create()" }), line("a.cr"), 2, 4)).toBeNull();
@@ -864,6 +1148,153 @@ describe("sort suggestions alphabetically", () => {
     expect(sorted.filter).toBe(false);
     expect(sorted.options.map((o) => o.label)).toEqual(["Alpha", "alphabet", "beta", "gamma", "zeta"]);
     expect(sortAlphabetically(result(["zeta", "Alpha", "beta"]), "al").options.map((o) => o.label)).toEqual(["Alpha"]);
+  });
+
+  it("lists names that start with what was typed before matches in their middle", () => {
+    const sorted = sortAlphabetically(
+      result(["audio", "bdi", "datalist", "details", "dialog", "div", "linearGradient"]),
+      "di",
+    );
+    expect(sorted.options.map((o) => o.label)).toEqual([
+      "dialog",
+      "div",
+      "audio",
+      "bdi",
+      "datalist",
+      "details",
+      "linearGradient",
+    ]);
+    expect(
+      sortAlphabetically(result(["blockquote", "button", "feGaussianBlur", "feTurbulence"]), "bu").options.map(
+        (o) => o.label,
+      ),
+    ).toEqual(["button", "blockquote", "feGaussianBlur", "feTurbulence"]);
+  });
+
+  it("sorts CamelHumps starts alongside literal prefixes, ignoring leading underscores", () => {
+    const sorted = sortAlphabetically(result(["aGv", "getValue", "gvList", "_gv"]), "gv");
+    const names = sorted.options.map((o) => o.label);
+    expect(names.at(-1)).toBe("aGv");
+    expect(names.indexOf("getValue")).toBeLessThan(names.indexOf("gvList"));
+  });
+
+  it("ranks by the lookup text without highlighting its offsets in a different display label", () => {
+    const alias = { label: "getValue", displayLabel: "@getValue" };
+    const sorted = sortAlphabetically({ from: 0, options: [{ label: "budget" }, alias] }, "get");
+    expect(sorted.options[0]).toBe(alias);
+    expect(sorted.getMatch?.(alias)).toEqual([]);
+  });
+
+  it("orders by the declaration's distance, nearest first", () => {
+    const opts = [
+      { label: "a_global", sortText: "12.9999.a_global", distance: 900 },
+      { label: "z_param", sortText: "12.9999.z_param", distance: 2 },
+      { label: "m_local", sortText: "12.9999.m_local", distance: 5 },
+      { label: "abs", sortText: "12.9999.abs" },
+      { label: "bar_arg", sortText: "12.9999.bar_arg", distance: 1 },
+    ];
+    const sorted = sortByNearest({ from: 0, options: opts, validFor: /^\w*$/ }, "");
+    // A candidate with no known declaration (a builtin) ranks after every measured one.
+    expect(sorted.options.map((o) => o.label)).toEqual(["bar_arg", "z_param", "m_local", "a_global", "abs"]);
+  });
+
+  it("keeps the server's own groups: a keyword argument beats an excluded library name", () => {
+    // What basedpyright sends: keyword arguments in 06., declared names in 12., excluded in 15.
+    const opts = [
+      { label: "PRIO_DARWIN_BG", sortText: "15.9999.PRIO_DARWIN_BG.02.os", distance: 1 },
+      { label: "print", sortText: "12.9999.print" },
+      { label: "end=", sortText: "06.9999.end" },
+      { label: "sep=", sortText: "06.9999.sep" },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["end=", "sep=", "print", "PRIO_DARWIN_BG"]);
+  });
+
+  it("does not let a nearer excluded name overtake the name the server ranks first", () => {
+    // `print` is what the user typed; a same-prefix library name measures "nearer" by line only.
+    const opts = [
+      { label: "print_call_graph", sortText: "15.9999.print_call_graph.07.asyncio", distance: 0 },
+      { label: "print", sortText: "12.9999.print" },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["print", "print_call_graph"]);
+  });
+
+  it("keeps a ranking that sortText encodes without the name (rust-analyzer, jdtls)", () => {
+    const opts = [
+      { label: "far_best", sortText: "7ffffff0", distance: 900 },
+      { label: "near_worse", sortText: "7ffffff9", distance: 1 },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["far_best", "near_worse"]);
+  });
+
+  it("reorders by distance within a score clangd writes before the name", () => {
+    const opts = [
+      { label: "far", sortText: "3f800000far", distance: 900 },
+      { label: "near", sortText: "3f800000near", distance: 1 },
+      { label: "worse", sortText: "3f7fffffworse", distance: 0 },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["worse", "near", "far"]);
+  });
+
+  it("lists values before callables when they are equally near", () => {
+    // What basedpyright sends for `A.`: the method and the attribute share one bucket.
+    const opts = [
+      { label: "meth", type: "method", sortText: "10.9999.meth" },
+      { label: "attr", type: "variable", sortText: "10.9999.attr" },
+      { label: "Inner", type: "class", sortText: "10.9999.Inner" },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["attr", "meth", "Inner"]);
+  });
+
+  it("puts a nearer callable above a farther value", () => {
+    const opts = [
+      { label: "compute", type: "function", sortText: "12.9999.compute", distance: 1 },
+      { label: "total", type: "variable", sortText: "12.9999.total", distance: 40 },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["compute", "total"]);
+  });
+
+  it("keeps the order a function's keyword arguments come in, not their names'", () => {
+    // Same bucket and no distances: the server's own text decides, so `print(sep, end, file,
+    // flush)` keeps the signature's order instead of the alphabetical one.
+    const opts = [
+      { label: "flush=", sortText: "06.9999.flush" },
+      { label: "sep=", sortText: "06.9999.sep" },
+      { label: "file=", sortText: "06.9999.file" },
+      { label: "end=", sortText: "06.9999.end" },
+    ];
+    // basedpyright numbers them by position in the signature; keep exactly what it sent.
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["end=", "file=", "flush=", "sep="]);
+  });
+
+  it("does not reorder keyword arguments the server already placed", () => {
+    // With positions in sortText the order is the signature's, and nothing here changes it.
+    const opts = [
+      { label: "flush=", sortText: "06.0003.flush" },
+      { label: "sep=", sortText: "06.0000.sep" },
+      { label: "file=", sortText: "06.0002.file" },
+      { label: "end=", sortText: "06.0001.end" },
+    ];
+    expect([...opts].sort(compareNearest).map((o) => o.label)).toEqual(["sep=", "end=", "file=", "flush="]);
+  });
+
+  it("keeps the name order among candidates at the same distance", () => {
+    const opts = [
+      { label: "gamma", distance: 3 },
+      { label: "Alpha", distance: 3 },
+      { label: "beta", distance: 3 },
+    ];
+    const sorted = sortByNearest({ from: 0, options: opts, validFor: /^\w*$/ }, "");
+    expect(sorted.options.map((o) => o.label)).toEqual(["Alpha", "beta", "gamma"]);
+  });
+
+  it("filters as the server's list does while ordering", () => {
+    const opts = [
+      { label: "zeta", distance: 1 },
+      { label: "alpha", distance: 9 },
+    ];
+    expect(sortByNearest({ from: 0, options: opts, validFor: /^\w*$/ }, "al").options.map((o) => o.label)).toEqual([
+      "alpha",
+    ]);
   });
 
   it("matches substrings, then subsequences", () => {
@@ -945,6 +1376,21 @@ describe("explicit completion", () => {
       }
     },
   );
+
+  it("keeps Tab for an explicit lookup that is still inside the interaction delay", async () => {
+    const view = editor(["println", "print"]);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      explicitCompletion(view);
+      await vi.waitFor(() => expect(currentCompletions(view.state)).toHaveLength(2));
+      expect(runScopeHandlers(view, new KeyboardEvent("keydown", { key: "Tab" }), "editor")).toBe(false);
+      expect(completionStatus(view.state)).toBe("active");
+      expect(view.state.doc.toString()).toBe("pri");
+    } finally {
+      now.mockRestore();
+      view.destroy();
+    }
+  });
 
   it("keeps a sole candidate in the list when auto-insert is off", async () => {
     useProject.setState({ settings: { editor: { completion: { autoInsertSingle: false } } } as unknown as Settings });

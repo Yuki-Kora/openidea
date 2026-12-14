@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { snippet } from "@codemirror/autocomplete";
 import type { DbCompletion } from "@/platform/ipc";
-import { analyze, templateContexts, valuesSlot } from "./analyze";
+import { analyze, analyzeInserts, templateContexts, valuesSlot } from "./analyze";
 import { aliasFor, quoteIdent, sqlCandidates, type SqlCandidate } from "./complete";
 import { identName, inLiteral, lex } from "./lexer";
 import { DATA_TYPES, statementStarters, type SqlDriver } from "./dialect";
@@ -243,6 +243,51 @@ describe("lexer", () => {
     expect(lex("select `a b` # c\n", "mysql").tokens.map((t) => t.kind)).toEqual(["word", "quoted"]);
     expect(lex("do $x$ begin; end $x$", "postgres").tokens.map((t) => t.kind)).toEqual(["word", "string"]);
     expect(inLiteral(lex("select 'abc"), 11)).toBe("string");
+  });
+
+  it.each([
+    ["postgres", String.raw`E'it\'s; --'`, "string"],
+    ["postgres", String.raw`e'a\\'`, "string"],
+    ["mysql", String.raw`"say \"hi; -- \""`, "string"],
+    ["sqlServer", "[a]];'b]", "quoted"],
+    ["sqlite", "[it's; --]", "quoted"],
+    ["sqlite", "`a``;'b`", "quoted"],
+  ] as const)("reads %s %s as one %s", (driver, text, kind) => {
+    const tokens = lex(`select ${text}, x`, driver).tokens;
+    expect(tokens.map((t) => t.text)).toEqual(["select", text, ",", "x"]);
+    expect(tokens[1]!.kind).toBe(kind);
+  });
+
+  it("names bracketed and backtick identifiers", () => {
+    const names = (sql: string, driver: "sqlServer" | "sqlite") => lex(sql, driver).tokens.map(identName);
+    expect(names("[Order]] Id]", "sqlServer")).toEqual(["Order] Id"]);
+    expect(names("[a[b] `c``d`", "sqlite")).toEqual(["a[b", "c`d"]);
+  });
+
+  it("reads brackets as punctuation where they quote nothing", () => {
+    expect(lex("a[1]", "postgres").tokens.map((t) => t.text)).toEqual(["a", "[", "1", "]"]);
+    expect(lex("select [na from t", "sqlServer").tokens.map((t) => t.text)).toEqual(["select", "[", "na", "from", "t"]);
+  });
+
+  it("nests block comments in SQL Server", () => {
+    const l = lex("/* a /* b */ c */ select 1", "sqlServer");
+    expect(l.tokens.map((t) => t.text)).toEqual(["select", "1"]);
+    expect(l.comments).toHaveLength(1);
+  });
+
+  it("reads a MySQL `--` as a comment only before whitespace or the end", () => {
+    expect(lex("select 5--1", "mysql").tokens.map((t) => t.text)).toEqual(["select", "5", "-", "-", "1"]);
+    for (const comment of ["-- a", "--\ta", "--\n", "--"])
+      expect(
+        lex(`select 5 ${comment}`, "mysql").tokens.map((t) => t.text),
+        comment,
+      ).toEqual(["select", "5"]);
+    expect(lex("select 5--1", "postgres").comments).toHaveLength(1);
+  });
+
+  it("still completes inside brackets", () => {
+    expect(at("select [na|] from t", "sqlServer").context.kind).toBe("column");
+    expect(at("select * from [us|]", "sqlServer").context.kind).toBe("table");
   });
 
   it("reads Snowflake dollar strings, comments, escapes, variant paths and stages", () => {
@@ -774,10 +819,85 @@ describe("live template contexts", () => {
   });
 });
 
+describe("INSERT SELECT column correspondence", () => {
+  const project = (sql: string, driver: SqlDriver = "postgres") =>
+    analyzeInserts(sql, driver).selects.map((s) => ({
+      target: s.fields.map((f) => f.text),
+      branches: s.branches.map((b) => b.map((f) => sql.slice(f.from, f.to))),
+    }));
+
+  it("uses expression boundaries, including aliases, commas in quoted strings, subqueries and DISTINCT ON", () => {
+    const sql = `WITH prep AS (SELECT 1) INSERT INTO dst ("Label", id, total, flags)
+      SELECT DISTINCT ON (x.id, x.kind) concat(x.name, ', ') AS display, (SELECT max(y) FROM nested), x.a*x.b, ARRAY[1,2]
+      FROM src x WHERE x.id > 0 RETURNING id`;
+    expect(project(sql)).toEqual([
+      {
+        target: ['"Label"', "id", "total", "flags"],
+        branches: [["concat(x.name, ', ') AS display", "(SELECT max(y) FROM nested)", "x.a*x.b", "ARRAY[1,2]"]],
+      },
+    ]);
+  });
+
+  it("pairs each positional set arm, and keeps statements and CTE definitions out of the mapping", () => {
+    const sql =
+      "INSERT INTO t(a,b) WITH z AS (SELECT p,q FROM x) SELECT q,p FROM z UNION ALL (SELECT n,m FROM y); SELECT a,b FROM t; INSERT INTO u(x) SELECT 12;";
+    expect(project(sql)).toEqual([
+      {
+        target: ["a", "b"],
+        branches: [
+          ["q", "p"],
+          ["n", "m"],
+        ],
+      },
+      { target: ["x"], branches: [["12"]] },
+    ]);
+    expect(
+      project("INSERT t(a,b) SELECT TOP (2) WITH TIES a IS DISTINCT FROM b, FORMAT(x, 'd') FROM s", "sqlServer")[0]
+        ?.branches,
+    ).toEqual([["a IS DISTINCT FROM b", "FORMAT(x, 'd')"]]);
+    expect(project("INSERT INTO t(a) (SELECT count(*) FROM s)")).toHaveLength(1);
+  });
+
+  it("avoids guessing wildcard expansion and name-based unions", () => {
+    for (const sql of [
+      "INSERT INTO t(a,b) SELECT s.*, 1 FROM s",
+      "INSERT INTO t(a,b) SELECT * FROM s",
+      "INSERT INTO t(a,b) SELECT x,y FROM s UNION ALL BY NAME SELECT y,x FROM r",
+      "INSERT INTO t(a) SELECT COLUMNS('x.*') FROM s",
+      "INSERT INTO t(a) VALUES(1)",
+    ])
+      expect(project(sql, "duckdb")).toEqual([]);
+  });
+});
+
 describe("VALUES parameter info", () => {
+  it("anchors one label per expression and stops before trailing clauses", () => {
+    const sql = `WITH src AS (SELECT 1) INSERT INTO s.t ("列", amount, active) VALUES
+      (/* cue */ 'a,;b', round(f(1, 2), 1), TRUE),
+      ('emoji 😀', ARRAY[1,2], DEFAULT) ON CONFLICT (amount) DO UPDATE SET amount = f(5, 6);
+      INSERT INTO t (c) SELECT * FROM (VALUES (9)) q;
+      INSERT INTO t (d, e) VALUES (13, `;
+    const lists = analyzeInserts(sql, "postgres").values;
+    expect(lists.map((l) => l.columns)).toEqual([
+      ["列", "amount", "active"],
+      ["d", "e"],
+    ]);
+    const points = lists.flatMap((l) => l.slots.map((s) => [s.index, s.value]));
+    expect(points).toEqual([
+      [0, sql.indexOf("'a,;b'")],
+      [1, sql.indexOf("round")],
+      [2, sql.indexOf("TRUE")],
+      [0, sql.indexOf("'emoji")],
+      [1, sql.indexOf("ARRAY")],
+      [2, sql.indexOf("DEFAULT")],
+      [0, sql.indexOf("13")],
+      [1, null],
+    ]);
+    expect(valuesSlot(lists, sql.length)?.index).toBe(1);
+  });
   const slot = (sql: string) => {
     const pos = sql.indexOf("|");
-    return valuesSlot(sql.slice(0, pos) + sql.slice(pos + 1), pos, "sqlite");
+    return valuesSlot(analyzeInserts(sql.replace("|", ""), "sqlite").values, pos);
   };
   it("finds the column of the value at the caret", () => {
     expect(slot("insert into users (email, name) values ('a', |)")).toMatchObject({

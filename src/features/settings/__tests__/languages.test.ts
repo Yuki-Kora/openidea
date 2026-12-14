@@ -16,6 +16,13 @@ import { tildify } from "../languages/components";
 import { validateSettings } from "../model/schema";
 
 describe("languages settings", () => {
+  it("refreshes Unity by default for existing settings and keeps an explicit opt-out", () => {
+    expect(validateSettings({ languages: { swift: { xcode: "" } } }).languages.unity.refreshOnSave).toBe(true);
+    expect(validateSettings({ languages: { unity: { refreshOnSave: false } } }).languages.unity.refreshOnSave).toBe(
+      false,
+    );
+  });
+
   it("defaults and normalises malformed values", () => {
     expect(validateLanguages(undefined)).toEqual(DEFAULT_LANGUAGES);
     expect(validateLanguages({ pluginFormatters: { sql: "example.formatter", text: 42 } }).pluginFormatters).toEqual({
@@ -57,6 +64,7 @@ describe("languages settings", () => {
       userSettings: "",
       toolchains: "",
       localRepository: "",
+      autoDiscover: true,
       unlinkedProjects: [],
       linkedProjects: [],
       daemon: false,
@@ -64,12 +72,22 @@ describe("languages settings", () => {
       threads: "2C",
       activeProfiles: "",
       delegateBuild: false,
+      ignoredCompileGoals: [],
       downloadSources: false,
       updateSnapshots: false,
       runTestsUsing: "ide",
     });
     expect(validateSettings({}).languages).toEqual(DEFAULT_LANGUAGES);
+    expect(validateLanguages({ java: { maven: { autoDiscover: false } } }).java.maven.autoDiscover).toBe(false);
     expect(validateLanguages({ java: { maven: { threads: 4 } } }).java.maven.threads).toBe("");
+  });
+
+  it("preserves explicit Maven compile-goal overrides without enabling delegation", () => {
+    const goal = "org.apache.maven.plugins:maven-jar-plugin:jar";
+    const settings = validateSettings({ languages: { java: { maven: { ignoredCompileGoals: [goal] } } } });
+    expect(settings.languages.java.maven).toMatchObject({ ignoredCompileGoals: [goal], delegateBuild: false });
+    expect(validateSettings(settings).languages.java.maven.ignoredCompileGoals).toEqual([goal]);
+    expect(validateSettings({}).languages.java.maven.ignoredCompileGoals).toEqual([]);
   });
 
   it("defaults the Maven runner JRE to the project JDK and preserves a chosen JDK", () => {
@@ -251,6 +269,12 @@ describe("languages settings", () => {
     expect(validateLanguages({ markdown: { previewLayout: "other" } }).markdown.previewLayout).toBe("sideBySide");
   });
 
+  it("defaults Markdown soft line breaks to standard and accepts break", () => {
+    expect(validateLanguages({}).markdown.softLineBreaks).toBe("standard");
+    expect(validateLanguages({ markdown: { softLineBreaks: "break" } }).markdown.softLineBreaks).toBe("break");
+    expect(validateLanguages({ markdown: { softLineBreaks: "other" } }).markdown.softLineBreaks).toBe("standard");
+  });
+
   it("detects Markdown commands by default and asks for their folder until one is chosen", () => {
     expect(validateLanguages({}).markdown).toMatchObject({ runCommands: true, commandDirectory: null });
     expect(validateLanguages({ markdown: { runCommands: false, commandDirectory: "file" } }).markdown).toMatchObject({
@@ -397,6 +421,8 @@ describe("language pages", () => {
     expect(tree.map((n) => n.title)).toEqual(["Languages & Frameworks"]);
     const langs = tree.find((n) => n.title === "Languages & Frameworks")!;
     expect(langs.children.map((n) => n.title)).toEqual([
+      ".NET",
+      "Android",
       "Flutter",
       "Go",
       "Java",
@@ -413,6 +439,7 @@ describe("language pages", () => {
       "Rust",
       "Swift",
       "TypeScript",
+      "Unity",
       "Zig",
     ]);
   });

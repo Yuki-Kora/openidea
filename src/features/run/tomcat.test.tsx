@@ -2,8 +2,11 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { useState } from "react";
 import { render, screen, waitFor, cleanup, fireEvent, within } from "@testing-library/react";
 import { newConfigOfType, missingParams } from "./types";
+import { validateConfig } from "./configs";
 import {
   TOMCAT_BUILD_TASK,
+  buildTomcatArtifact,
+  isTomcatStartupLine,
   syncTomcatOutputs,
   tomcatBrowserUrl,
   tomcatDeploymentConfigs,
@@ -12,6 +15,9 @@ import {
   withTomcatDeployments,
   type TomcatDeployment,
 } from "./tomcat";
+import { followLaunchBuild, useBuildRun } from "@/features/build/store";
+import { registerLaunchBuildFollower } from "@/workbench/contributions";
+import { useTasks } from "@/workbench/tasks";
 import { jdwpLaunch } from "./javaDebug";
 import { TomcatSettings } from "./TomcatSettings";
 import { typeRows } from "./AddConfigPopup";
@@ -60,13 +66,22 @@ vi.mock("@/platform/ipc", async (importOriginal) => ({
     })),
     javaResolveLaunch: vi.fn(async () => ({
       status: "ok",
-      data: { build: "succeeded", classPaths: ["/p/web/target/classes", "/m2/lib.jar"], pathListSeparator: ":" },
+      data: {
+        build: "succeeded",
+        classPaths: ["/p/web/target/classes", "/m2/lib.jar"],
+        outputDirs: ["/p/web/target/classes"],
+        writtenClasses: ["/p/web/target/classes/A.class"],
+        pathListSeparator: ":",
+      },
     })),
     runTomcatSync: vi.fn(async () => ({ status: "ok", data: true })),
+    runTomcatBuild: vi.fn(async () => ({ status: "ok", data: null })),
   },
 }));
 afterEach(cleanup);
 
+// The build feature registers it on activation.
+registerLaunchBuildFollower(followLaunchBuild);
 describe("Tomcat Local", () => {
   it("uses the shared list and keeps the default artifact build removable and reorderable", async () => {
     const initial = newConfigOfType(tomcatType, []);
@@ -121,6 +136,37 @@ describe("Tomcat Local", () => {
     expect(list.getByRole("button", { name: /^2\.\s?Build$/ })).toBeTruthy();
     expect(screen.getByRole("checkbox", { name: "Focus tool window" })).toBeTruthy();
   });
+  it("keeps the HTTP port empty while the user retypes it (#8967)", () => {
+    const initial = newConfigOfType(tomcatType, []);
+    initial.params = { ...initial.params, tomcatHome: "/tomcat" };
+    function Form() {
+      const [config, setConfig] = useState(initial);
+      return <TomcatSettings config={config} onChange={setConfig} />;
+    }
+    render(<Form />);
+    const port = screen.getByRole("textbox", { name: "HTTP port" }) as HTMLInputElement;
+    expect(port.value).toBe("8080");
+    // Deleting the last digit used to fall back to the default and put "8080" back.
+    fireEvent.change(port, { target: { value: "" } });
+    expect(port.value).toBe("");
+    fireEvent.change(port, { target: { value: "9" } });
+    expect(port.value).toBe("9");
+    fireEvent.change(port, { target: { value: "9090" } });
+    expect(port.value).toBe("9090");
+    cleanup();
+  });
+
+  it("saves the artifact Build next to build tool steps", () => {
+    const config = newConfigOfType(tomcatType, []);
+    const beforeLaunch = [
+      { kind: "maven", target: "validate", projectDir: "prep" },
+      { kind: "gradle", target: "prepareRelease", projectDir: "gradle-prep" },
+      { kind: TOMCAT_BUILD_TASK, target: "" },
+    ];
+    expect(validateConfig({ ...config, beforeLaunch }).beforeLaunch).toBeUndefined();
+    expect(validateConfig({ ...config, beforeLaunch: [{ kind: "maven", target: " " }] }).beforeLaunch).toBeDefined();
+  });
+
   it("offers a Tomcat Server configuration grouped under Servers with build and browser defaults", () => {
     const config = newConfigOfType(tomcatType, []);
     expect(config.params).toMatchObject({
@@ -347,7 +393,10 @@ describe("updating a running Tomcat deployment", () => {
 
   it("compiles the selected WAR module and copies its outputs instead of rebuilding the WAR", async () => {
     const c = config({ deployment: "artifact", artifact: "maven:web/pom.xml" });
-    expect(await syncTomcatOutputs(c, false)).toBe(true);
+    expect(await syncTomcatOutputs(c, false)).toEqual({
+      classFiles: ["/p/web/target/classes/A.class"],
+      outputDirs: ["/p/web/target/classes"],
+    });
     expect(commands.javaResolveLaunch).toHaveBeenCalledWith(
       "web",
       false,
@@ -422,7 +471,10 @@ describe("several Tomcat deployments", () => {
     expect(second?.params).toMatchObject({ artifact: "maven:pom.xml", deploymentIndex: "1" });
     expect(second?.params?.extraDeployments).toBeUndefined();
     vi.mocked(commands.runTomcatSync).mockClear();
-    expect(await syncTomcatOutputs(c, false)).toBe(true);
+    expect(await syncTomcatOutputs(c, false)).toEqual({
+      classFiles: ["/p/web/target/classes/A.class"],
+      outputDirs: ["/p/web/target/classes"],
+    });
     expect(commands.runTomcatSync).toHaveBeenCalledTimes(2);
     expect(vi.mocked(commands.runTomcatSync).mock.calls[1]?.[0]).toEqual(second);
   });
@@ -474,5 +526,55 @@ describe("several Tomcat deployments", () => {
     } finally {
       dispose();
     }
+  });
+});
+
+describe("Tomcat launch build progress and startup detection", () => {
+  it("streams build events to the status bar, Build window, and console report", async () => {
+    useTasks.setState({ tasks: [] });
+    const reported: string[] = [];
+    vi.mocked(commands.runTomcatBuild).mockImplementationOnce(async (_config, _request, channel) => {
+      channel.onmessage?.({ kind: "started", system: "javac", title: "EJSH:war exploded" });
+      channel.onmessage?.({ kind: "progress", message: "Compiling 2 changed Java file(s)…", fraction: null });
+      channel.onmessage?.({ kind: "step", command: "Lay out out/artifacts/EJSH_war_exploded", cwd: "/p" });
+      expect(useTasks.getState().tasks.some((t) => t.message === "Compiling 2 changed Java file(s)…")).toBe(true);
+      expect(useBuildRun.getState().status).toBe("running");
+      return { status: "ok", data: null };
+    });
+    const c = {
+      ...newConfigOfType(tomcatType, []),
+      id: "t-prog",
+      name: "Tomcat 10",
+      params: { deployment: "artifact", artifact: "project:EJSH:war exploded", buildArtifact: "true" },
+    };
+    await buildTomcatArtifact(c, { report: (text) => reported.push(text) });
+    expect(reported).toEqual(["Lay out out/artifacts/EJSH_war_exploded\n"]);
+    expect(useBuildRun.getState().status).toBe("success");
+    expect(vi.mocked(commands.runTomcatBuild)).toHaveBeenLastCalledWith(c, expect.anything(), expect.anything(), false);
+  });
+
+  it("detects localized Tomcat startup messages and ignores failure lines", () => {
+    expect(isTomcatStartupLine("Server startup in [1234] milliseconds")).toBe(true);
+    expect(
+      isTomcatStartupLine(
+        "02-Dec-2026 10:00:00.000 信息 [main] org.apache.catalina.startup.Catalina.start 服务器在[4,567]毫秒内启动",
+      ),
+    ).toBe(true);
+    expect(isTomcatStartupLine("信息: 服务器在 1234 毫秒内启动")).toBe(true);
+    expect(isTomcatStartupLine("严重 [main] org.apache.catalina.startup.Catalina.start 必需的服务组件启动失败")).toBe(
+      false,
+    );
+    expect(isTomcatStartupLine("SEVERE: Server startup in [1234] milliseconds timed out")).toBe(false);
+    expect(isTomcatStartupLine("Starting service [Catalina]")).toBe(false);
+  });
+
+  it("trims browserUrl and normalizes trailing slashes on contextPath", () => {
+    const c = {
+      ...newConfigOfType(tomcatType, []),
+      params: { httpPort: "9090", contextPath: "/app/", browserUrl: "  " },
+    };
+    expect(tomcatBrowserUrl(c)).toBe("http://localhost:9090/app/");
+    c.params.browserUrl = "  http://127.0.0.1:9090/custom  ";
+    expect(tomcatBrowserUrl(c)).toBe("http://127.0.0.1:9090/custom");
   });
 });

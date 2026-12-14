@@ -11,8 +11,10 @@
 //! < ./payload.json             # body include
 //! ```
 //!
-//! Response handlers (`> {% … %}`, `> file.js`), response redirects (`>> file`)
-//! and references to previous responses (`<> file`) are recognised and skipped.
+//! Response handlers (`> {% … %}`, `> file.js`) are collected for execution after
+//! the response. Response redirects (`>> file`) and references to previous
+//! responses (`<> file`) are recognised and skipped. Pre-request scripts
+//! (`< {% … %}`) are not supported yet.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -43,12 +45,20 @@ pub enum BodyPart {
     File(String),
 }
 
+/// A response handler: inline `> {% … %}` source, or `> file.js` path as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseHandler {
+    Inline(String),
+    File(String),
+}
+
 /// A request with every part still unsubstituted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawRequest {
     pub block: HttpRequestBlock,
     pub headers: Vec<(String, String)>,
     pub body: Vec<BodyPart>,
+    pub handlers: Vec<ResponseHandler>,
 }
 
 /// Everything parsed from one file.
@@ -108,12 +118,15 @@ fn request_line(line: &str) -> Option<(String, String)> {
     } else {
         return None;
     };
-    // Drop a trailing protocol version.
-    let url = match target.rsplit_once(char::is_whitespace) {
-        Some((u, v)) if v.starts_with("HTTP/") => u.trim(),
+    Some((method, without_version(target).to_owned()))
+}
+
+/// `target` without a trailing protocol version (`… HTTP/1.1`).
+fn without_version(target: &str) -> &str {
+    match target.rsplit_once(char::is_whitespace) {
+        Some((url, version)) if version.starts_with("HTTP/") => url.trim(),
         _ => target,
-    };
-    Some((method, url.to_owned()))
+    }
 }
 
 fn looks_like_url(t: &str) -> bool {
@@ -172,11 +185,14 @@ pub fn parse(text: &str) -> HttpFile {
             i += 1;
         }
         let Some((req_idx, (method, mut url))) = request else { continue };
-        // Multi-line query: indented continuation lines.
+        // A long request target goes on indented lines: one starting with `/`, `?` or `&`, and any one
+        // after a part ending in `?` or `&` (`…/html?`, then `firstname=John&`, as IntelliJ IDEA's "Put
+        // query parameters on separate lines" writes them). Line breaks and indents are not sent.
         while i < lines.len() {
             let l = lines[i];
-            let t = l.trim();
-            if l.starts_with([' ', '\t']) && (t.starts_with('?') || t.starts_with('&') || t.starts_with('/')) {
+            let t = without_version(l.trim());
+            let continues = url.ends_with(['?', '&']) || t.starts_with(['?', '&', '/']);
+            if l.starts_with([' ', '\t']) && !t.is_empty() && continues {
                 url.push_str(t);
                 i += 1;
             } else {
@@ -197,7 +213,7 @@ pub fn parse(text: &str) -> HttpFile {
             }
             i += 1;
         }
-        let body = body_parts(&lines[i.min(lines.len())..]);
+        let (body, handlers) = body_and_handlers(&lines[i.min(lines.len())..]);
         // Trailing blank lines are not part of the block's visible extent.
         let mut last = lines.len();
         while last > req_idx + 1 && lines[last - 1].trim().is_empty() {
@@ -216,34 +232,65 @@ pub fn parse(text: &str) -> HttpFile {
             },
             headers,
             body,
+            handlers,
         });
     }
     file
 }
 
-fn body_parts(lines: &[&str]) -> Vec<BodyPart> {
+fn body_and_handlers(lines: &[&str]) -> (Vec<BodyPart>, Vec<ResponseHandler>) {
     let mut out = Vec::new();
-    let mut in_handler = false;
+    let mut handlers = Vec::new();
+    let mut inline: Option<String> = None;
     for &l in lines {
         let t = l.trim_start();
-        if in_handler {
-            if t.trim_end().ends_with("%}") {
-                in_handler = false;
+        if let Some(buf) = inline.as_mut() {
+            if let Some(end) = t.find("%}") {
+                buf.push_str(&t[..end]);
+                let source = inline.take().unwrap();
+                handlers.push(ResponseHandler::Inline(trim_handler_source(&source)));
+            } else {
+                buf.push_str(t);
+                buf.push('\n');
             }
             continue;
         }
-        if t.starts_with("> {%") {
-            in_handler = !t.trim_end().ends_with("%}");
+        if let Some(rest) = t.strip_prefix("> {%") {
+            let rest = rest.trim_start();
+            if let Some(end) = rest.find("%}") {
+                handlers.push(ResponseHandler::Inline(trim_handler_source(&rest[..end])));
+            } else {
+                let mut buf = String::new();
+                if !rest.is_empty() {
+                    buf.push_str(rest);
+                    buf.push('\n');
+                }
+                inline = Some(buf);
+            }
             continue;
         }
-        if t.starts_with("<>") || t.starts_with(">>") || t.starts_with("> ") {
+        if t.starts_with("<>") || t.starts_with(">>") {
+            continue;
+        }
+        if let Some(path) = t.strip_prefix("> ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                handlers.push(ResponseHandler::File(path.to_owned()));
+            }
             continue;
         }
         if let Some(path) = t.strip_prefix("< ") {
+            // Pre-request `< {% … %}` is not supported; leave it out of the body.
+            if path.trim_start().starts_with("{%") {
+                continue;
+            }
             out.push(BodyPart::File(path.trim().to_owned()));
         } else {
             out.push(BodyPart::Text(l.to_owned()));
         }
+    }
+    if let Some(buf) = inline {
+        handlers.push(ResponseHandler::Inline(trim_handler_source(&buf)));
     }
     while matches!(out.last(), Some(BodyPart::Text(t)) if t.trim().is_empty()) {
         out.pop();
@@ -251,7 +298,11 @@ fn body_parts(lines: &[&str]) -> Vec<BodyPart> {
     while matches!(out.first(), Some(BodyPart::Text(t)) if t.trim().is_empty()) {
         out.remove(0);
     }
-    out
+    (out, handlers)
+}
+
+fn trim_handler_source(source: &str) -> String {
+    source.trim().to_owned()
 }
 
 /// The blocks only (gutter, Run All).
@@ -317,6 +368,7 @@ https://example.com/health
                 BodyPart::File("./extra.json".into()),
             ]
         );
+        assert_eq!(b.handlers, vec![ResponseHandler::Inline("client.log(1)".into())]);
 
         let c = &f.requests[2];
         assert_eq!(c.block.method, "GET");
@@ -336,8 +388,50 @@ https://example.com/health
     }
 
     #[test]
+    fn joins_a_request_target_written_on_separate_lines() {
+        let url = |text: &str| parse(text).requests[0].block.url.clone();
+        // The two layouts of IntelliJ IDEA's documentation, "Break long requests into several lines".
+        let f = parse(
+            "GET https://example.com:8080/api/get/html?\n    firstname=John&\n    lastname=Doe&\n    planet=Tatooine&\n    town=Freetown\nAccept: */*\n",
+        );
+        assert_eq!(
+            f.requests[0].block.url,
+            "https://example.com:8080/api/get/html?firstname=John&lastname=Doe&planet=Tatooine&town=Freetown"
+        );
+        assert_eq!(f.requests[0].headers, vec![("Accept".into(), "*/*".into())]);
+        assert_eq!(
+            url("GET http://example.com:8080\n    /api\n    /html\n    /get\n    ?id=123\n    &value=content\n"),
+            "http://example.com:8080/api/html/get?id=123&value=content"
+        );
+        // A first line ending in `&`, tabs, and the protocol version after the last part.
+        assert_eq!(
+            url("GET https://example.com/api?a=1&\n\tb=2&\n\tc=3 HTTP/1.1\n"),
+            "https://example.com/api?a=1&b=2&c=3"
+        );
+        // Indented lines after a target that is complete stay headers.
+        let f = parse("GET https://example.com/api\n  Accept: */*\n");
+        assert_eq!(f.requests[0].block.url, "https://example.com/api");
+        assert_eq!(f.requests[0].headers, vec![("Accept".into(), "*/*".into())]);
+    }
+
+    #[test]
     fn plain_text_is_not_a_request() {
         assert!(parse("hello world\n").requests.is_empty());
         assert!(parse("GET\n").requests.is_empty());
+    }
+
+    #[test]
+    fn collects_inline_and_file_response_handlers() {
+        let f = parse(
+            "GET https://example.com\n\n> {% client.global.set(\"a\", 1); %}\n> ./ok.js\n>> saved.json\n<> prev.json\n",
+        );
+        assert_eq!(
+            f.requests[0].handlers,
+            vec![
+                ResponseHandler::Inline("client.global.set(\"a\", 1);".into()),
+                ResponseHandler::File("./ok.js".into()),
+            ]
+        );
+        assert!(f.requests[0].body.is_empty());
     }
 }

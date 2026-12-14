@@ -29,6 +29,7 @@ import { wildcardMatch } from "@/platform/fileTypes";
 import { JS_TAGS } from "./jsTags";
 import { docCommentTags } from "./docCommentTags";
 import type { FencedCodeMode } from "./markdown";
+import { sqlEditorLanguage } from "../../sqlEditorLanguage";
 
 let infos: Map<string, LanguageInfo> | null = null;
 let infosPromise: Promise<Map<string, LanguageInfo>> | null = null;
@@ -147,9 +148,7 @@ const OWN_MODES = [
     load: async () => {
       const { sql, StandardSQL } = await import("@codemirror/lang-sql");
       const support = sql({ dialect: StandardSQL });
-      // lang-sql tags `"public"."t"` like a string; it names a schema and a table, as IDEA colours it.
-      const language = (support.language as LRLanguage).configure({ props: [styleTags({ QuotedIdentifier: t.name })] });
-      return new LanguageSupport(language, support.support);
+      return new LanguageSupport(sqlEditorLanguage(StandardSQL), support.support);
     },
   }),
   LanguageDescription.of({
@@ -190,9 +189,24 @@ const OWN_MODES = [
     load: async () => new LanguageSupport(StreamLanguage.define((await import("./typst")).typstParser)),
   }),
   LanguageDescription.of({
+    name: "HLSL",
+    extensions: ["hlsl", "hlsli", "cginc", "compute"],
+    load: () => import("./shaderlab").then((m) => new LanguageSupport(m.hlslLanguage)),
+  }),
+  LanguageDescription.of({
+    name: "ShaderLab",
+    extensions: ["shader"],
+    load: () => import("./shaderlab").then((m) => new LanguageSupport(m.shaderLabLanguage)),
+  }),
+  LanguageDescription.of({
     name: "Gherkin",
     extensions: ["feature"],
     load: () => import("./gherkin").then((m) => m.gherkinSupport()),
+  }),
+  LanguageDescription.of({
+    name: "Protobuf Text Format",
+    extensions: ["txtpb", "textproto", "pbtxt", "textpb"],
+    load: () => import("./textproto").then((m) => m.textprotoSupport()),
   }),
   LanguageDescription.of({
     name: "Log",
@@ -258,12 +272,30 @@ const OWN_MODES = [
     load: () => import("./erb").then((m) => m.erb()),
   }),
   LanguageDescription.of({
+    name: "Blade",
+    alias: ["blade"],
+    extensions: ["blade.php"],
+    load: () => import("./blade").then((m) => m.blade()),
+  }),
+  LanguageDescription.of({
+    name: "Twig",
+    alias: ["twig"],
+    extensions: ["twig"],
+    load: () => import("./twig").then((m) => m.twig()),
+  }),
+  LanguageDescription.of({
     name: "FreeMarker",
     alias: ["freemarker", "ftl"],
     extensions: ["ftl", "ftlh", "ftlx"],
     load: () => import("./freemarker").then((m) => m.freemarker()),
   }),
   LanguageDescription.of({ name: "JSP", load: () => import("./jsp").then((m) => m.jsp()) }),
+  LanguageDescription.of({
+    name: "Razor",
+    alias: ["razor", "cshtml", "aspnetcorerazor"],
+    extensions: ["cshtml", "razor"],
+    load: () => import("./razor").then((m) => m.razor()),
+  }),
   LanguageDescription.of({
     name: "Django Template",
     alias: ["django-html", "djhtml"],
@@ -295,11 +327,11 @@ const OWN_MODES = [
     alias: ["xhtml"],
     extensions: ["html", "htm", "handlebars", "hbs"],
     load: async () => {
-      const [{ html }, { VERSIONED_SCRIPT_TYPES }] = await Promise.all([
+      const [{ html }, { HTML_SCRIPT_TYPES }] = await Promise.all([
         import("@codemirror/lang-html"),
         import("./htmlScripts"),
       ]);
-      return html({ nestedLanguages: VERSIONED_SCRIPT_TYPES });
+      return html({ nestedLanguages: HTML_SCRIPT_TYPES });
     },
   }),
   // Overrides the language-data Vue mode so `<style lang="scss">` highlights.
@@ -758,18 +790,35 @@ const NO_INDENT_LANGS = new Set([
  */
 const BRACE_INDENT_OVER_MODE = new Set(["slint"]);
 
+/** The definition's `[editing]` rules (plugin languages, data-only languages). */
+function editingRules(language: string | undefined) {
+  return language ? languageInfo(language)?.editing : undefined;
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const dedentPatterns = new Map<string, RegExp>();
+function dedentPattern(words: readonly string[]): RegExp {
+  const key = words.join("\n");
+  let re = dedentPatterns.get(key);
+  if (!re) dedentPatterns.set(key, (re = new RegExp(`^\\s*(?:${words.map(escapeRegExp).join("|")})\\b`)));
+  return re;
+}
+
 function opensBlock(code: string, language: string | undefined): boolean {
   if (!code) return false;
   if (/[{([]$/.test(code)) return true;
   if (COLON_INDENT_LANGS.has(language ?? "") && code.endsWith(":")) return true;
+  if (editingRules(language)?.indentAfter?.some((end) => code.endsWith(end))) return true;
   if (language === "elixir") return /\bdo$|->$/.test(code);
   if (KEYWORD_OPEN_LANGS.has(language ?? "") && !/\bend$/.test(code) && KEYWORD_OPEN.test(code)) return true;
   return false;
 }
 
 function dedentsAfter(code: string, language: string | undefined): boolean {
-  if (!COLON_INDENT_LANGS.has(language ?? "")) return false;
-  return DEDENT_STATEMENT.test(code) && !/[,\\]$/.test(code);
+  if (/[,\\]$/.test(code)) return false;
+  if (COLON_INDENT_LANGS.has(language ?? "")) return DEDENT_STATEMENT.test(code);
+  const words = editingRules(language)?.dedentAfter;
+  return !!words?.length && dedentPattern(words).test(code);
 }
 
 /** Hide literal contents before interpreting punctuation as block syntax. */
@@ -834,9 +883,11 @@ export function fallbackIndent(language?: string): Extension {
 }
 
 /** Comment tokens and fallback indentation from the backend definition, below the mode's own data. */
-export function commentTokens(info: LanguageInfo | undefined, language = info?.id): Extension {
+export function commentTokens(info: LanguageInfo | undefined, language = info?.id, path?: string): Extension {
   const lang = language ?? info?.id;
-  const hasComments = !!info && !!(info.lineComment || info.blockComment);
+  // JSON shares its language definition with aliases such as JSON Lines and source maps.
+  const canComment = lang !== "json" || !path || path.toLowerCase().endsWith(".json");
+  const hasComments = canComment && !!info && !!(info.lineComment || info.blockComment);
   const needsIndent = !!lang && !NO_INDENT_LANGS.has(lang);
   if (!hasComments && !needsIndent) return [];
   const data: Record<string, unknown> = {};

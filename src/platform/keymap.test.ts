@@ -10,9 +10,12 @@ import {
   isAltGrTyping,
   isValidBinding,
   letterOf,
+  limitKeyActions,
   normalizeBinding,
   parseDoubleModifier,
+  PRESETS,
   presetBindings,
+  registerExtensionBindings,
   strokeOf,
   useKeymap,
   withBindings,
@@ -26,6 +29,19 @@ describe("keymap", () => {
   it("normalizes modifier order and case", () => {
     expect(normalizeBinding("Shift+Meta+o")).toBe("Shift+Meta+O");
     expect(normalizeBinding("meta+K  meta+c")).toBe("Meta+K Meta+C");
+  });
+
+  it("reads a plugin's key names the way a keystroke is spelled", () => {
+    // A plugin names keys by event code because that is what survives a layout; the dispatcher
+    // compares the character typed. Without the translation `Ctrl+Backslash` never matched the
+    // press, so the binding looked like it was being dropped as already-taken.
+    const initial = useKeymap.getState();
+    const dispose = registerExtensionBindings("plugin.acme.go", ["Meta+Shift+Backslash"]);
+    expect(bindingsFor("plugin.acme.go")).toEqual(["Meta+Shift+\\"]);
+    expect(effectiveBindings()).toContainEqual(["Shift+Meta+\\", "plugin.acme.go"]);
+    dispose();
+    expect(bindingsFor("plugin.acme.go")).toEqual([]);
+    useKeymap.setState({ overrides: initial.overrides, extensions: initial.extensions });
   });
 
   it("serves the effective pairs from cache until the keymap changes", () => {
@@ -171,6 +187,38 @@ describe("keymap", () => {
       await Promise.resolve();
       expect(single).toHaveBeenCalledOnce();
       expect(chord).toHaveBeenCalledOnce();
+    });
+
+    it("finishes a chord whose second stroke still holds the first stroke's modifiers", async () => {
+      const push = vi.fn();
+      const comment = vi.fn();
+      const commentHeld = vi.fn();
+      registerAction({ id: "t.push", title: "push", run: push });
+      registerAction({ id: "t.comment", title: "comment", run: comment });
+      registerAction({ id: "t.commentHeld", title: "commentHeld", run: commentHeld });
+      useKeymap.setState({
+        overrides: { "t.push": ["Ctrl+Shift+G U"], "t.comment": ["Ctrl+K C"], "t.commentHeld": ["Ctrl+K Ctrl+C"] },
+      });
+      uninstall = installKeyboardDispatcher(window);
+      const press = (init: KeyboardEventInit) =>
+        window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+      // Released, Shift still down, or Ctrl+Shift still down: all finish the chord.
+      for (const held of [{}, { shiftKey: true }, { ctrlKey: true, shiftKey: true }]) {
+        press({ key: "G", code: "KeyG", ctrlKey: true, shiftKey: true });
+        press({ key: held.shiftKey ? "U" : "u", code: "KeyU", ...held });
+      }
+      // A binding that names the held modifier itself wins over the relaxed match.
+      press({ key: "k", code: "KeyK", ctrlKey: true });
+      press({ key: "c", code: "KeyC", ctrlKey: true });
+      press({ key: "k", code: "KeyK", ctrlKey: true });
+      press({ key: "c", code: "KeyC" });
+      // A modifier the first stroke did not hold still counts.
+      press({ key: "G", code: "KeyG", ctrlKey: true, shiftKey: true });
+      press({ key: "u", code: "KeyU", altKey: true });
+      await Promise.resolve();
+      expect(push).toHaveBeenCalledTimes(3);
+      expect(commentHeld).toHaveBeenCalledOnce();
+      expect(comment).toHaveBeenCalledOnce();
     });
 
     it("dispatches an unshifted punctuation shortcut by the layout character", async () => {
@@ -378,6 +426,113 @@ describe("keymap", () => {
       }
     });
 
+    it("moves lists and text fields with a rebound caret key when no text editor takes it (#7714)", async () => {
+      registerAction({ id: "editor.down", title: "down", when: "editorTextFocus", run: vi.fn() });
+      registerAction({ id: "editor.left", title: "left", when: "editorTextFocus", run: vi.fn() });
+      registerAction({ id: "editor.lineStartWithSelection", title: "home", when: "editorTextFocus", run: vi.fn() });
+      useKeymap.setState({
+        overrides: {
+          "editor.down": ["Meta+J"],
+          "editor.left": ["Ctrl+H"],
+          "editor.lineStartWithSelection": ["Meta+Shift+H"],
+        },
+      });
+      uninstall = installKeyboardDispatcher(window);
+      const list = document.createElement("div");
+      list.tabIndex = 0;
+      const keys: string[] = [];
+      list.addEventListener("keydown", (e) => {
+        keys.push(`${e.shiftKey ? "Shift+" : ""}${e.key}`);
+        if (e.key === "ArrowDown") e.preventDefault();
+      });
+      const field = document.createElement("input");
+      field.value = "hello";
+      document.body.append(list, field);
+      try {
+        const j = new KeyboardEvent("keydown", {
+          key: "j",
+          code: "KeyJ",
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        list.dispatchEvent(j);
+        expect(keys).toEqual(["ArrowDown"]);
+        expect(j.defaultPrevented).toBe(true);
+
+        field.focus();
+        field.setSelectionRange(3, 3);
+        field.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "h", code: "KeyH", ctrlKey: true, bubbles: true, cancelable: true }),
+        );
+        expect([field.selectionStart, field.selectionEnd]).toEqual([2, 2]);
+        field.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "H",
+            code: "KeyH",
+            metaKey: true,
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([0, 2, "backward"]);
+      } finally {
+        list.remove();
+        field.remove();
+        useKeymap.setState({ overrides: {} });
+      }
+    });
+
+    it("runs only the actions a component limits a keystroke to (#7889)", async () => {
+      const terminalNew = vi.fn();
+      const reopen = vi.fn();
+      registerAction({ id: "t.terminalNewTab", title: "new tab", keyWhen: "terminalFocus", run: terminalNew });
+      registerAction({ id: "t.reopenClosedTab", title: "reopen", run: reopen });
+      PRESETS["__test-keymap-7889"] = { "t.terminalNewTab": ["Ctrl+Shift+T"] };
+      useKeymap.setState({ preset: "__test-keymap-7889", overrides: { "t.reopenClosedTab": ["Ctrl+Shift+T"] } });
+      setContext("terminalFocus", true);
+      uninstall = installKeyboardDispatcher(window);
+      const press = (limited: boolean) => {
+        const e = new KeyboardEvent("keydown", { code: "KeyT", key: "T", ctrlKey: true, shiftKey: true });
+        if (limited) limitKeyActions(e, (id) => id === "t.terminalNewTab");
+        window.dispatchEvent(e);
+      };
+      try {
+        press(true);
+        await Promise.resolve();
+        expect(terminalNew).toHaveBeenCalledOnce();
+        expect(reopen).not.toHaveBeenCalled();
+        // Without a limit the user's binding wins, as everywhere else.
+        press(false);
+        await Promise.resolve();
+        expect(reopen).toHaveBeenCalledOnce();
+      } finally {
+        clearContext("terminalFocus");
+        delete PRESETS["__test-keymap-7889"];
+        useKeymap.setState({ preset: useKeymap.getInitialState().preset, overrides: {} });
+      }
+    });
+
+    it("keeps a context-free user binding ahead of a preset guarded only by !popupOpen", async () => {
+      const guarded = vi.fn();
+      const user = vi.fn();
+      registerAction({ id: "t.presetBroadGuard", title: "broad", keyWhen: "!popupOpen", run: guarded });
+      registerAction({ id: "t.userOverBroad", title: "user", run: user });
+      PRESETS["__test-keymap-broad"] = { "t.presetBroadGuard": ["Ctrl+Shift+T"] };
+      useKeymap.setState({ preset: "__test-keymap-broad", overrides: { "t.userOverBroad": ["Ctrl+Shift+T"] } });
+      uninstall = installKeyboardDispatcher(window);
+      try {
+        window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyT", key: "T", ctrlKey: true, shiftKey: true }));
+        await Promise.resolve();
+        expect(user).toHaveBeenCalledOnce();
+        expect(guarded).not.toHaveBeenCalled();
+      } finally {
+        delete PRESETS["__test-keymap-broad"];
+        useKeymap.setState({ preset: useKeymap.getInitialState().preset, overrides: {} });
+      }
+    });
+
     it.each([
       ["input", "Backspace", { metaKey: true }],
       ["textarea", "Backspace", { metaKey: true }],
@@ -499,6 +654,54 @@ describe("keymap", () => {
         expect(seen).toHaveBeenCalledOnce();
         expect(saved.defaultPrevented).toBe(true);
         expect(save).toHaveBeenCalledOnce();
+
+        // A CodeMirror TextField inside a dialog (e.g. CommitMessageField) must not trigger
+        // background editor actions on Ctrl+Enter (#9509).
+        const dialog = document.body.appendChild(document.createElement("div"));
+        dialog.setAttribute("role", "dialog");
+        const dialogField = dialog.appendChild(document.createElement("div"));
+        dialogField.className = "cm-editor";
+        dialogField.setAttribute("data-editor-text-field", "");
+        const dialogContent = dialogField.appendChild(document.createElement("div"));
+        dialogContent.tabIndex = 0;
+        dialogContent.focus();
+        const dialogCommit = press(dialogContent, { key: "Enter", code: "Enter", ctrlKey: true });
+        await Promise.resolve();
+        expect(split).not.toHaveBeenCalled();
+        expect(dialogCommit.defaultPrevented).toBe(false);
+
+        // An embedded CodePreview inside a dialog publishes `embeddedEditorFocus` and must keep
+        // its editor shortcuts (e.g. Duplicate Line in Find in Files).
+        dialogField.removeAttribute("data-editor-text-field");
+        setContext("editorTextFocus", false);
+        setContext("diffEditorFocus", false);
+        const duplicate = vi.fn();
+        const disposeDup = registerAction({
+          id: "t.duplicateInPreview",
+          title: "Duplicate in preview",
+          when: "embeddedEditorFocus || diffEditorFocus",
+          run: duplicate,
+        });
+        useKeymap.setState({
+          overrides: { ...useKeymap.getState().overrides, "t.duplicateInPreview": ["Ctrl+D"] },
+        });
+        setContext("embeddedEditorFocus", true);
+        try {
+          const dupEvent = press(dialogContent, { key: "d", code: "KeyD", ctrlKey: true });
+          await Promise.resolve();
+          expect(dupEvent.defaultPrevented).toBe(true);
+          expect(duplicate).toHaveBeenCalledOnce();
+
+          setContext("embeddedEditorFocus", false);
+          setContext("diffEditorFocus", true);
+          press(dialogContent, { key: "d", code: "KeyD", ctrlKey: true });
+          await Promise.resolve();
+          expect(duplicate).toHaveBeenCalledTimes(2);
+        } finally {
+          setContext("embeddedEditorFocus", false);
+          disposeDup();
+          dialog.remove();
+        }
 
         const editor = document.body.appendChild(document.createElement("div"));
         editor.className = "cm-editor";

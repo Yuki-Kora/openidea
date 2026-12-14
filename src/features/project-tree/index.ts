@@ -1,4 +1,5 @@
 /** Project view: the "project" tool window, its file operations and actions. */
+import type { ProjectInfo } from "@/bindings";
 import { onEditorEvent, openEditorPaths } from "@/editor/api";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
@@ -10,11 +11,15 @@ import {
   validateProjectStructure,
   type RootFolder,
 } from "@/platform/languageSettings";
+import { projectSession } from "@/platform/projectSession";
 import { useProject } from "@/platform/project";
 import { initProjectRoots, useProjectRoots } from "@/platform/projectRoots";
 import { folderIconName } from "@/ui";
 import {
   localChangedPaths,
+  notifyProjectViewExpanded,
+  provideProjectItemMenu,
+  provideProjectViewExpanded,
   provideProjectViewSelection,
   registerOverlay,
   registerProjectViewRoot,
@@ -25,8 +30,9 @@ import {
   useLocalChanges,
   useProjectViewRoots,
 } from "@/workbench/contributions";
-import { registerProjectActions } from "./actions";
+import { registerPluginPaneActions, registerProjectActions } from "./actions";
 import { clearLibraryProbeCache } from "./addLibrary";
+import { projectItemMenuItems } from "./itemMenu";
 import { AddLibraryDialogHost } from "./AddLibraryDialog";
 import { mavenExternalRoots } from "./mavenRoots";
 import { gradleModuleGroups } from "./moduleGroups";
@@ -34,6 +40,7 @@ import { FileRefactorDialogHost } from "./FileRefactorDialogs";
 import { NewPopupHost } from "./NewPopup";
 import { RefactoringPreviewHost } from "./RefactoringPreview";
 import { ProjectHeaderActions, useProjectHeaderMenu, useProjectTitleMenu } from "./HeaderActions";
+import { FileNestingDialogHost } from "./FileNestingDialog";
 import { loadHomeDir } from "./home";
 import { selectedNodes, undoLastFileOperation } from "./operations";
 import { ProjectView } from "./ProjectView";
@@ -41,6 +48,7 @@ import { initProjectTypes } from "./projectTypes";
 import {
   applyFsChange,
   dropOutlines,
+  expandedFolderPaths,
   initProjectTree,
   leadSelection,
   reloadAll,
@@ -51,6 +59,7 @@ import {
   setOpenFiles,
   setScopeFiles,
   setViewMode,
+  startProjectViewPanes,
   useProjectTree,
 } from "./store";
 
@@ -89,35 +98,54 @@ export function activate(): () => void {
     }
     if (s.project !== prev.project) sync();
   });
-  // Unity regenerates these files while the IDE stays open. Refresh only metadata,
+  // Unity regenerates these files, and its packages change, while the IDE stays open. Refresh only metadata,
   // retaining the current settings and ignoring replies from a previous project.
-  const unsubUnity = onIdeEvent("fsChanged", (e) => {
-    const project = useProject.getState().project;
-    if (!project || !isTauri()) return;
-    const relevant = [...e.created, ...e.modified, ...e.removed].some((p) => {
-      if (!p.startsWith(project.root + "/")) return false;
-      const rel = p.slice(project.root.length + 1);
-      return (
-        /^(Assets|Packages|ProjectSettings)(\/ProjectVersion\.txt)?$/.test(rel) ||
-        /^[^/]+\.(csproj|sln|slnx)$/i.test(rel)
-      );
-    });
-    if (!relevant) return;
+  const refreshUnity = (project: ProjectInfo) => {
+    if (!isTauri()) return;
+    const session = projectSession();
     const generation = ++unityGeneration;
     clearTimeout(unityTimer);
     unityTimer = setTimeout(async () => {
       try {
         const fresh = await commands.projectCurrent();
         const current = useProject.getState().project;
-        if (generation !== unityGeneration || current?.root !== project.root || fresh?.root !== project.root) return;
+        if (
+          session !== projectSession() ||
+          generation !== unityGeneration ||
+          current?.root !== project.root ||
+          fresh?.root !== project.root
+        )
+          return;
         useProject.setState({ project: { ...current, unity: fresh.unity } });
       } catch {
         // A project may have closed while the metadata request was in flight.
       }
     }, 150);
+  };
+  const unsubUnity = onIdeEvent("fsChanged", (e) => {
+    const project = useProject.getState().project;
+    if (!project) return;
+    const relevant = [...e.created, ...e.modified, ...e.removed].some((p) => {
+      if (!p.startsWith(project.root + "/")) return false;
+      const rel = p.slice(project.root.length + 1);
+      return (
+        /^(Assets|Packages|ProjectSettings)(\/ProjectVersion\.txt)?$/.test(rel) ||
+        /^Packages\/[^/]+(\/package\.json)?$/.test(rel) ||
+        /^[^/]+\.(csproj|sln|slnx)$/i.test(rel)
+      );
+    });
+    if (relevant) refreshUnity(project);
+  });
+  // Git-ignored project files stay out of `fsChanged`: only their folder is reported. Check the
+  // root while the files are missing, so other ignored files there cause no further refreshes.
+  const unsubUnityIgnored = onIdeEvent("excludedDirsChanged", (e) => {
+    const project = useProject.getState().project;
+    if (project?.unity && !project.unity.projects.length && e.dirs.includes(project.root)) refreshUnity(project);
   });
   // Excluded folders / exclude globs change which entries are `ignored`.
   const unsubExcludes = useProject.subscribe((s, prev) => {
+    if (s.settings?.projectStructure?.facets !== prev.settings?.projectStructure?.facets)
+      useProjectTree.setState((tree) => ({ listings: new Map(tree.listings) }));
     const ex = (x: typeof s.settings) =>
       JSON.stringify([
         x?.files?.exclude,
@@ -139,6 +167,21 @@ export function activate(): () => void {
     ]);
   const unsubRoots = useProjectRoots.subscribe((s, prev) => {
     if (s.root && s.root === prev.root && detectedExcluded(s) !== detectedExcluded(prev)) void reloadAll();
+  });
+  // Workspace members show the name File › Rename Project… gave them, the open project included.
+  const syncMemberNames = () => {
+    const roots = useProjectRoots.getState();
+    const custom = useProject.getState().settings?.general?.projectName?.trim();
+    const names: Record<string, string> = {};
+    for (const p of roots.attached) if (p.name) names[p.root] = p.name;
+    if (roots.root && custom) names[roots.root] = custom;
+    if (JSON.stringify(names) !== JSON.stringify(useProjectTree.getState().memberNames))
+      useProjectTree.setState({ memberNames: names });
+  };
+  syncMemberNames();
+  const unsubMemberNames = useProjectRoots.subscribe(syncMemberNames);
+  const unsubOwnName = useProject.subscribe((s, prev) => {
+    if (s.settings?.general?.projectName !== prev.settings?.general?.projectName) syncMemberNames();
   });
 
   // Project Structure content roots after the project folder, and IDEA's module groups of
@@ -182,7 +225,7 @@ export function activate(): () => void {
           id: root.id,
           label: root.label,
           detail: root.detail,
-          icon: "maven-project",
+          icon: folderIconName("module"),
           path: root.path,
           order: -50 + i,
         }),
@@ -284,7 +327,10 @@ export function activate(): () => void {
   };
   if (typeof window !== "undefined") window.addEventListener("focus", onWindowFocus);
 
+  provideProjectItemMenu(projectItemMenuItems);
+
   const disposers = [
+    () => provideProjectItemMenu(undefined),
     () => {
       if (typeof window !== "undefined") window.removeEventListener("focus", onWindowFocus);
     },
@@ -292,6 +338,7 @@ export function activate(): () => void {
       clearTimeout(unityTimer);
       unityGeneration++;
       unsubUnity();
+      unsubUnityIgnored();
     },
     () => clearTimeout(openTimer),
     unsubEditor,
@@ -312,6 +359,8 @@ export function activate(): () => void {
     () => contentRoots.forEach((d) => d()),
     disposeRoots,
     unsubRoots,
+    unsubMemberNames,
+    unsubOwnName,
     registerToolWindow({
       id: "project",
       title: "Project",
@@ -325,9 +374,12 @@ export function activate(): () => void {
     }),
     registerOverlay({ id: "project.fileRefactor", component: FileRefactorDialogHost }),
     registerOverlay({ id: "project.addLibrary", component: AddLibraryDialogHost }),
+    registerOverlay({ id: "project.fileNesting", component: FileNestingDialogHost }),
     registerOverlay({ id: "project.refactoringPreview", component: RefactoringPreviewHost }),
     registerOverlay({ id: "project.newPopup", component: NewPopupHost }),
     registerProjectActions(),
+    registerPluginPaneActions(),
+    startProjectViewPanes(),
     // Edit › Undo while the Project view has focus.
     registerUndoHandler(
       (command, focused) =>
@@ -341,6 +393,12 @@ export function activate(): () => void {
         .filter((n) => !n.group)
         .map((n) => n.path),
     ),
+    provideProjectViewExpanded(() => expandedFolderPaths(useProjectTree.getState())),
+    useProjectTree.subscribe((s, prev) => {
+      if (s.expanded === prev.expanded) return;
+      const opened = expandedFolderPaths(s, prev.expanded);
+      if (opened.length) notifyProjectViewExpanded(opened);
+    }),
     initProjectTypes(),
     onIdeEvent("fsChanged", (e) => {
       clearLibraryProbeCache([...e.created, ...e.removed]);

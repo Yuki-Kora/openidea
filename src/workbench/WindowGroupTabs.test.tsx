@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { executeAction } from "@/platform/actions";
+import type { Settings } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
 import { useWindowGroup } from "@/platform/windowGroups";
 import { setDragRequiresAlt } from "@/ui";
 import { useContextMenuStore } from "@/ui/Menu";
@@ -17,6 +19,7 @@ vi.mock("@/platform/actions", async (importOriginal) => ({
 beforeEach(() => {
   vi.mocked(executeAction).mockClear();
   localStorage.clear();
+  useProject.setState({ settings: null });
   useWindowGroup.setState({
     tabs: [
       { label: "main", name: "Frontend", root: "/front", current: true },
@@ -38,8 +41,28 @@ it("switches and closes the intended project with mouse and keyboard", () => {
   expect(executeAction).toHaveBeenLastCalledWith("window.selectTab", "main");
 });
 
+it("blurs a tab after mouse click so the outgoing window does not keep hover/focus controls visible", () => {
+  render(<WindowGroupTabs />);
+  const backend = screen.getByRole("tab", { name: "Backend" });
+  backend.focus();
+  expect(document.activeElement).toBe(backend);
+  fireEvent.click(backend, { detail: 1 });
+  expect(document.activeElement).not.toBe(backend);
+  expect(executeAction).toHaveBeenLastCalledWith("window.selectTab", "project-1");
+
+  backend.focus();
+  fireEvent.click(backend, { detail: 0 });
+  expect(document.activeElement).toBe(backend);
+});
+
 it("removes the tab row when the group dissolves", () => {
   useWindowGroup.setState({ tabs: [] });
+  render(<WindowGroupTabs />);
+  expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+});
+
+it("hides the tab row when Show project window tabs is off", () => {
+  useProject.setState({ settings: { appearance: { showProjectTabs: false } } as unknown as Settings });
   render(<WindowGroupTabs />);
   expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
 });

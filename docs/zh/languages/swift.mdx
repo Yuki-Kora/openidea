@@ -67,7 +67,7 @@ sourcekit-lsp 读不了 `.xcodeproj` 和 `.xcworkspace`。没有构建服务器�
   xcode-build-server config -workspace App.xcworkspace -scheme App
   ```
 
-  没有 workspace 的项目把 `-workspace` 换成 `-project App.xcodeproj`。xcode-build-server 从 Xcode 的构建日志中读取编译参数，所以要先在 Xcode 里或用 `xcodebuild` 构建一次该 scheme；新增文件或修改构建设置后也要重新构建。
+  没有 workspace 的项目把 `-workspace` 换成 `-project App.xcodeproj`。xcode-build-server 从 Xcode 的构建日志中读取编译参数，所以要先在 Xcode 里或用 `xcodebuild` 构建一次该 scheme；新增文件或修改构建设置后也要重新构建。项目还没有构建日志时，IDE 会在后台以低优先级构建一次运行所构建的内容（状态栏显示 **Building … for code insight**，可取消），结束后重启 sourcekit-lsp；之后的运行在此基础上增量构建。Xcode 正在使用该构建文件夹时会跳过。可在 **设置 › 构建、执行、部署 › 编译器 › 在后台构建 Xcode 项目以提供代码智能** 中关闭。
 
 - **[sourcekit-xcode-bsp](https://github.com/slime-studio/sourcekit-xcode-bsp)**：需要 Xcode 26 及以上版本。用 `brew install slime-studio/tap/sourcekit-xcode-bsp` 安装，然后在项目根目录执行 `sourcekit-xcode-bsp init`；它会自己找到 `.xcworkspace` 或 `.xcodeproj`，默认面向 iOS 模拟器（即 `buildServer.json` 中的 `platform` 字段）。它还处于早期版本（0.1.x）。
 
@@ -127,7 +127,7 @@ IDE 在项目中启动的所有进程都会以 `DEVELOPER_DIR` 得到它：sourc
 
 ### SwiftPM 包
 
-`Package.swift` 中的每个可执行产品都有一个 **swift run <product>** 运行配置。它的启动前任务执行 `swift build --product <product>`，然后 **运行** 在包所在文件夹中启动 `swift run --skip-build <product>`。`Tests/` 下的测试有装订区图标，点击执行 `swift test --filter`。
+`Package.swift` 中的每个可执行产品都有一个 **swift run \<product\>** 运行配置。它的启动前任务执行 `swift build --product <product>`，然后 **运行** 在包所在文件夹中启动 `swift run --skip-build <product>`。`Tests/` 下的测试有装订区图标，点击执行 `swift test --filter`。
 
 ### Xcode scheme
 
@@ -147,7 +147,7 @@ IDE 在项目中启动的所有进程都会以 `DEVELOPER_DIR` 得到它：sourc
 
 调试使用 lldb-dap。在 macOS 上，IDE 通过 `xcrun -f lldb-dap` 找到 Xcode 中的副本；其他平台使用 `PATH` 上 Swift 工具链自带的副本。
 
-用 **调试**（`⌃D` / `Shift+F9`）启动 **swift run <product>** 配置。启动前任务像 **运行** 一样构建产品，IDE 用 `swift build --show-bin-path`（带上配置中的构建选项，例如 `-c release`）找到产物所在位置，再由 lldb-dap 按配置的参数、环境变量和工作目录启动它。程序输出显示在 **调试** 控制台中。目前还不能调试 `swift test`。
+用 **调试**（`⌃D` / `Shift+F9`）启动 **swift run \<product\>** 配置。启动前任务像 **运行** 一样构建产品，IDE 用 `swift build --show-bin-path`（带上配置中的构建选项，例如 `-c release`）找到产物所在位置，再由 lldb-dap 按配置的参数、环境变量和工作目录启动它。程序输出显示在 **调试** 控制台中。目前还不能调试 `swift test`。
 
 要调试其他 Swift 可执行文件，添加一个 **程序** 配置，把 **可执行文件** 设为它的路径，**调试适配器** 设为 **lldb-dap (C, C++, Swift)**。未安装 CodeLLDB 时，**附加到进程…** 也会用 lldb-dap 附加到正在运行的 Swift 程序。断点、单步和变量视图见[调试](/zh/guide/debugging)。
 

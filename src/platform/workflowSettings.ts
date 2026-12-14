@@ -119,7 +119,18 @@ export interface VcsSettingsValid {
   /** Directory Mappings: repository roots excluded from / added to the detected ones. */
   mappings: { excluded: string[]; added: string[] };
   /** Settings › Version Control › Subversion (`ide-core::workflow_settings::SvnSettings`). */
-  svn: { executable: string; interactive: boolean; useCustomConfigDir: boolean; configDir: string };
+  svn: {
+    executable: string;
+    interactive: boolean;
+    useCustomConfigDir: boolean;
+    configDir: string;
+    branchConfigurations: Record<string, SvnBranchConfigValid>;
+  };
+}
+
+export interface SvnBranchConfigValid {
+  trunkUrl: string;
+  branchLocations: string[];
 }
 
 /** Mirrors `ide-core::workflow_settings::LogLevelColors` defaults. */
@@ -135,6 +146,8 @@ export interface LogLevelColorsValid {
 export interface BuildSettingsValid {
   openToolWindow: BuildToolWindowWhen;
   focusToolWindow: BuildToolWindowWhen;
+  /** Build an Xcode project in the background until it has a build log for code insight. */
+  xcodeIndexBuild: boolean;
 }
 
 export interface ConsoleSettingsValid {
@@ -163,6 +176,7 @@ export interface DebuggerSettingsValid {
   debugServerPage: boolean;
   flutterHotReloadOnSave: boolean;
   hotSwapAfterCompile: HotSwapPolicy;
+  builtInServerPort: number;
   python: { attachSubprocess: boolean; gevent: boolean };
   cpp: { gdbExecutable: string; lldbDapExecutable: string };
 }
@@ -204,6 +218,7 @@ export interface TerminalSettingsValid {
   shellPath: string;
   tabName: string;
   appTitleAsTabName: TerminalAppTitle;
+  keepSshTabName: boolean;
   audibleBell: boolean;
   closeOnExit: boolean;
   mouseReporting: boolean;
@@ -216,7 +231,6 @@ export interface TerminalSettingsValid {
   overrideIdeShortcuts: boolean;
   shellIntegration: boolean;
   highlightHyperlinks: boolean;
-  highlightSelection: boolean;
   runCommandsUsingIde: boolean;
   optionAsMeta: boolean;
   escapeToEditor: boolean;
@@ -237,6 +251,8 @@ export interface TerminalSettingsValid {
 
 export interface ActionsOnSaveValid {
   optimizeImports: boolean;
+  /** Rearrange Code on save (languages that have it). */
+  rearrange: boolean;
   cleanup: boolean;
 }
 
@@ -322,7 +338,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
       annotate: { ignoreWhitespace: true, movement: "none" },
       inlineBlame: false,
       inlineBlameClickable: true,
-      showBranchInProjectView: false,
+      showBranchInProjectView: true,
       syncBranchOperations: true,
       executable: "",
       cloneSubmodules: true,
@@ -385,11 +401,12 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     shelf: { removeApplied: false },
     issueNavigation: [],
     mappings: { excluded: [], added: [] },
-    svn: { executable: "", interactive: true, useCustomConfigDir: false, configDir: "" },
+    svn: { executable: "", interactive: true, useCustomConfigDir: false, configDir: "", branchConfigurations: {} },
   },
   build: {
     openToolWindow: "always",
     focusToolWindow: "never",
+    xcodeIndexBuild: true,
   },
   console: {
     softWrap: false,
@@ -429,6 +446,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     debugServerPage: false,
     flutterHotReloadOnSave: true,
     hotSwapAfterCompile: "ask",
+    builtInServerPort: 63342,
     cpp: { gdbExecutable: "", lldbDapExecutable: "" },
     python: { attachSubprocess: true, gevent: false },
   },
@@ -446,6 +464,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     shellPath: "",
     tabName: "Local",
     appTitleAsTabName: "running",
+    keepSshTabName: false,
     audibleBell: true,
     closeOnExit: true,
     mouseReporting: true,
@@ -456,7 +475,6 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     overrideIdeShortcuts: true,
     shellIntegration: true,
     highlightHyperlinks: true,
-    highlightSelection: true,
     runCommandsUsingIde: true,
     optionAsMeta: false,
     escapeToEditor: false,
@@ -470,7 +488,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     fallbackFontFamily: "",
     columnWidth: 1,
   },
-  actionsOnSave: { optimizeImports: false, cleanup: false },
+  actionsOnSave: { optimizeImports: false, rearrange: false, cleanup: false },
   externalTools: [],
   externalDiff: { enabled: false, path: "", parameters: "%1 %2 %3" },
   agentSecurity: {
@@ -597,6 +615,20 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
       interactive: bool(obj(v.svn).interactive, usePlatform.getState().os !== "windows" && d.svn.interactive),
       useCustomConfigDir: bool(obj(v.svn).useCustomConfigDir, d.svn.useCustomConfigDir),
       configDir: text(obj(v.svn).configDir, d.svn.configDir),
+      branchConfigurations: Object.fromEntries(
+        Object.entries(obj(obj(v.svn).branchConfigurations))
+          .map(([k, cfg]) => {
+            const c = obj(cfg);
+            return [
+              k.trim(),
+              {
+                trunkUrl: text(c.trunkUrl, "").trim(),
+                branchLocations: strings(c.branchLocations, []).filter((s) => s.trim().length > 0),
+              },
+            ] as const;
+          })
+          .filter(([k]) => k.length > 0),
+      ),
     },
   };
 }
@@ -608,6 +640,7 @@ export function validateBuild(raw: unknown): BuildSettingsValid {
   return {
     openToolWindow: oneOf(v.openToolWindow, when, d.openToolWindow),
     focusToolWindow: oneOf(v.focusToolWindow, when, d.focusToolWindow),
+    xcodeIndexBuild: bool(v.xcodeIndexBuild, d.xcodeIndexBuild),
   };
 }
 
@@ -655,6 +688,7 @@ export function validateDebugger(raw: unknown): DebuggerSettingsValid {
     debugServerPage: bool(v.debugServerPage, d.debugServerPage),
     flutterHotReloadOnSave: bool(v.flutterHotReloadOnSave, d.flutterHotReloadOnSave),
     hotSwapAfterCompile: oneOf(v.hotSwapAfterCompile, ["ask", "always", "never"] as const, d.hotSwapAfterCompile),
+    builtInServerPort: num(v.builtInServerPort, d.builtInServerPort, { min: 1024, max: 65535 }, true),
     python: {
       attachSubprocess: bool(py.attachSubprocess, d.python.attachSubprocess),
       gevent: bool(py.gevent, d.python.gevent),
@@ -705,6 +739,7 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     shellPath: text(v.shellPath, d.shellPath).trim(),
     tabName: nonEmpty(v.tabName, d.tabName),
     appTitleAsTabName: oneOf(v.appTitleAsTabName, ["running", "always", "off"] as const, d.appTitleAsTabName),
+    keepSshTabName: bool(v.keepSshTabName, d.keepSshTabName),
     audibleBell: bool(v.audibleBell, d.audibleBell),
     closeOnExit: bool(v.closeOnExit, d.closeOnExit),
     mouseReporting: bool(v.mouseReporting, d.mouseReporting),
@@ -715,7 +750,6 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     overrideIdeShortcuts: bool(v.overrideIdeShortcuts, d.overrideIdeShortcuts),
     shellIntegration: bool(v.shellIntegration, d.shellIntegration),
     highlightHyperlinks: bool(v.highlightHyperlinks, d.highlightHyperlinks),
-    highlightSelection: bool(v.highlightSelection, d.highlightSelection),
     runCommandsUsingIde: bool(v.runCommandsUsingIde, d.runCommandsUsingIde),
     optionAsMeta: bool(v.optionAsMeta, d.optionAsMeta),
     escapeToEditor: bool(v.escapeToEditor, d.escapeToEditor),
@@ -734,7 +768,11 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
 export function validateActionsOnSave(raw: unknown): ActionsOnSaveValid {
   const v = obj(raw);
   const d = DEFAULT_WORKFLOW.actionsOnSave;
-  return { optimizeImports: bool(v.optimizeImports, d.optimizeImports), cleanup: bool(v.cleanup, d.cleanup) };
+  return {
+    optimizeImports: bool(v.optimizeImports, d.optimizeImports),
+    rearrange: bool(v.rearrange, d.rearrange),
+    cleanup: bool(v.cleanup, d.cleanup),
+  };
 }
 
 export function validateExternalTools(raw: unknown): ExternalToolValid[] {
@@ -826,6 +864,19 @@ export async function setConsoleSoftWrap(softWrap: boolean): Promise<void> {
   });
 }
 
+/**
+ * Settings › Version Control › Confirmation › Open diff as editor tab, written by the diff
+ * viewer's settings menu. Writes the global client layer and updates a conflicting project override
+ * so the choice takes effect at once across the main and diff windows.
+ */
+export async function setDiffAsEditorTab(asEditorTab: boolean): Promise<void> {
+  let settings = await call(commands.settingsSet("global", "vcs.diffAsEditorTab", JSON.stringify(asEditorTab)));
+  if (validateWorkflow(settings).vcs.diffAsEditorTab !== asEditorTab) {
+    settings = await call(commands.settingsSet("project", "vcs.diffAsEditorTab", JSON.stringify(asEditorTab)));
+  }
+  useProject.setState({ settings });
+}
+
 /** React hook over one section, e.g. `useWorkflowSettings((s) => s.terminal)`. */
 export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
   return useProject((p) => {
@@ -837,9 +888,13 @@ export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
   });
 }
 
-/** Main menu entries (submenu and action ids) left out while Settings › Git › Enable Git integration is off. */
-export function hiddenMenuEntries(settings: WorkflowSettings = workflowSettings()): string[] {
-  return settings.vcs.git.enabled ? [] : ["git", "vcs.cloneProject"];
+/**
+ * Main menu entries (submenu and action ids) left out while Settings › Git › Enable Git integration
+ * is off. A project with a working copy of another system (`otherVcs`) keeps the version control menu.
+ */
+export function hiddenMenuEntries(settings: WorkflowSettings = workflowSettings(), otherVcs = false): string[] {
+  if (settings.vcs.git.enabled) return [];
+  return otherVcs ? ["vcs.cloneProject"] : ["git", "vcs.cloneProject"];
 }
 
 /** Calls `listener` whenever a section changes (deep-compared by JSON), not initially. */

@@ -5,8 +5,8 @@
 //! jdtls is started on demand for the module, so a run configuration works
 //! without a Java editor open.
 
-use crate::LspManager;
 use crate::server::{Running, Server};
+use crate::{LspManager, Target};
 use ide_core::error::{ErrorData, ErrorKind};
 use ide_core::event::LspRefreshKind;
 use ide_core::{CancellationToken, IdeError, IdeResult, LanguageId, Location, Pos};
@@ -39,12 +39,19 @@ pub(crate) mod stream_trace;
 pub use formatter::configure_formatter;
 /// First start imports the Maven / Gradle model, which can take minutes.
 const READY_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// When a jdtls asked for now must be ready.
+pub(crate) fn ready_by() -> tokio::time::Instant {
+    tokio::time::Instant::now() + READY_TIMEOUT
+}
 /// A workspace build of a large multi-module project can take far longer than
 /// an editor request; the user can always cancel the launch waiting on it.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long to retry while the project is still being imported.
-const IMPORT_WAIT: Duration = Duration::from_secs(90);
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long to retry while the project is still being imported. The first import of a large
+/// multi-module Maven project takes minutes, and m2e only registers the aggregator project at
+/// the very end, so this must cover it rather than a few seconds.
+const IMPORT_WAIT: Duration = Duration::from_secs(240);
 /// Compile errors listed with a launch; the rest are only counted.
 const MAX_LAUNCH_ERRORS: usize = 10;
 /// Build markers can be published just after `java/buildWorkspace` answers.
@@ -265,7 +272,7 @@ fn cache_owned_maven_settings(root: &Path) -> bool {
     root.join("pom.xml").is_file() && matches!(root.join(".settings").try_exists(), Ok(false))
 }
 
-fn project_path(uri: &str) -> Option<PathBuf> {
+pub(crate) fn project_path(uri: &str) -> Option<PathBuf> {
     // jdtls commands use Java's `file:/p` as well as LSP's `file:///p`.
     let normalized = match uri.strip_prefix("file:") {
         Some(rest) if !rest.starts_with("//") => format!("file://{rest}"),
@@ -315,6 +322,13 @@ pub struct JavaLaunchInfo {
     pub project_root: Option<ide_core::IpcPath>,
     pub class_paths: Vec<String>,
     pub module_paths: Vec<String>,
+    /// Class directories the IDE's Java build wrote for this launch (empty when it built
+    /// nothing and none were recorded). java-analyzer's `redefineClasses` reloads the changed
+    /// `.class` files under them, since unlike java-debug it has no build deltas to follow.
+    pub output_dirs: Vec<String>,
+    /// Class files javac wrote in this build (empty when jdtls or a build tool compiled):
+    /// java-analyzer's `redefineClasses` reloads exactly these instead of scanning for changes.
+    pub written_classes: Vec<String>,
     /// Path list separator of the host that runs the JVM.
     pub path_list_separator: String,
     /// JDK home jdtls compiles the project against.
@@ -348,6 +362,7 @@ pub struct JavaExternalBuild {
     server: Arc<Server>,
     run: Running,
     _lock: tokio::sync::OwnedMutexGuard<()>,
+    _permit: crate::java_build_coordinator::BuildPermit,
 }
 
 impl Drop for JavaExternalBuild {
@@ -575,6 +590,9 @@ fn not_imported(e: &IdeError) -> bool {
         || m.contains("not a java project")
         || m.contains("no project")
         || m.contains("cannot find")
+        // `java.project.getClasspaths` fails this way while m2e is still importing: the temporary
+        // launch configuration names a Maven project the Eclipse workspace has not registered yet.
+        || m.contains("references non-existing project")
 }
 
 const BUILD_FILES: [&str; 5] =
@@ -692,6 +710,9 @@ impl LspManager {
     }
 
     pub(crate) fn java_import_ready(self: &Arc<Self>, server: Arc<Server>, generation: u64) {
+        // Files opened before this import never rebind to the imported project on the
+        // server side; reopen them so their changes and diagnostics flow again.
+        self.rebind_java_documents(&server, generation);
         let mgr = self.clone();
         self.runtime.spawn(async move {
             let Some(run) = server.running_gen(generation) else { return };
@@ -733,6 +754,7 @@ impl LspManager {
     /// Open editors may have cached empty tokens or inheritance results during the import.
     /// Attach generated Maven sources before refreshing either, so both see the new classpath.
     pub(crate) fn java_projects_updated(self: &Arc<Self>, server: Arc<Server>, generation: u64) {
+        self.forget_document_symbols(None);
         let uris: Vec<String> = self
             .docs
             .lock()
@@ -780,6 +802,58 @@ impl LspManager {
             let Some(run) = server.running() else { continue };
             self.sync_generated_sources(&server, &run).await;
         }
+        self.notify_generated_sources(root).await;
+    }
+
+    /// Tells the running Java servers that don't import Maven output themselves (java-analyzer)
+    /// which generated Java sources below the Maven build folders of `root` appeared, changed or
+    /// went since the last call, as watched-file changes. The project's file watcher reports
+    /// them as they are written only where it watches the excluded build folder; Linux watches
+    /// folder by folder and skips it.
+    pub async fn notify_generated_sources(&self, root: &Path) {
+        let java = LanguageId::new("java");
+        let servers: HashSet<ide_core::ServerId> = self
+            .servers
+            .lock()
+            .iter()
+            .filter(|server| server.running().is_some() && !crate::java_project::reports_import(server))
+            .filter(|server| server.languages().contains(&java))
+            .filter(|server| server.root == root || root.starts_with(&server.root) || server.root.starts_with(root))
+            .map(|server| server.id)
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        let scan_root = root.to_path_buf();
+        let Ok(Some((files, truncated))) = tokio::task::spawn_blocking(move || generated::java_files(&scan_root)).await
+        else {
+            return;
+        };
+        let current: HashMap<PathBuf, std::time::SystemTime> = files.into_iter().collect();
+        let (mut created, mut modified, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut reported = self.generated_sources.lock();
+            let previous = reported.get(root);
+            for (path, stamp) in &current {
+                match previous.and_then(|previous| previous.get(path)) {
+                    None => created.push(path.clone()),
+                    Some(before) if before != stamp => modified.push(path.clone()),
+                    Some(_) => {}
+                }
+            }
+            // A listing cut at the limit can't tell a file that went from one it left out.
+            if let Some(previous) = previous.filter(|_| !truncated) {
+                removed.extend(previous.keys().filter(|path| !current.contains_key(*path)).cloned());
+            }
+            reported.insert(root.to_path_buf(), current);
+        }
+        if created.is_empty() && modified.is_empty() && removed.is_empty() {
+            return;
+        }
+        created.sort();
+        modified.sort();
+        removed.sort();
+        self.watched_files_changed_for(Some(&servers), &created, &modified, &removed, &[]);
     }
 
     async fn sync_generated_sources(&self, server: &Arc<Server>, run: &Running) {
@@ -810,11 +884,31 @@ impl LspManager {
     /// The declaration of a Java method named by `Type::method` / `expr::method` at `pos`.
     /// JDT's selection-based definition can return the functional interface method when the
     /// referenced method is inherited; the extension resolves the AST binding instead.
-    pub(crate) async fn java_method_reference_definition(&self, path: &Path, pos: Pos) -> IdeResult<Vec<Location>> {
-        let uri = crate::path_to_uri_string(path);
-        let value = self
-            .jdtls_command(path, METHOD_REFERENCE_DEFINITION, vec![json!(uri), json!(pos.line), json!(pos.col)])
-            .await?;
+    pub(crate) async fn java_method_reference_definition(
+        &self,
+        snap: &crate::DocSnap,
+        pos: Pos,
+        targets: &[Target],
+    ) -> IdeResult<Vec<Location>> {
+        let value = if snap.uri.as_str().starts_with("jdt:") {
+            let Some(target) = targets.iter().find(|t| t.server.name == SERVER) else { return Ok(Vec::new()) };
+            self.call(
+                target,
+                "workspace/executeCommand",
+                json!({ "command": METHOD_REFERENCE_DEFINITION, "arguments": [snap.uri, pos.line, pos.col] }),
+                None,
+                COMMAND_TIMEOUT,
+            )
+            .await?
+        } else {
+            let uri = crate::path_to_uri_string(&snap.path);
+            self.jdtls_command(
+                &snap.path,
+                METHOD_REFERENCE_DEFINITION,
+                vec![json!(uri), json!(pos.line), json!(pos.col)],
+            )
+            .await?
+        };
         let locations: Vec<lsp::Location> = serde_json::from_value(value).unwrap_or_default();
         let conv = self.conv(crate::text::Encoding::Utf16);
         Ok(locations.iter().filter_map(|location| conv.location(location)).collect())
@@ -824,20 +918,29 @@ impl LspManager {
     /// started if needed and waited for.
     async fn jdtls(&self, path: &Path, cancel: &CancellationToken) -> IdeResult<(Arc<Server>, Running)> {
         let java = LanguageId::new("java");
-        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        let pick = || self.servers_for(&java, path).into_iter().find(|s| s.name == SERVER);
+        self.ready_jdtls(pick, ready_by(), cancel)
+            .await?
+            .ok_or_else(|| IdeError::unavailable("no Java language server (jdtls) is configured"))
+    }
+
+    /// Starts the jdtls `pick` returns and waits until it is ready by `deadline`, following a
+    /// restart or a successor `pick` returns instead. `None` when `pick` returns none.
+    async fn ready_jdtls(
+        &self,
+        pick: impl Fn() -> Option<Arc<Server>>,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> IdeResult<Option<(Arc<Server>, Running)>> {
         loop {
             if cancel.is_cancelled() {
                 return Err(IdeError::cancelled());
             }
-            let server = self
-                .servers_for(&java, path)
-                .into_iter()
-                .find(|s| s.name == SERVER)
-                .ok_or_else(|| IdeError::unavailable("no Java language server (jdtls) is configured"))?;
+            let Some(server) = pick() else { return Ok(None) };
             self.ensure_started(&server);
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if let Some(run) = cancellable_wait(cancel, server.wait_ready(remaining)).await? {
-                return Ok((server, run));
+                return Ok(Some((server, run)));
             }
             let status = server.status();
             if !matches!(
@@ -851,7 +954,7 @@ impl LspManager {
             {
                 // A restart publishes Down while reaping its old JVM. Its successor may
                 // also have a new identity after changing the shared workspace.
-                if let Some(current) = self.servers_for(&java, path).into_iter().find(|s| s.name == SERVER)
+                if let Some(current) = pick()
                     && current.root.is_dir()
                     && (current.id != server.id || current.is_starting() || current.running().is_some())
                 {
@@ -882,6 +985,19 @@ impl LspManager {
         let started = Instant::now();
         let (server, run) = self.jdtls(path, cancel).await?;
         let ready_ms = started.elapsed().as_millis();
+        Self::jdtls_instance_request(&server, &run, method, params, timeout, cancel, ready_ms).await
+    }
+
+    async fn jdtls_instance_request(
+        server: &Server,
+        run: &Running,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        ready_ms: u128,
+    ) -> IdeResult<Value> {
+        let started = Instant::now();
         let phase = params.get("command").and_then(Value::as_str).unwrap_or(method).to_owned();
         let fut = run.peer.request::<Value, Value>(method, params, Some(cancel.clone()));
         let result = match tokio::time::timeout(timeout, fut).await {
@@ -897,7 +1013,7 @@ impl LspManager {
         tracing::info!(
             phase,
             ready_ms,
-            request_ms = started.elapsed().as_millis() - ready_ms,
+            request_ms = started.elapsed().as_millis(),
             success = result.is_ok(),
             "Java launch request"
         );
@@ -925,6 +1041,138 @@ impl LspManager {
             cancel,
         )
         .await
+    }
+
+    /// The running jdtls instances of modules below a project root that has no build file and no
+    /// jdtls of its own running: there the root's route would start another jdtls, which imports
+    /// the modules again. Empty elsewhere, where the root's route is the one to take.
+    fn running_module_jdtls(&self) -> Vec<Arc<Server>> {
+        let jdtls: Vec<Arc<Server>> = self.servers.lock().iter().filter(|s| s.name == SERVER).cloned().collect();
+        let root_live = jdtls.iter().any(|s| s.root == self.project_root && (s.running().is_some() || s.is_starting()));
+        let root_marked = jdtls.iter().any(|s| {
+            crate::launch::marked_root(&self.project_root, &self.project_root, &s.config.root_markers).is_some()
+        });
+        if root_live || root_marked {
+            return Vec::new();
+        }
+        jdtls.into_iter().filter(|s| s.root.starts_with(&self.project_root) && s.running().is_some()).collect()
+    }
+
+    /// A command about `jdt:` class `uri`, sent to the jdtls that served the class (started again
+    /// when it is down and the root's jdtls isn't running or starting) so the text and the commands
+    /// about it come from one instance: another one's attachment may differ. The root's jdtls when
+    /// no such instance exists, or when that one is not ready in time.
+    pub(crate) async fn jdt_class_command(
+        &self,
+        uri: &str,
+        provider: Option<Arc<Server>>,
+        command: &str,
+        arguments: Vec<Value>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<Value> {
+        let target = self.jdt_class_target(uri, provider, cancel).await?;
+        let params = json!({ "command": command, "arguments": arguments });
+        Self::jdtls_instance_request(
+            &target.server,
+            &target.run,
+            "workspace/executeCommand",
+            params,
+            COMMAND_TIMEOUT,
+            cancel,
+            0,
+        )
+        .await
+    }
+
+    /// Picks a single instance and generation for a class operation with several requests.
+    pub(crate) async fn jdt_class_target(
+        &self,
+        uri: &str,
+        provider: Option<Arc<Server>>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<Target> {
+        let ready_by = ready_by();
+        let root = || self.jdtls_server(&self.project_root);
+        let tried = parking_lot::Mutex::new(None);
+        let pick = || {
+            // Down while the root's jdtls runs or starts: that one answers, as on `main`, rather
+            // than this one being started again too.
+            let server = provider.clone().or_else(|| self.jdt_text_server(uri)).filter(|s| {
+                s.name == SERVER
+                    && !s.cannot_start()
+                    && self.servers.lock().iter().any(|registered| registered.id == s.id)
+                    && (s.running().is_some()
+                        || root().is_none_or(|r| r.id == s.id || (r.running().is_none() && !r.is_starting())))
+            });
+            tried.lock().clone_from(&server);
+            server
+        };
+        let ready = match self.ready_jdtls(pick, ready_by, cancel).await {
+            // Removed while it was awaited (e.g. a shared JDT LS workspace switch), it cannot
+            // start, or not ready in time: the root's route, within what is left of that time.
+            // Not when that route is this very instance, which would only be awaited again.
+            Err(_)
+                if !cancel.is_cancelled()
+                    && tried.lock().as_ref().is_none_or(|s| root().is_none_or(|r| r.id != s.id)) =>
+            {
+                None
+            }
+            ready => ready?,
+        };
+        let (server, run) = match ready {
+            Some(ready) => ready,
+            None => self
+                .ready_jdtls(root, ready_by, cancel)
+                .await?
+                .ok_or_else(|| IdeError::unavailable("no Java language server (jdtls) is configured"))?,
+        };
+        Ok(Target::new(server, run))
+    }
+
+    fn jdtls_server(&self, path: &Path) -> Option<Arc<Server>> {
+        self.servers_for(&LanguageId::new("java"), path).into_iter().find(|s| s.name == SERVER)
+    }
+
+    /// Whether no jdtls serves `path` and none comes back by itself: not configured, not
+    /// installed, stopped on request or given up on.
+    pub fn jdtls_stopped(&self, path: &Path) -> bool {
+        self.jdtls_server(path).is_none_or(|s| s.is_stopped())
+    }
+
+    /// Whether [`Self::wait_jdtls_imported`] would return at once.
+    pub fn jdtls_imported(&self, path: &Path) -> bool {
+        self.jdtls_server(path).is_some_and(|s| {
+            s.running().is_some_and(|run| !crate::java_project::reports_import(&s) || s.java_ready(run.generation))
+        })
+    }
+
+    /// Waits until the jdtls serving `path`, started if needed, imported the project: it holds
+    /// commands until then, so their timeout would count the import. Past `deadline` this
+    /// returns as well, for a server that never reports its import.
+    pub async fn wait_jdtls_imported(
+        &self,
+        path: &Path,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> IdeResult<()> {
+        loop {
+            let (server, run) = self.jdtls(path, cancel).await?;
+            if !crate::java_project::reports_import(&server) {
+                return Ok(());
+            }
+            let imported = tokio::time::timeout_at(deadline, server.wait_java_ready(run.generation));
+            match cancellable_wait(cancel, imported).await? {
+                Ok(true) => return Ok(()),
+                Ok(false) if server.is_stopped() => {
+                    return Err(IdeError::unavailable("jdtls stopped before it imported the project"));
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    tracing::warn!("jdtls: no ServiceReady yet; sending commands anyway");
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Like [`jdtls_command`](Self::jdtls_command), retried while the project is still importing.
@@ -962,14 +1210,14 @@ impl LspManager {
         }))
     }
 
-    fn running_java_projects<'a>(&self, files: &'a [PathBuf]) -> Vec<(Running, Vec<&'a Path>)> {
+    fn running_java_projects<'a>(&self, files: &'a [PathBuf]) -> Vec<(Target, Vec<&'a Path>)> {
         let java = LanguageId::new("java");
         let mut targets = HashMap::new();
         for file in files {
             if let Some(server) = self.servers_for(&java, file).into_iter().find(|s| s.name == SERVER)
                 && let Some(run) = server.running()
             {
-                let (_, paths) = targets.entry(server.id).or_insert_with(|| (run, Vec::new()));
+                let (_, paths) = targets.entry(server.id).or_insert_with(|| (Target::new(server, run), Vec::new()));
                 paths.push(file.as_path());
             }
         }
@@ -985,7 +1233,8 @@ impl LspManager {
     ) -> IdeResult<()> {
         const UPDATE: &str = "openidea.java.updateProjectConfigurations";
         let mut result = Ok(());
-        for (run, paths) in self.running_java_projects(files) {
+        for (target, paths) in self.running_java_projects(files) {
+            let run = &target.run;
             let uris: Vec<_> = paths.iter().map(|path| crate::path_to_uri_string(path)).collect();
             let supports_wait = run.caps.read().commands().iter().any(|command| command == UPDATE);
             let updated = match wait.filter(|_| supports_wait) {
@@ -1013,11 +1262,33 @@ impl LspManager {
 
     /// Asks jdtls to re-read library archives replaced in place.
     pub async fn java_refresh_archives(&self, files: &[PathBuf], archives: &HashSet<PathBuf>) -> IdeResult<()> {
+        let mut targets: Vec<_> = self.running_java_projects(files).into_iter().map(|(target, _)| target).collect();
+        for doc in self.docs.lock().values() {
+            if !crate::virtual_doc::archive(doc.uri.as_str()).is_some_and(|archive| archives.contains(&archive)) {
+                continue;
+            }
+            if let Some(server) = doc.jdt_provider()
+                && !targets.iter().any(|target| target.server.id == server.id)
+                && let Some(run) = server.running()
+            {
+                targets.push(Target::new(server, run));
+            }
+        }
         let mut archives: Vec<_> = archives.iter().map(|a| Value::String(a.to_string_lossy().into_owned())).collect();
         archives.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         let mut result = Ok(());
-        for (_, paths) in self.running_java_projects(files) {
-            let refreshed = self.jdtls_command(paths[0], "openidea.java.refreshArchives", archives.clone()).await;
+        let cancel = CancellationToken::new();
+        for target in targets {
+            let refreshed = Self::jdtls_instance_request(
+                &target.server,
+                &target.run,
+                "workspace/executeCommand",
+                json!({ "command": "openidea.java.refreshArchives", "arguments": archives }),
+                COMMAND_TIMEOUT,
+                &cancel,
+                0,
+            )
+            .await;
             result = result.and(refreshed.map(|_| ()));
         }
         result
@@ -1028,9 +1299,14 @@ impl LspManager {
     /// Keep this guard until Maven outputs have been copied out of JDT's reach.
     pub async fn java_external_build(&self, path: &Path, cancel: &CancellationToken) -> IdeResult<JavaExternalBuild> {
         let (server, run) = self.jdtls(path, cancel).await?;
+        let coordinator = self.java_build_coordinator.read().clone();
+        let permit = coordinator.acquire(&server, run.generation, cancel).await?;
         let lock = cancellable_wait(cancel, server.java_build_lock.clone().lock_owned()).await?;
+        if !server.is_live(run.generation) {
+            return Err(IdeError::unavailable("Java workspace stopped before building"));
+        }
         server.java_autobuild_suspended.store(true, std::sync::atomic::Ordering::SeqCst);
-        let guard = JavaExternalBuild { server, run, _lock: lock };
+        let guard = JavaExternalBuild { server, run, _lock: lock, _permit: permit };
         let settings = crate::handler::all_settings(&guard.server.effective_config());
         guard
             .run
@@ -1044,19 +1320,28 @@ impl LspManager {
     /// class files are up to date before a launch.
     /// `full` asks jdtls for a clean build (`java/buildWorkspace(true)`, IDEA's Rebuild).
     pub async fn java_build(&self, path: &Path, full: bool, cancel: &CancellationToken) -> IdeResult<JavaBuildStatus> {
-        let (server, _) = self.jdtls(path, cancel).await?;
-        let _lock = cancellable_wait(cancel, server.java_build_lock.lock()).await?;
-        let mut v = self.jdtls_request(path, "java/buildWorkspace", json!(full), BUILD_TIMEOUT, cancel).await?;
-        // The first build can finish the Maven import before ServiceReady is handled.
         let (server, run) = self.jdtls(path, cancel).await?;
+        let coordinator = self.java_build_coordinator.read().clone();
+        let mut permit = coordinator.acquire(&server, run.generation, cancel).await?;
+        let _lock = cancellable_wait(cancel, server.java_build_lock.lock()).await?;
+        permit.started(&run);
+        let request = || {
+            Self::jdtls_instance_request(&server, &run, "java/buildWorkspace", json!(full), BUILD_TIMEOUT, cancel, 0)
+        };
+        let mut v = request().await?;
+        // The first build can finish the Maven import before ServiceReady is handled.
         let changed = cancellable_wait(cancel, self.java_configure_compiler(&server, &run)).await??;
         // ServiceReady can update the options concurrently with that first build.
         let recheck = v.as_i64() == Some(2)
             && compiler_defaults(&server.effective_config()).as_object().is_some_and(|o| !o.is_empty());
         if changed || recheck {
-            v = self.jdtls_request(path, "java/buildWorkspace", json!(full), BUILD_TIMEOUT, cancel).await?;
+            v = request().await?;
         }
-        Ok(JavaBuildStatus::from_code(v.as_i64().unwrap_or(0)))
+        let status = JavaBuildStatus::from_code(v.as_i64().unwrap_or(0));
+        if status != JavaBuildStatus::Cancelled {
+            permit.finished();
+        }
+        Ok(status)
     }
 
     /// Runtime (`test == false`) or test classpath of the project containing `path`.
@@ -1203,6 +1488,8 @@ impl LspManager {
             project_root: cp.project_root,
             class_paths: cp.class_paths,
             module_paths: cp.module_paths,
+            output_dirs: Vec::new(),
+            written_classes: Vec::new(),
             path_list_separator: if cfg!(windows) { ";" } else { ":" }.into(),
             java_home: java_home.map(Into::into),
             java_exec: None,
@@ -1233,17 +1520,41 @@ impl LspManager {
     /// `any_archive`, the one class of that name the model has when it knows `jar` by another path.
     pub(crate) async fn archive_class(&self, jar: PathBuf, entry: String, any_archive: bool) -> IdeResult<String> {
         let cancel = CancellationToken::new();
-        self.jdtls(&self.project_root, &cancel).await?;
         let entry =
             entry.strip_prefix("META-INF/versions/").and_then(|s| s.split_once('/').map(|(_, s)| s)).unwrap_or(&entry);
-        let class = entry.strip_suffix(".class").ok_or_else(|| IdeError::not_found("expected a class file"))?;
+        let class = entry.strip_suffix(".class");
+        // A module's jdtls already knows its dependencies: ask the running ones for this very jar
+        // first. Another jar's class of that name may be the wrong version: only the root decides.
+        let modules = self.running_module_jdtls();
+        if !modules.is_empty()
+            && let Some(class) = class
+            && let Ok(uri) = self.pick_archive_class(Some(modules), &jar, class, false, cancel.clone()).await
+        {
+            return Ok(uri);
+        }
+        self.jdtls(&self.project_root, &cancel).await?;
+        let class = class.ok_or_else(|| IdeError::not_found("expected a class file"))?;
+        self.pick_archive_class(None, &jar, class, any_archive, cancel).await
+    }
+
+    /// Asks `servers`, or every server.
+    async fn pick_archive_class(
+        &self,
+        servers: Option<Vec<Arc<Server>>>,
+        jar: &Path,
+        class: &str,
+        any_archive: bool,
+        cancel: CancellationToken,
+    ) -> IdeResult<String> {
         let outer = class.split('$').next().unwrap_or(class);
         let (package, name) = outer.rsplit_once('/').unwrap_or(("", outer));
         let query = outer.replace('/', ".");
-        let symbols = self.workspace_symbols(&query, cancel).await?;
+        let servers = servers.unwrap_or_else(|| self.servers.lock().clone());
+        let symbols = self.workspace_symbols_of(servers, &query, cancel).await?;
         let package = package.replace('/', ".");
         let name = name.to_owned();
         let outer = outer.to_owned();
+        let jar = jar.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let uris = symbols.into_iter().filter_map(|s| s.location.uri);
             crate::virtual_doc::pick_class(uris, &jar, &package, &name, any_archive)
@@ -1262,7 +1573,7 @@ impl LspManager {
             return self.archive_class(jar, entry, false).await;
         }
         let cancel = CancellationToken::new();
-        self.jdtls(&self.project_root, &cancel).await?;
+        self.jdtls(self.jdtls_class_route(path, false), &cancel).await?;
         // classFileContents accepts file URIs for classes outside the Java model.
         Ok(crate::uri::path_to_uri_string(path))
     }
@@ -1431,7 +1742,7 @@ mod tests {
     fn java_config() -> ide_language::LanguageServerConfig {
         let language: ide_language::LanguageConfig =
             toml::from_str(include_str!("../../../languages/java.toml")).unwrap();
-        language.language_servers.into_iter().next().unwrap()
+        language.language_servers.into_iter().find(|s| s.name == "jdtls").unwrap()
     }
 
     #[test]
@@ -1915,6 +2226,9 @@ mod tests {
     fn error_classification() {
         let e = IdeError::invalid("Given URI does not belong to any Java project.");
         assert!(not_imported(&e));
+        assert!(not_imported(&IdeError::invalid(
+            "Launch configuration 1793342372874 references non-existing project knowledge."
+        )));
         assert!(missing_bundle(&IdeError::invalid("No delegateCommandHandler for vscode.java.startDebugSession")));
         assert!(!missing_bundle(&e));
     }
@@ -1943,6 +2257,7 @@ mod tests {
                 kind: "web".into(),
                 module: ".".into(),
                 descriptor: "src/main/webapp/WEB-INF/web.xml".into(),
+                descriptor_version: String::new(),
                 web_root: "src/main/webapp".into(),
             }],
             ..Default::default()

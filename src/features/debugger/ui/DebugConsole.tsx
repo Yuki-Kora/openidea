@@ -9,8 +9,8 @@ import {
   type MouseEvent,
 } from "react";
 import clsx from "clsx";
-import { useVirtualizer } from "@tanstack/react-virtual";
 import { copySelectionOnKeyDown, copyText } from "@/ui/selectableText";
+import { useConsoleVirtualizer } from "@/ui/useConsoleVirtualizer";
 import { EmptyState, IconButton, showContextMenu, T, type MenuItem } from "@/ui";
 import { formatBinding, hasPrimaryModifier, hostBinding, registerKeyClaim } from "@/platform/keymap";
 import { tx } from "@/platform/i18n";
@@ -18,8 +18,17 @@ import { setConsoleSoftWrap, useWorkflowSettings } from "@/platform/workflowSett
 import { useConsoleFont } from "@/platform/consoleFont";
 import { spanStyle } from "@/ui/ansi";
 import { logLineColor } from "@/ui/logColors";
-import { compileConsoleRules, matchConsoleRules, styleSpans, type ConsoleRuleMatch } from "@/ui/consoleRules";
-import { useConsoleRules } from "@/workbench/contributions";
+import { executeAction } from "@/platform/actions";
+import {
+  compileConsoleLinks,
+  compileConsoleRules,
+  matchConsoleLinks,
+  matchConsoleRules,
+  styleSpans,
+  type ConsoleRuleMatch,
+  type PluginConsoleLinkMatch,
+} from "@/ui/consoleRules";
+import { useConsoleLinks, useConsoleRules } from "@/workbench/contributions";
 import { ConsoleFindBar } from "@/ui/ConsoleFindBar";
 import { DEFAULT_FIND_OPTIONS, findInCutLines, marksByRow, type FindOptions, type FindResult } from "@/ui/consoleFind";
 import {
@@ -36,10 +45,10 @@ import {
 } from "../state";
 import { pushHistory, readHistory, setConsoleHistoryBrowser } from "./expressionHistory";
 import { useExpressionCompletion } from "./ExpressionCompletion";
-import { findOutputLinks, type OutputLink } from "@/features/run/links";
+import { findOutputLinks } from "@/features/run/links";
 import { debugConsoleUrl, openTarget, openUrl, runDirectory } from "@/features/run/navigate";
 import { containerTarget } from "@/features/run/remote";
-import { segmentLine, type SegmentMark } from "@/features/run/segments";
+import { mergeSegmentLinks, segmentLine, type SegmentLink, type SegmentMark } from "@/features/run/segments";
 import styles from "./DebugToolWindow.module.css";
 import { WidestColumns } from "@/platform/consoleColumns";
 
@@ -55,6 +64,7 @@ const DebugLine = memo(
     line,
     marks,
     rules,
+    pluginLinks,
     cwd,
     module,
     container,
@@ -62,6 +72,7 @@ const DebugLine = memo(
     line: ConsoleLine;
     marks?: readonly SegmentMark[];
     rules?: ConsoleRuleMatch;
+    pluginLinks: readonly PluginConsoleLinkMatch[];
     length: number;
     cwd: string;
     /** The run's owning module, which picks between same-named files of a multi-module build. */
@@ -70,30 +81,39 @@ const DebugLine = memo(
     container?: string | null;
   }) {
     const spans = rules ? styleSpans(line.spans, rules) : line.spans;
-    const segments = segmentLine(spans, line.category === "system" ? [] : findOutputLinks(line.text), marks);
-    const activate = (e: MouseEvent, link: OutputLink) => {
+    const links = line.category === "system" ? [] : mergeSegmentLinks(findOutputLinks(line.text), pluginLinks);
+    const segments = segmentLine(spans, links, marks);
+    const activate = (e: MouseEvent, link: SegmentLink) => {
       e.preventDefault();
-      if (window.getSelection()?.toString()) return;
-      if (link.kind !== "url") void openTarget(link.target, cwd, true, module, container);
+      if (e.currentTarget.ownerDocument.getSelection()?.toString()) return;
+      if (link.kind === "plugin") {
+        const text = line.text.slice(link.start, link.end);
+        void executeAction(
+          `plugin.${link.pluginId}.${link.command}`,
+          JSON.stringify({ text, line: line.text, argument: link.argument ?? null }),
+        );
+      } else if (link.kind !== "url") void openTarget(link.target, cwd, true, module, container);
       else if (!debugConsoleUrl(e, link.url)) void openUrl(link.url);
     };
     if (segments.length === 0) return <>{"\u200B"}</>;
     return (
       <>
         {segments.map((seg, i) => {
+          const base = seg.link?.kind === "plugin" && seg.link.style ? { ...seg.style, ...seg.link.style } : seg.style;
           const style = seg.mark
             ? {
-                ...spanStyle(seg.style),
+                ...spanStyle(base),
                 backgroundColor: seg.current ? CURRENT_MARK_COLOR : MARK_COLOR,
                 color: "var(--fg-search-match)",
               }
-            : spanStyle(seg.style);
+            : spanStyle(base);
           const marked = seg.mark ? { "data-find-match": "", "data-find-current": seg.current ? "" : undefined } : {};
           return seg.link ? (
             <a
               // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
               key={i}
               href={seg.link.kind === "url" ? seg.link.url : undefined}
+              title={seg.link.kind === "plugin" ? (seg.link.tooltip ?? undefined) : undefined}
               className={styles.link}
               style={style}
               onClick={(e) => activate(e, seg.link!)}
@@ -125,7 +145,8 @@ const DebugLine = memo(
     a.module === b.module &&
     a.container === b.container &&
     a.marks === b.marks &&
-    a.rules === b.rules,
+    a.rules === b.rules &&
+    a.pluginLinks === b.pluginLinks,
 );
 
 export function DebugServiceConsole({ sessionId }: { sessionId: number }) {
@@ -160,6 +181,7 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   const softWrap = useWorkflowSettings((s) => s.console.softWrap);
   const logColors = useWorkflowSettings((s) => s.console.logColors);
   const consoleRules = compileConsoleRules(useConsoleRules((s) => s.providers));
+  const consoleLinks = compileConsoleLinks(useConsoleLinks((s) => s.providers));
   const [widest] = useState(() => new WidestColumns());
   const columns = useMemo(() => widest.measure(lines ?? []), [widest, lines]);
   const programmatic = useRef(false);
@@ -183,7 +205,8 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   const revealing = useRef(false);
   const lastScrollTop = useRef(0);
 
-  const virtualizer = useVirtualizer({
+  const virtualizer = useConsoleVirtualizer({
+    following: () => follow,
     count: lines?.length ?? 0,
     getScrollElement: () => scroller.current,
     estimateSize: () => rowHeight,
@@ -378,11 +401,11 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
 
   /** Rows are virtualized, so "everything" is a selection of the container, not of the mounted rows. */
   const selectAll = () => {
-    if (inner.current) window.getSelection()?.selectAllChildren(inner.current);
+    if (inner.current) inner.current.ownerDocument.getSelection()?.selectAllChildren(inner.current);
   };
   const allSelected = () => {
     const el = inner.current;
-    const s = window.getSelection();
+    const s = el?.ownerDocument.getSelection();
     return (
       !!el &&
       !!s &&
@@ -397,14 +420,14 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   /** The selected text; after Select All the whole buffer, including rows that are not mounted. */
   const selectedOutput = () => {
     if (allSelected()) return bufferText();
-    const s = window.getSelection();
     const el = scroller.current;
+    const s = el?.ownerDocument.getSelection();
     if (!s || !el || !s.anchorNode || !el.contains(s.anchorNode)) return "";
     return s.toString();
   };
   const selectedText = () => {
     const el = scroller.current;
-    const selection = window.getSelection();
+    const selection = el?.ownerDocument.getSelection();
     if (!el || !selection || !selection.anchorNode || !el.contains(selection.anchorNode)) return "";
     const text = selection.toString();
     return text && !text.includes("\n") ? text.trim() : "";
@@ -437,10 +460,10 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
         icon: "copy",
         shortcut: formatBinding(hostBinding("Meta+C")),
         disabled: !selection,
-        run: () => void copyText(selection),
+        run: () => void copyText(selection, scroller.current?.ownerDocument),
       },
       { label: "Select All", shortcut: formatBinding(hostBinding("Meta+A")), run: selectAll },
-      { label: "Copy All", run: () => void copyText(bufferText()) },
+      { label: "Copy All", run: () => void copyText(bufferText(), scroller.current?.ownerDocument) },
       { label: "Find…", icon: "search", shortcut: formatBinding(hostBinding("Meta+F")), run: openFind },
       { kind: "separator" },
       { label: "Clear All", icon: "trash", run: () => clearConsole(session.id) },
@@ -520,6 +543,7 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
               if (!l) return null;
               // As in the Run console: a whole-line rule replaces the level colour.
               const ruled = matchConsoleRules(l.text, l.category, consoleRules);
+              const pluginLinks = matchConsoleLinks(l.text, l.category, consoleLinks);
               const color = ruled?.line ? ruled.line.fg : logLineColor(l.text, l.category, logColors);
               return (
                 <span
@@ -533,6 +557,7 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
                     line={l}
                     marks={marksByLine.get(item.index)}
                     rules={ruled}
+                    pluginLinks={pluginLinks}
                     length={l.text.length}
                     cwd={cwd}
                     module={module}

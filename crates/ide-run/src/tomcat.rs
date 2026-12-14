@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     net::TcpListener,
     path::{Path, PathBuf},
 };
@@ -38,6 +38,27 @@ pub struct TomcatHome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     pub shutdown_port: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TomcatLogChunk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub file: Option<String>,
+    pub text: String,
+    pub next_offset: u64,
+    pub reset: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TomcatDeploymentInfo {
+    pub index: u32,
+    pub name: String,
+    pub deployment: String,
+    pub context_path: String,
+    pub descriptor_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -713,6 +734,68 @@ pub fn patch_server_xml_with_ports(xml: &str, ports: TomcatPorts, secret: &str) 
     String::from_utf8(writer.into_inner()).map_err(invalid)
 }
 
+enum InlineContexts<'a> {
+    StripAll,
+    StripConflicting(&'a std::collections::HashSet<String>),
+}
+
+/// Match the normalization performed by Tomcat's StandardContext.setPath.
+fn inline_context_path(path: &str) -> String {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() || path.starts_with('/') { path.into() } else { format!("/{path}") }
+}
+
+/// The URL path Tomcat gives the descriptor `<name>.xml`, where `ROOT` is the root context.
+fn descriptor_context_path(name: &str) -> String {
+    if name == "ROOT" { String::new() } else { format!("/{}", name.replace('#', "/")) }
+}
+
+fn strip_inline_contexts(xml: &str, contexts: InlineContexts<'_>) -> IdeResult<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Vec::new());
+    let mut host_elements = Vec::new();
+    loop {
+        let event = reader.read_event().map_err(invalid)?;
+        if let Event::Start(tag) | Event::Empty(tag) = &event
+            && host_elements.last() == Some(&true)
+            && tag.name().as_ref() == "Context"
+        {
+            let strip = match contexts {
+                InlineContexts::StripAll => true,
+                InlineContexts::StripConflicting(deployed) => {
+                    let path = tag
+                        .try_get_attribute("path")
+                        .map_err(invalid)?
+                        .map(|attr| {
+                            attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .map(|value| inline_context_path(&value))
+                        })
+                        .transpose()
+                        .map_err(invalid)?
+                        .unwrap_or_default();
+                    deployed.contains(&path)
+                }
+            };
+            if strip {
+                if matches!(event, Event::Start(_)) {
+                    reader.read_to_end(tag.name()).map_err(invalid)?;
+                }
+                continue;
+            }
+        }
+        match &event {
+            Event::Eof => break,
+            Event::Start(tag) => host_elements.push(tag.name().as_ref() == "Host"),
+            Event::End(_) => {
+                host_elements.pop();
+            }
+            _ => {}
+        }
+        writer.write_event(event).map_err(invalid)?;
+    }
+    String::from_utf8(writer.into_inner()).map_err(invalid)
+}
+
 fn copy_tree(from: &Path, to: &Path) -> IdeResult<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -729,6 +812,14 @@ fn copy_tree(from: &Path, to: &Path) -> IdeResult<()> {
 
 /// Synchronize an archive into a private exploded deployment, preserving unchanged class timestamps.
 pub fn explode(war: &Path, destination: &Path, resources_only: bool) -> IdeResult<()> {
+    explode_files(war, destination, resources_only).map(drop)
+}
+
+fn explode_files(
+    war: &Path,
+    destination: &Path,
+    resources_only: bool,
+) -> IdeResult<std::collections::HashSet<PathBuf>> {
     let mut zip = zip::ZipArchive::new(fs::File::open(war)?).map_err(invalid)?;
     fs::create_dir_all(destination)?;
     let mut expected = std::collections::HashSet::new();
@@ -772,7 +863,47 @@ pub fn explode(war: &Path, destination: &Path, resources_only: bool) -> IdeResul
         }
         Ok(())
     }
-    remove_stale(destination, destination, &expected, resources_only)
+    remove_stale(destination, destination, &expected, resources_only)?;
+    Ok(expected)
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SyncManifest {
+    files: std::collections::BTreeSet<String>,
+    dependencies: Option<std::collections::BTreeSet<PathBuf>>,
+    resources_only: bool,
+}
+
+impl SyncManifest {
+    fn save(&self, base: &Path) -> IdeResult<()> {
+        fs::write(base.join("synced-files.json"), serde_json::to_vec(self).map_err(invalid)?)?;
+        Ok(())
+    }
+}
+
+// Only source-backed entries belong to the incremental copier. Generated files and
+// overlays in the WAR must survive deletions from the module's source trees.
+fn record_deployment(
+    base: &Path,
+    module: &Path,
+    entries: std::collections::HashSet<PathBuf>,
+    resources_only: bool,
+) -> IdeResult<()> {
+    let mut sources = web_sources(module);
+    for path in ["target/classes", "src/main/resources", "build/classes/java/main", "build/resources/main"] {
+        sources.push((module.join(path), PathBuf::from("WEB-INF/classes")));
+    }
+    sources.retain(|(source, _)| source.is_dir());
+    let files = entries
+        .into_iter()
+        .filter(|entry| {
+            sources
+                .iter()
+                .any(|(source, prefix)| entry.strip_prefix(prefix).is_ok_and(|rel| source.join(rel).is_file()))
+        })
+        .map(|entry| entry.to_string_lossy().replace('\\', "/"))
+        .collect();
+    SyncManifest { files, dependencies: None, resources_only }.save(base)
 }
 
 /// Updates the exploded artifact deployment from the module's own class output directories and
@@ -781,7 +912,13 @@ pub fn explode(war: &Path, destination: &Path, resources_only: bool) -> IdeResul
 /// `Ok(false)`: not possible this way (not deployed from the artifact yet, the module's output
 /// isn't on the classpath, or a module it depends on was compiled since the last update, whose
 /// archive in `WEB-INF/lib` would be stale) — rebuild the WAR instead.
-pub fn sync_outputs(base: &Path, module: &Path, class_paths: &[PathBuf], resources_only: bool) -> IdeResult<bool> {
+pub fn sync_outputs(
+    base: &Path,
+    module: &Path,
+    class_paths: &[PathBuf],
+    cached_output: Option<&Path>,
+    resources_only: bool,
+) -> IdeResult<bool> {
     let dest = base.join("deployment");
     let manifest = base.join("synced-files.json");
     let since = [base.join("artifact-path.txt"), manifest.clone()]
@@ -792,30 +929,68 @@ pub fn sync_outputs(base: &Path, module: &Path, class_paths: &[PathBuf], resourc
     if !dest.join("WEB-INF").is_dir() {
         return Ok(false);
     }
-    let (own, others): (Vec<&PathBuf>, Vec<&PathBuf>) =
-        class_paths.iter().filter(|p| p.is_dir()).partition(|p| p.starts_with(module));
-    if own.is_empty() || others.iter().any(|d| modified_since(d, since)) {
+    // The IDE builds outside the source tree. Only the WAR module's own output belongs in WEB-INF/classes.
+    let (own, others): (Vec<_>, Vec<_>) = class_paths
+        .iter()
+        .filter(|p| p.is_dir())
+        .partition(|p| cached_output.map_or_else(|| p.starts_with(module), |out| p.as_path() == out));
+    if own.is_empty() {
+        tracing::debug!("Tomcat update needs a WAR rebuild: no module output on the classpath");
         return Ok(false);
     }
-    let previous: Vec<String> =
-        fs::read(&manifest).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if others.iter().any(|d| modified_since(d, since)) {
+        tracing::debug!("Tomcat update needs a WAR rebuild: a dependency changed");
+        return Ok(false);
+    }
+    let previous = match fs::read(&manifest) {
+        Ok(bytes) => match serde_json::from_slice::<SyncManifest>(&bytes) {
+            Ok(state) => state,
+            Err(_) => return Ok(false),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SyncManifest::default(),
+        Err(e) => return Err(e.into()),
+    };
+    // A resource-only extraction leaves WEB-INF/lib untouched. The next class update
+    // must install the full archive, even if a subsequent build writes no new class.
+    if previous.resources_only && !resources_only {
+        return Ok(false);
+    }
+    let (sources, filtered) = web_layout(module);
+    if filtered {
+        return Ok(false);
+    }
+    let dependencies: std::collections::BTreeSet<_> =
+        class_paths.iter().filter(|p| !own.contains(p)).cloned().collect();
+    // The archive owns WEB-INF/lib. Detect additions and removals, including jars with
+    // old timestamps, and build file edits before the first incremental update.
+    let newer = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|time| time > since);
+    if previous.dependencies.as_ref().is_some_and(|old| old != &dependencies)
+        || dependencies.iter().any(|p| p.is_file() && newer(p))
+        || ["pom.xml", "build.gradle", "build.gradle.kts"].iter().any(|name| newer(&module.join(name)))
+    {
+        return Ok(false);
+    }
     let mut current = std::collections::BTreeSet::new();
     let classes = dest.join("WEB-INF/classes");
     for dir in own {
         sync_tree(dir, dir, &classes, Path::new("WEB-INF/classes"), resources_only, &mut current)?;
     }
-    for (dir, target) in web_sources(module) {
+    for (dir, target) in sources {
         if dir.is_dir() {
             sync_tree(&dir, &dir, &dest.join(&target), &target, resources_only, &mut current)?;
         }
     }
-    for rel in previous.iter().filter(|p| !current.contains(*p)) {
+    if resources_only {
+        current.extend(previous.files.iter().filter(|p| p.ends_with(".class")).cloned());
+    }
+    for rel in previous.files.difference(&current) {
         let path = dest.join(rel);
         if path.is_file() {
             fs::remove_file(path)?;
         }
     }
-    fs::write(manifest, serde_json::to_vec(&current).map_err(invalid)?)?;
+    SyncManifest { files: current, dependencies: Some(dependencies), resources_only: previous.resources_only }
+        .save(base)?;
     Ok(true)
 }
 
@@ -823,6 +998,10 @@ pub fn sync_outputs(base: &Path, module: &Path, class_paths: &[PathBuf], resourc
 /// folder (`src/main/webapp`, maven-war-plugin's `warSourceDirectory`, Gradle's
 /// `webAppDirName` / `webAppDirectory`), then maven-war-plugin's `webResources`.
 pub fn web_sources(module: &Path) -> Vec<(PathBuf, PathBuf)> {
+    web_layout(module).0
+}
+
+fn web_layout(module: &Path) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let rel = |dir: &str| {
         let dir = ["${project.basedir}/", "${basedir}/"].iter().find_map(|p| dir.strip_prefix(p)).unwrap_or(dir);
         module.join(dir.trim())
@@ -831,16 +1010,18 @@ pub fn web_sources(module: &Path) -> Vec<(PathBuf, PathBuf)> {
         && let Some(war) = war_plugin(&pom)
     {
         let mut out = vec![(rel(tag(war, "warSourceDirectory").unwrap_or("src/main/webapp")), PathBuf::new())];
+        let mut filtered = false;
         let mut rest = tag_block(war, "webResources").unwrap_or_default();
         while let Some(start) = rest.find("<resource>") {
             let end = rest[start..].find("</resource>").map_or(rest.len(), |e| start + e);
             let resource = &rest[start..end];
+            filtered |= tag(resource, "filtering").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
             if let Some(dir) = tag(resource, "directory") {
                 out.push((rel(dir), PathBuf::from(tag(resource, "targetPath").unwrap_or_default())));
             }
             rest = &rest[end..];
         }
-        return out;
+        return (out, filtered);
     }
     let gradle = ["build.gradle", "build.gradle.kts"].iter().find_map(|f| fs::read_to_string(module.join(f)).ok());
     let web_app_dir = gradle.as_deref().and_then(|text| {
@@ -849,7 +1030,7 @@ pub fn web_sources(module: &Path) -> Vec<(PathBuf, PathBuf)> {
             .find(|l| l.contains("webAppDirName") || l.contains("webAppDirectory"))
             .and_then(|l| l.split(['"', '\'']).nth(1).map(str::to_owned))
     });
-    vec![(rel(web_app_dir.as_deref().unwrap_or("src/main/webapp")), PathBuf::new())]
+    (vec![(rel(web_app_dir.as_deref().unwrap_or("src/main/webapp")), PathBuf::new())], false)
 }
 
 /// The `<plugin>` element of maven-war-plugin in `pom`, if it is configured there.
@@ -1028,7 +1209,9 @@ pub fn artifact_is_current(root: &Path, base: &Path, config: &RunConfig, modules
     let recorded = fs::read_to_string(base.join("artifact-path.txt")).ok().map(|s| PathBuf::from(s.trim()));
     let war = match recorded.filter(|_| id_matches) {
         Some(war) if (war.is_file() && is_war(&war)) || war.is_dir() => war,
-        _ => match find_built_war(root, Some(&module)) {
+        // Deployment uses the matching record. Rebuild it instead of checking an unrelated WAR.
+        Some(_) => return false,
+        None => match find_built_war(root, Some(&module)) {
             Some(war) => war,
             None => return false,
         },
@@ -1087,7 +1270,8 @@ pub fn deployment(root: &Path, base: &Path, config: &RunConfig, resources_only: 
                 })?,
             };
             let dest = base.join("deployment");
-            explode(&war, &dest, resources_only)?;
+            let entries = explode_files(&war, &dest, resources_only)?;
+            record_deployment(base, &module, entries, resources_only)?;
             Ok(dest)
         }
         kind @ ("war" | "directory") => {
@@ -1245,7 +1429,6 @@ pub fn prepare(root: &Path, cache: &Path, config: &mut RunConfig) -> IdeResult<(
         copy_tree(&source.join("webapps"), &base.join("webapps"))?;
     }
     let contexts = base.join("conf/Catalina/localhost");
-    fs::write(base.join("conf/server.xml"), server)?;
     let debug = config.extras.params.get("tomcatDebug").is_some_and(|v| v == "true");
     let mut deployed = std::collections::HashSet::new();
     for d in &deployments {
@@ -1260,6 +1443,11 @@ pub fn prepare(root: &Path, cache: &Path, config: &mut RunConfig) -> IdeResult<(
         let context_xml_content = deployed_context_xml_with_descriptor(&doc, custom_descriptor.as_deref(), !debug)?;
         fs::write(contexts.join(format!("{context}.xml")), context_xml_content)?;
     }
+    let deployed_paths = deployed.iter().map(|name| descriptor_context_path(name)).collect();
+    let inline_contexts =
+        if deploy_apps { InlineContexts::StripConflicting(&deployed_paths) } else { InlineContexts::StripAll };
+    let server = strip_inline_contexts(&server, inline_contexts)?;
+    fs::write(base.join("conf/server.xml"), server)?;
     if let Some(jre) = config.extras.params.get("jre").filter(|s| !s.trim().is_empty()) {
         let jre = dunce::canonicalize(root.join(jre))?;
         config.env.insert("JAVA_HOME".into(), jre.to_string_lossy().into_owned());
@@ -1348,23 +1536,178 @@ pub fn prepare(root: &Path, cache: &Path, config: &mut RunConfig) -> IdeResult<(
 }
 
 pub fn update(root: &Path, cache: &Path, config: &RunConfig, mode: &str) -> IdeResult<()> {
-    if !matches!(mode, "resources" | "classes" | "redeploy") {
+    if !matches!(mode, "resources" | "classes" | "redeploy" | "reloadSynced") {
         return Err(invalid("Unknown Tomcat update operation"));
     }
     let base = effective_base_dir(root, cache, config)?;
     for d in deployment_configs(config)? {
-        let doc = deployment(root, &state_dir(&base, &d), &d, mode == "resources")?;
+        let state = state_dir(&base, &d);
+        let doc = if mode == "reloadSynced" {
+            // HotSwap declined a structural change. Re-exploding the older WAR would undo the sync.
+            let dest = state.join("deployment");
+            if !state.join("synced-files.json").is_file() || !dest.join("WEB-INF").is_dir() {
+                return Err(invalid("No synced Tomcat deployment to reload"));
+            }
+            dest
+        } else {
+            deployment(root, &state, &d, mode == "resources")?
+        };
         let context = context_name(&effective_context(&d, &doc))?;
         let file = base.join("conf/Catalina/localhost").join(format!("{context}.xml"));
         if !file.is_file() {
             return Err(invalid("Start this Tomcat configuration before updating it"));
         }
-        if mode == "redeploy" {
+        if matches!(mode, "redeploy" | "reloadSynced") {
             let content = fs::read(&file)?;
             fs::write(file, content)?;
         }
     }
     Ok(())
+}
+
+const MAX_LOG_READ_BYTES: u64 = 256 * 1024;
+
+fn matches_log_file(log_kind: &str, file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    match log_kind {
+        "catalina" => {
+            lower == "catalina.log"
+                || lower == "catalina.out"
+                || (lower.starts_with("catalina.") && lower.ends_with(".log"))
+        }
+        "localhost" => lower == "localhost.log" || (lower.starts_with("localhost.") && lower.ends_with(".log")),
+        _ => false,
+    }
+}
+
+pub fn read_log(
+    root: &Path,
+    cache: &Path,
+    config: &RunConfig,
+    log_kind: &str,
+    current_file: Option<&str>,
+    offset: u64,
+) -> IdeResult<TomcatLogChunk> {
+    if !matches!(log_kind, "catalina" | "localhost") {
+        return Err(invalid("Unknown Tomcat log type"));
+    }
+    let logs_dir = effective_base_dir(root, cache, config)?.join("logs");
+    if !logs_dir.is_dir() {
+        return Ok(TomcatLogChunk { file: None, text: String::new(), next_offset: 0, reset: false });
+    }
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&logs_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !matches_log_file(log_kind, name) {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        candidates.push((modified, name.to_owned(), path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let Some((_, _, path)) = candidates.into_iter().next() else {
+        return Ok(TomcatLogChunk { file: None, text: String::new(), next_offset: 0, reset: false });
+    };
+    let file_str = path.to_string_lossy().into_owned();
+    let mut file = fs::File::open(&path)?;
+    let file_len = file.metadata()?.len();
+    let reset = current_file != Some(file_str.as_str()) || offset > file_len;
+    let start = if reset { file_len.saturating_sub(MAX_LOG_READ_BYTES) } else { offset };
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(MAX_LOG_READ_BYTES).read_to_end(&mut buf)?;
+    let next_offset = start + buf.len() as u64;
+    Ok(TomcatLogChunk { file: Some(file_str), text: String::from_utf8_lossy(&buf).into_owned(), next_offset, reset })
+}
+
+fn resolve_deployment_info(root: &Path, base: &Path, d: &RunConfig, index: usize) -> IdeResult<TomcatDeploymentInfo> {
+    let p = &d.extras.params;
+    let deployment_kind = p.get("deployment").map(String::as_str).unwrap_or("artifact").to_owned();
+    let state = state_dir(base, d);
+    let doc_hint = if deployment_kind == "artifact" {
+        fs::read_to_string(state.join("artifact-path.txt"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state.join("deployment"))
+    } else {
+        p.get("deploymentPath")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| root.join(s))
+            .unwrap_or_else(|| state.join("deployment"))
+    };
+    let name = p
+        .get("artifactName")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| doc_hint.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+        .or_else(|| p.get("artifact").map(|s| s.trim()).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+        .unwrap_or_else(|| d.name.clone());
+    let mut context_path = effective_context(d, &doc_hint);
+    if context_path.is_empty() {
+        context_path = "/".into();
+    }
+    let descriptor_name = context_name(&context_path)?;
+    Ok(TomcatDeploymentInfo {
+        index: u32::try_from(index).unwrap_or(u32::MAX),
+        name,
+        deployment: deployment_kind,
+        context_path,
+        descriptor_name,
+    })
+}
+
+/// Describes configured deployments. Runtime state comes from the server process.
+pub fn deployment_info(root: &Path, cache: &Path, config: &RunConfig) -> IdeResult<Vec<TomcatDeploymentInfo>> {
+    let base = effective_base_dir(root, cache, config)?;
+    deployment_configs(config)?.iter().enumerate().map(|(i, d)| resolve_deployment_info(root, &base, d, i)).collect()
+}
+
+pub fn deployment_action(
+    root: &Path,
+    cache: &Path,
+    config: &RunConfig,
+    deployment_index: u32,
+    action: &str,
+) -> IdeResult<TomcatDeploymentInfo> {
+    if !matches!(action, "deploy" | "redeploy" | "undeploy") {
+        return Err(invalid("Unknown Tomcat deployment operation"));
+    }
+    let base = effective_base_dir(root, cache, config)?;
+    let deployments = deployment_configs(config)?;
+    let idx = deployment_index as usize;
+    let d = deployments.get(idx).ok_or_else(|| invalid("Unknown Tomcat deployment index"))?;
+    let contexts = base.join("conf/Catalina/localhost");
+    if action == "undeploy" {
+        let info = resolve_deployment_info(root, &base, d, idx)?;
+        let file = contexts.join(format!("{}.xml", info.descriptor_name));
+        if let Err(error) = fs::remove_file(file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        return Ok(info);
+    }
+    let doc = deployment(root, &state_dir(&base, d), d, false)?;
+    let context_path = effective_context(d, &doc);
+    let descriptor_name = context_name(&context_path)?;
+    let debug = config.extras.params.get("tomcatDebug").is_some_and(|v| v == "true");
+    let custom_descriptor =
+        d.extras.params.get("contextDescriptor").map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| root.join(s));
+    let xml = deployed_context_xml_with_descriptor(&doc, custom_descriptor.as_deref(), !debug)?;
+    fs::create_dir_all(&contexts)?;
+    fs::write(contexts.join(format!("{descriptor_name}.xml")), xml)?;
+    resolve_deployment_info(root, &base, d, idx)
 }
 
 #[cfg(test)]
@@ -1544,6 +1887,41 @@ mod tests {
         assert!(deployment(tmp.path(), &base, &c, false).unwrap().ends_with("WebContent"));
     }
     #[test]
+    fn cached_sync_respects_packaging_and_deletions_before_the_first_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let base = root.join("base");
+        let out = root.join("cache/classes");
+        let web = root.join("src/main/webapp");
+        for dir in [&base, &out, &web] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let jsp = web.join("gone.jsp");
+        fs::write(&jsp, "gone").unwrap();
+        let war = root.join("demo.war");
+        archive(&war, &[("gone.jsp", "gone"), ("WEB-INF/web.xml", "generated"), ("WEB-INF/lib/a.jar", "a")]);
+        let dep = root.join("a.jar");
+        fs::write(&dep, "a").unwrap();
+        let other = root.join("b.jar");
+        fs::write(&other, "b").unwrap();
+        fs::write(base.join("artifact-path.txt"), war.to_string_lossy().as_bytes()).unwrap();
+        let dest = deployment(root, &base, &config(), false).unwrap();
+        fs::remove_file(jsp).unwrap();
+        let sync = |paths: &[PathBuf]| sync_outputs(&base, root, paths, Some(&out), false).unwrap();
+        assert!(sync(&[out.clone(), dep.clone()]));
+        assert!(!dest.join("gone.jsp").exists());
+        assert!(dest.join("WEB-INF/web.xml").is_file());
+        assert!(!sync(std::slice::from_ref(&out)));
+        assert!(!sync(&[out.clone(), dep.clone(), other]));
+        fs::write(root.join("pom.xml"), "<project><plugin><artifactId>maven-war-plugin</artifactId><configuration><webResources><resource><directory>raw</directory><targetPath>WEB-INF</targetPath><filtering>true</filtering></resource></webResources></configuration></plugin></project>").unwrap();
+        fs::create_dir(root.join("raw")).unwrap();
+        fs::write(root.join("raw/web.xml"), "${project.version}").unwrap();
+        deployment(root, &base, &config(), false).unwrap();
+        assert!(!sync(&[out.clone(), dep]));
+        assert_eq!(fs::read_to_string(dest.join("WEB-INF/web.xml")).unwrap(), "generated");
+    }
+
+    #[test]
     fn updates_the_exploded_deployment_from_module_outputs() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1567,29 +1945,29 @@ mod tests {
         }
         let paths = [out.clone(), dep.clone(), root.join("lib.jar")];
         // Not deployed from the artifact yet.
-        assert!(!sync_outputs(&base, &module, &paths, false).unwrap());
+        assert!(!sync_outputs(&base, &module, &paths, None, false).unwrap());
         fs::write(base.join("artifact-path.txt"), "web.war").unwrap();
         let same = || fs::metadata(dest.join("WEB-INF/classes/a/Same.class")).unwrap().modified().unwrap();
         let before = same();
 
-        assert!(sync_outputs(&base, &module, &paths, true).unwrap());
+        assert!(sync_outputs(&base, &module, &paths, None, true).unwrap());
         assert_eq!(fs::read_to_string(dest.join("WEB-INF/classes/a/App.class")).unwrap(), "old");
         assert_eq!(fs::read_to_string(dest.join("WEB-INF/classes/app.properties")).unwrap(), "new");
         assert_eq!(fs::read_to_string(dest.join("index.jsp")).unwrap(), "new");
 
-        assert!(sync_outputs(&base, &module, &paths, false).unwrap());
+        assert!(sync_outputs(&base, &module, &paths, None, false).unwrap());
         assert_eq!(fs::read_to_string(dest.join("WEB-INF/classes/a/App.class")).unwrap(), "new");
         assert_eq!(same(), before);
 
         fs::remove_file(out.join("app.properties")).unwrap();
-        assert!(sync_outputs(&base, &module, &paths, false).unwrap());
+        assert!(sync_outputs(&base, &module, &paths, None, false).unwrap());
         assert!(!dest.join("WEB-INF/classes/app.properties").exists());
         assert!(dest.join("WEB-INF/classes/a/Same.class").exists());
 
         // A dependency module compiled since: its archive in WEB-INF/lib is stale.
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         fs::File::create(dep.join("Core.class")).unwrap().set_modified(later).unwrap();
-        assert!(!sync_outputs(&base, &module, &paths, false).unwrap());
+        assert!(!sync_outputs(&base, &module, &paths, None, false).unwrap());
     }
     #[test]
     fn web_sources_follow_the_war_plugin_and_gradle_settings() {
@@ -1662,7 +2040,7 @@ mod tests {
         fs::write(module.join("WebContent/jsp/list.jsp"), "new").unwrap();
         fs::write(base.join("artifact-path.txt"), "web.war").unwrap();
 
-        assert!(sync_outputs(&base, &module, std::slice::from_ref(&out), true).unwrap());
+        assert!(sync_outputs(&base, &module, std::slice::from_ref(&out), None, true).unwrap());
         assert_eq!(fs::read_to_string(dest.join("jsp/list.jsp")).unwrap(), "new");
         // Files the WAR brought that no source here maps to stay.
         assert_eq!(fs::read_to_string(dest.join("index.jsp")).unwrap(), "old");
@@ -1739,6 +2117,29 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&source, "class App { int changed; }").unwrap();
         assert!(!artifact_is_current(root, &base, &c, &[]));
+    }
+
+    #[test]
+    fn an_invalid_recorded_artifact_requires_a_build_even_if_another_war_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let target = root.join("web/target");
+        fs::create_dir_all(&target).unwrap();
+        let war = target.join("app.war");
+        archive(&war, &[("index.html", "built")]);
+        let jar = target.join("app.jar");
+        fs::write(&jar, "").unwrap();
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        let mut c = config();
+        c.extras.params.insert("artifact".into(), "maven:web/pom.xml".into());
+        fs::write(base.join("artifact-id.txt"), "maven:web/pom.xml").unwrap();
+        for path in [jar, target.join("missing.war")] {
+            fs::write(base.join("artifact-path.txt"), path.to_str().unwrap()).unwrap();
+            assert!(!artifact_is_current(root, &base, &c, &[]));
+        }
+        fs::write(base.join("artifact-path.txt"), war.to_str().unwrap()).unwrap();
+        assert!(artifact_is_current(root, &base, &c, &[]));
     }
 
     #[test]
@@ -2187,6 +2588,12 @@ mod tests {
                 }
                 assert!(base.join("conf/Catalina/localhost/app.xml").is_file());
                 assert!(base.join("deployment/WEB-INF/web.xml").is_file());
+                assert!(base.join("synced-files.json").is_file());
+                let synced = base.join("deployment/WEB-INF/classes/Added.class");
+                fs::create_dir_all(synced.parent().unwrap()).unwrap();
+                fs::write(&synced, b"new bytecode").unwrap();
+                update(root, &cache, &c, "reloadSynced").unwrap();
+                assert_eq!(fs::read(&synced).unwrap(), b"new bytecode");
                 update(root, &cache, &c, "redeploy").unwrap();
                 assert_eq!(tree_hash(&home), before_home);
                 assert_eq!(tree_hash(&source), before_source);
@@ -2455,5 +2862,224 @@ mod tests {
         let ctx = fs::read_to_string(runtime.join("conf/Catalina/localhost/EJSH.xml")).unwrap();
         assert!(ctx.contains(&format!("docBase=\"{}\"", escape(&exploded.to_string_lossy()))), "{ctx}");
         assert!(artifact_is_current(root, &runtime, &c, &[]));
+    }
+
+    #[test]
+    fn reads_catalina_and_localhost_logs_incrementally_ignoring_access_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("tomcat");
+        fs::create_dir_all(&home).unwrap();
+        let mut c = config();
+        c.extras.params.insert("tomcatHome".into(), "tomcat".into());
+        let cache = root.join("cache");
+
+        // Missing logs directory returns an empty chunk without error.
+        let empty = read_log(root, &cache, &c, "catalina", None, 0).unwrap();
+        assert_eq!(empty.file, None);
+        assert!(empty.text.is_empty());
+
+        let logs = effective_base_dir(root, &cache, &c).unwrap().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        // Access logs must never match `localhost`.
+        fs::write(logs.join("localhost_access_log.2026-12-02.txt"), "127.0.0.1 GET /\n").unwrap();
+        assert_eq!(read_log(root, &cache, &c, "localhost", None, 0).unwrap().file, None);
+
+        let cat_old = logs.join("catalina.2026-12-01.log");
+        let cat_new = logs.join("catalina.2026-12-02.log");
+        let loc_file = logs.join("localhost.2026-12-02.log");
+        fs::write(&cat_old, "old line\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&cat_new, "first\n").unwrap();
+        fs::write(&loc_file, "context initialized\n").unwrap();
+
+        let first = read_log(root, &cache, &c, "catalina", None, 0).unwrap();
+        assert_eq!(first.file.as_deref(), Some(cat_new.to_string_lossy().as_ref()));
+        assert_eq!(first.text, "first\n");
+        assert!(first.reset);
+
+        let mut f = fs::OpenOptions::new().append(true).open(&cat_new).unwrap();
+        writeln!(f, "second").unwrap();
+        let delta = read_log(root, &cache, &c, "catalina", first.file.as_deref(), first.next_offset).unwrap();
+        assert_eq!(delta.text, "second\n");
+        assert!(!delta.reset);
+
+        // Truncating resets offset and reads current content again.
+        fs::write(&cat_new, "restarted\n").unwrap();
+        let truncated = read_log(root, &cache, &c, "catalina", delta.file.as_deref(), delta.next_offset).unwrap();
+        assert!(truncated.reset);
+        assert_eq!(truncated.text, "restarted\n");
+
+        let localhost = read_log(root, &cache, &c, "localhost", None, 0).unwrap();
+        assert_eq!(localhost.file.as_deref(), Some(loc_file.to_string_lossy().as_ref()));
+        assert_eq!(localhost.text, "context initialized\n");
+    }
+
+    #[test]
+    fn inspects_and_controls_individual_deployments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("tomcat");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::create_dir_all(home.join("conf")).unwrap();
+        fs::write(home.join("bin/catalina.sh"), "").unwrap();
+        fs::write(home.join("bin/catalina.bat"), "").unwrap();
+        archive(
+            &home.join("lib/catalina.jar"),
+            &[("org/apache/catalina/util/ServerInfo.properties", "server.info=Apache Tomcat/10.1")],
+        );
+        let server = "<Server port='8005'><Service><Connector port='8080'/><Engine name='Catalina'><Host name='localhost'/></Engine></Service></Server>";
+        fs::write(home.join("conf/server.xml"), server).unwrap();
+        fs::create_dir_all(root.join("WebRoot/WEB-INF")).unwrap();
+        fs::write(root.join("WebRoot/WEB-INF/web.xml"), "<web-app/>").unwrap();
+        fs::create_dir_all(root.join("Admin/WEB-INF")).unwrap();
+        fs::write(root.join("Admin/WEB-INF/web.xml"), "<web-app/>").unwrap();
+
+        let mut c = config();
+        for (k, v) in [
+            ("tomcatHome", "tomcat"),
+            ("deployment", "directory"),
+            ("deploymentPath", "WebRoot"),
+            ("contextPath", "/"),
+            ("extraDeployments", r#"[{"deployment":"directory","deploymentPath":"Admin","contextPath":"/admin"}]"#),
+        ] {
+            c.extras.params.insert(k.into(), v.into());
+        }
+        let cache = root.join("cache");
+        prepare(root, &cache, &mut c).unwrap();
+
+        let contexts = effective_base_dir(root, &cache, &c).unwrap().join("conf/Catalina/localhost");
+        let infos = deployment_info(root, &cache, &c).unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].descriptor_name, "ROOT");
+        assert_eq!(infos[1].descriptor_name, "admin");
+
+        assert_eq!(deployment_action(root, &cache, &c, 1, "undeploy").unwrap(), infos[1]);
+        assert!(contexts.join("ROOT.xml").is_file());
+        assert!(!contexts.join("admin.xml").exists());
+        assert_eq!(deployment_info(root, &cache, &c).unwrap(), infos);
+
+        assert_eq!(deployment_action(root, &cache, &c, 1, "deploy").unwrap(), infos[1]);
+        assert!(contexts.join("admin.xml").is_file());
+        assert_eq!(deployment_action(root, &cache, &c, 0, "redeploy").unwrap(), infos[0]);
+        assert!(contexts.join("ROOT.xml").is_file());
+    }
+
+    #[test]
+    fn strips_inline_contexts_in_server_xml_that_would_shadow_deployments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("tomcat");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::create_dir_all(home.join("conf")).unwrap();
+        fs::write(home.join("bin/catalina.sh"), "").unwrap();
+        fs::write(home.join("bin/catalina.bat"), "").unwrap();
+        archive(
+            &home.join("lib/catalina.jar"),
+            &[("org/apache/catalina/util/ServerInfo.properties", "server.info=Apache Tomcat/8.5")],
+        );
+        let server = r#"<Server port="8005">
+  <Service>
+    <Connector port="8080"/>
+    <Engine name="Catalina">
+      <Host name="localhost">
+        <!-- <Context path="" docBase="commented"/> -->
+        <Context path="" docBase="C:/tomcat/webapps" debug="0" reloadable="true">
+          <Resource name="jdbc/test" auth="Container"/>
+        </Context>
+        <Context path="/other" docBase="C:/tomcat/other" />
+        <Context path="/ROOT" docBase="C:/tomcat/named-root" />
+      </Host>
+    </Engine>
+  </Service>
+</Server>"#;
+        fs::write(home.join("conf/server.xml"), server).unwrap();
+        let installed_descriptor = home.join("conf/Catalina/localhost/installed.xml");
+        fs::create_dir_all(installed_descriptor.parent().unwrap()).unwrap();
+        fs::write(&installed_descriptor, "<Context/>").unwrap();
+        fs::create_dir_all(root.join("WebRoot/WEB-INF")).unwrap();
+        fs::write(root.join("WebRoot/WEB-INF/web.xml"), "<web-app/>").unwrap();
+
+        let mut c = config();
+        for (k, v) in
+            [("tomcatHome", "tomcat"), ("deployment", "directory"), ("deploymentPath", "WebRoot"), ("contextPath", "/")]
+        {
+            c.extras.params.insert(k.into(), v.into());
+        }
+        let cache = root.join("cache");
+        prepare(root, &cache, &mut c).unwrap();
+
+        let base = effective_base_dir(root, &cache, &c).unwrap();
+        let patched = fs::read_to_string(base.join("conf/server.xml")).unwrap();
+        assert!(patched.contains(r#"<!-- <Context path="" docBase="commented"/> -->"#));
+        assert!(!patched.contains("C:/tomcat/webapps"), "default mode should strip inline root Context: {patched}");
+        assert!(!patched.contains("jdbc/test"), "nested elements of stripped Context should be removed: {patched}");
+        assert!(!patched.contains("C:/tomcat/other"), "default mode should strip all inline Contexts: {patched}");
+        assert!(base.join("conf/Catalina/localhost/ROOT.xml").is_file());
+
+        assert!(!base.join("conf/Catalina/localhost/installed.xml").exists());
+        assert!(installed_descriptor.is_file());
+
+        // When deployTomcatApps is enabled, keep non-conflicting inline Contexts but still strip conflicting ones.
+        c.extras.params.insert("deployTomcatApps".into(), "true".into());
+        prepare(root, &cache, &mut c).unwrap();
+        let patched_keep = fs::read_to_string(base.join("conf/server.xml")).unwrap();
+        assert!(
+            !patched_keep.contains("C:/tomcat/webapps"),
+            "conflicting inline root Context must still be stripped when deployTomcatApps=true: {patched_keep}"
+        );
+        assert!(
+            patched_keep.contains("C:/tomcat/other"),
+            "non-conflicting inline Context should remain when deployTomcatApps=true: {patched_keep}"
+        );
+        assert!(patched_keep.contains("C:/tomcat/named-root"), "/ROOT is not the root context: {patched_keep}");
+
+        assert!(base.join("conf/Catalina/localhost/installed.xml").is_file());
+        assert_eq!(fs::read_to_string(home.join("conf/server.xml")).unwrap(), server);
+    }
+
+    #[test]
+    fn strips_only_host_context_elements_matching_the_deployment_mode() {
+        let xml = r#"<Server>
+  <Context docBase="outside-before"/>
+  <Host name="first">
+    <Context docBase='nested-app' path='a&#x2f;b/'>
+      <![CDATA[</Context><Host>]]>
+      <Extension><Context docBase="nested-element"/></Extension>
+    </Context>
+    <!-- <Context path="" docBase="comment"/> -->
+    <Context docBase='whitespace-app' path='/a/b '/>
+    <Context path="/ROOT" docBase="named-root"/>
+    <Extension><Context docBase="custom-extension"/></Extension>
+  </Host>
+  <Host name='second'><Context docBase='root-app' path=''/></Host>
+  <Host name="empty"/>
+  <Context docBase="outside-after"/>
+  <![CDATA[<Context path="" docBase="cdata"/>]]>
+</Server>"#;
+        let paths = ["a#b", "ROOT"].map(descriptor_context_path).into();
+        let filtered = strip_inline_contexts(xml, InlineContexts::StripConflicting(&paths)).unwrap();
+        for removed in ["nested-app", "nested-element", "root-app"] {
+            assert!(!filtered.contains(removed), "{filtered}");
+        }
+        for kept in ["whitespace-app", "named-root"] {
+            assert!(filtered.contains(kept), "{filtered}");
+        }
+
+        let stripped = strip_inline_contexts(xml, InlineContexts::StripAll).unwrap();
+        for removed in ["nested-app", "root-app", "whitespace-app", "named-root"] {
+            assert!(!stripped.contains(removed), "{stripped}");
+        }
+        for result in [filtered, stripped] {
+            for kept in [
+                r#"<!-- <Context path="" docBase="comment"/> -->"#,
+                r#"<![CDATA[<Context path="" docBase="cdata"/>]]>"#,
+                "custom-extension",
+                "outside-before",
+                "outside-after",
+            ] {
+                assert!(result.contains(kept), "{result}");
+            }
+        }
     }
 }

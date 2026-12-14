@@ -19,9 +19,10 @@ impl LspManager {
         pos: Pos,
         cancel: &CancellationToken,
     ) -> IdeResult<Vec<CompletionItem>> {
-        let targets =
-            self.snapshot_targets(path, language, "snapshot completion", |c| c.has("completionProvider")).await?;
         let snapshot = scope::snapshot_path(path, "completion")?;
+        let targets = self
+            .snapshot_targets(path, &snapshot, language, "snapshot completion", |c| c.has("completionProvider"))
+            .await?;
         let doc = Arc::new(DocText::new(text));
         let requests = targets.iter().map(|t| {
             let (snapshot, doc) = (&snapshot, &doc);
@@ -64,9 +65,11 @@ impl LspManager {
         if !kind.starts_with("source.") {
             return Err(IdeError::invalid("a text snapshot requires a source action"));
         }
-        let targets =
-            self.snapshot_targets(path, language, "snapshot source actions", |c| c.has("codeActionProvider")).await?;
-        let path = scope::snapshot_path(path, "source")?;
+        let snapshot = scope::snapshot_path(path, "source")?;
+        let targets = self
+            .snapshot_targets(path, &snapshot, language, "snapshot source actions", |c| c.has("codeActionProvider"))
+            .await?;
+        let path = snapshot;
         let mut out = Outcome::new();
         for target in &targets {
             match self.snapshot_action(target, &path, language, text, kind, cancel).await {
@@ -111,7 +114,7 @@ impl LspManager {
             .filter_map(|action| match action {
                 lsp::CodeActionOrCommand::CodeAction(action)
                     if action.disabled.is_none()
-                        && action.command.is_none()
+                        && only_notifies(action.command.as_ref())
                         && action.kind.as_ref().is_some_and(|k| {
                             let value = k.as_str();
                             restriction.keeps_action(Some(value))
@@ -129,7 +132,7 @@ impl LspManager {
                 action = self.call(target, "codeAction/resolve", action, Some(cancel), DEFAULT_TIMEOUT).await?;
             }
             if action.disabled.is_none()
-                && action.command.is_none()
+                && only_notifies(action.command.as_ref())
                 && let Some(edits) = action.edit.and_then(|edit| snapshot_edits(edit, uri))
                 && !edits.is_empty()
             {
@@ -138,6 +141,13 @@ impl LspManager {
         }
         Ok(Vec::new())
     }
+}
+
+/// Whether an action's command, run after its edit, changes nothing: there is none, or it is a
+/// server-internal notification (`_typescript.didOrganizeImports` after vtsls organizes
+/// imports). A snapshot can't run commands, so an action needing one is skipped.
+fn only_notifies(command: Option<&lsp::Command>) -> bool {
+    command.is_none_or(|command| command.command.starts_with('_'))
 }
 
 fn snapshot_edits(edit: lsp::WorkspaceEdit, uri: &lsp::Uri) -> Option<Vec<lsp::TextEdit>> {

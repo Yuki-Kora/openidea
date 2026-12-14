@@ -454,6 +454,15 @@ export function registerHistoryActions(): () => void {
       run: withCommits((cs) => writeClipboardText(cs.map((c) => c.summary).join("\n")), { allowReadOnly: true }),
     },
     {
+      id: "vcs.log.copyCommitMessage",
+      title: "Copy Commit Message",
+      category: "Git Log",
+      icon: "copy",
+      when: "vcsAvailable || projectOpen || vcsLogFocus",
+      keyWhen: IN_GIT_LOG,
+      run: withCommits((cs) => writeClipboardText(cs.map((c) => c.message).join("\n\n")), { allowReadOnly: true }),
+    },
+    {
       id: "vcs.log.createPatch",
       title: "Create Patch…",
       category: "Git Log",
@@ -689,7 +698,7 @@ export function registerHistoryActions(): () => void {
       title: "Edit Changelist…",
       category: "Git",
       when: VCS,
-      keyWhen: IN_COMMIT,
+      keyWhen: `${IN_COMMIT} && !shelfFocus`,
       run: ({ arg }) => {
         const id = listArg(arg) ?? useChangelists.getState().state.active;
         editChangelist(id);
@@ -800,7 +809,9 @@ export function registerHistoryActions(): () => void {
       title: "Rename Shelved Changes…",
       category: "Git",
       when: VCS,
+      keyWhen: "vcsAvailable && shelfFocus && shelfListSelected",
       hidden: true,
+      keymap: true,
       run: ({ arg }) => {
         const target = shelfTarget(arg);
         if (target && !target.path) void renameShelf(target.entry);

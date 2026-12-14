@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { getContext, setContext } from "@/platform/context";
 import { registerAction } from "@/platform/actions";
@@ -33,6 +33,25 @@ function Harness({ onClose }: { onClose?: (r: string) => void }) {
 }
 
 describe("Popup", () => {
+  it("skips a disabled autofocus control", () => {
+    render(
+      <Popup open anchor={{ x: 0, y: 0 }} onClose={() => {}}>
+        <input disabled data-autofocus />
+        <button data-autofocus>Choose</button>
+      </Popup>,
+    );
+    expect(document.activeElement).toBe(screen.getByText("Choose"));
+  });
+
+  it("keeps focus inside when the requested target cannot take focus", () => {
+    render(
+      <Popup open anchor={{ x: 0, y: 0 }} onClose={() => {}}>
+        <div data-autofocus />
+      </Popup>,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+  });
+
   it("closes on Escape, publishes popupOpen and restores focus", () => {
     const onClose = vi.fn();
     const anchorFocus = document.createElement("button");
@@ -98,6 +117,104 @@ describe("Popup", () => {
 
   it("resizes by its right edge, bottom edge and corner within the minimums, and reports each size", () => {
     const onResized = vi.fn();
+    const onResizeStart = vi.fn();
+    render(
+      <Popup
+        open
+        anchor={{ x: 0, y: 0 }}
+        onClose={() => {}}
+        aria-label="Branches"
+        resizable="both"
+        minWidth={200}
+        minHeight={100}
+        initialSize={{ w: 400, h: 300 }}
+        onResizeStart={onResizeStart}
+        onResized={onResized}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    const popup = screen.getByRole("dialog", { name: "Branches" });
+    expect([popup.style.width, popup.style.height]).toEqual(["400px", "300px"]);
+    expect(popup.hasAttribute("data-resized")).toBe(true);
+    // jsdom lays nothing out: the popup measures what its style says, at the origin.
+    popup.getBoundingClientRect = () =>
+      new DOMRect(0, 0, parseFloat(popup.style.width), parseFloat(popup.style.height));
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0 });
+    fireEvent.pointerUp(window);
+    expect(onResizeStart).not.toHaveBeenCalled();
+    const drag = (handle: Element, dx: number, dy: number) => {
+      fireEvent.pointerDown(handle, { button: 0, clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
+      fireEvent.pointerUp(window);
+      return [popup.style.width, popup.style.height];
+    };
+    expect(drag(popup.querySelector(`.${popupStyles.resizeRight}`)!, 100, 50)).toEqual(["500px", "300px"]);
+    expect(drag(popup.querySelector(`.${popupStyles.resizeBottom}`)!, 50, -100)).toEqual(["500px", "200px"]);
+    expect(drag(screen.getByRole("separator", { name: "Resize" }), -1000, -1000)).toEqual(["200px", "100px"]);
+    expect(onResized.mock.calls).toEqual([[{ w: 500, h: 300 }], [{ w: 500, h: 200 }], [{ w: 200, h: 100 }]]);
+    expect(onResizeStart).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["top-start", "Top", "Right", [50, -100], ["450px", "400px"]],
+    ["top-end", "Top", "Left", [-50, -100], ["450px", "400px"]],
+    ["bottom-end", "Bottom", "Left", [-50, 50], ["450px", "350px"]],
+  ] as const)("resizes a %s popup by the edges away from its anchor", (placement, y, x, [dx, dy], expected) => {
+    render(
+      <Popup
+        open
+        anchor={{ x: 500, y: 500 }}
+        placement={placement}
+        onClose={() => {}}
+        aria-label="Branches"
+        resizable="both"
+        initialSize={{ w: 400, h: 300 }}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    // Dragged before jsdom, which lays nothing out, positions it: the placement is the requested one.
+    const popup = screen.getByRole("dialog", { name: "Branches" });
+    // Away from the window's origin, so there is room to grow to the left and up.
+    popup.getBoundingClientRect = () =>
+      new DOMRect(500, 400, parseFloat(popup.style.width), parseFloat(popup.style.height));
+    const corner = screen.getByRole("separator", { name: "Resize" });
+    fireEvent.pointerDown(corner, { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
+    fireEvent.pointerUp(window);
+    expect([popup.style.width, popup.style.height]).toEqual(expected);
+    expect(popup.querySelector(`.${popupStyles[`resize${y}`]}`)).not.toBeNull();
+    expect(popup.querySelector(`.${popupStyles[`resize${x}`]}`)).not.toBeNull();
+  });
+
+  it("lets go of the held edges when the window is resized, keeping the size", () => {
+    render(
+      <Popup
+        open
+        anchor={{ x: 500, y: 500 }}
+        placement="top-end"
+        onClose={() => {}}
+        aria-label="Branches"
+        resizable="both"
+        initialSize={{ w: 400, h: 300 }}
+      >
+        <div>rows</div>
+      </Popup>,
+    );
+    const popup = screen.getByRole("dialog", { name: "Branches" });
+    popup.getBoundingClientRect = () => new DOMRect(500, 400, 400, 300);
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: -50, clientY: -50 });
+    fireEvent.pointerUp(window);
+    expect([popup.style.right, popup.style.bottom]).not.toContain("");
+    fireEvent(window, new Event("resize"));
+    expect([popup.style.right, popup.style.bottom]).toEqual(["", ""]);
+    expect([popup.style.width, popup.style.height]).toEqual(["450px", "350px"]);
+  });
+
+  it("releases resize listeners and cursor lock when pointercancel interrupts a resize", () => {
+    const onResized = vi.fn();
     render(
       <Popup
         open
@@ -114,21 +231,16 @@ describe("Popup", () => {
       </Popup>,
     );
     const popup = screen.getByRole("dialog", { name: "Branches" });
-    expect([popup.style.width, popup.style.height]).toEqual(["400px", "300px"]);
-    expect(popup.hasAttribute("data-resized")).toBe(true);
-    // jsdom lays nothing out: the popup measures what its style says, at the origin.
     popup.getBoundingClientRect = () =>
       new DOMRect(0, 0, parseFloat(popup.style.width), parseFloat(popup.style.height));
-    const drag = (handle: Element, dx: number, dy: number) => {
-      fireEvent.pointerDown(handle, { button: 0, clientX: 0, clientY: 0 });
-      fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
-      fireEvent.pointerUp(window);
-      return [popup.style.width, popup.style.height];
-    };
-    expect(drag(popup.querySelector(`.${popupStyles.resizeRight}`)!, 100, 50)).toEqual(["500px", "300px"]);
-    expect(drag(popup.querySelector(`.${popupStyles.resizeBottom}`)!, 50, -100)).toEqual(["500px", "200px"]);
-    expect(drag(screen.getByRole("separator", { name: "Resize" }), -1000, -1000)).toEqual(["200px", "100px"]);
-    expect(onResized.mock.calls).toEqual([[{ w: 500, h: 300 }], [{ w: 500, h: 200 }], [{ w: 200, h: 100 }]]);
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 40 });
+    fireEvent.pointerCancel(window);
+    expect(onResized).toHaveBeenCalledTimes(1);
+    expect(onResized).toHaveBeenCalledWith({ w: 460, h: 340 });
+    expect(document.querySelector("[data-drag-cursor-surface]")).toBeNull();
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 200, clientY: 200 });
+    expect([popup.style.width, popup.style.height]).toEqual(["460px", "340px"]);
   });
 
   it("has no resize handles and ignores a remembered size unless resizable", () => {
@@ -287,6 +399,30 @@ describe("Menu action enablement", () => {
     } finally {
       document.removeEventListener("focusin", drop);
       document.getSelection()!.removeAllRanges();
+    }
+  });
+
+  it("keeps the text selection a context menu was opened on in a detached window's document", async () => {
+    render(<ContextMenuHost />);
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const doc = frame.contentDocument!;
+    // WebKit drops the page's selection whenever focus moves.
+    const drop = () => doc.getSelection()!.removeAllRanges();
+    doc.addEventListener("focusin", drop);
+    try {
+      const p = doc.body.appendChild(doc.createElement("p"));
+      p.textContent = "Selected text";
+      doc.getSelection()!.setBaseAndExtent(p.firstChild!, 0, p.firstChild!, 8);
+      const press = new MouseEvent("contextmenu", { bubbles: true });
+      p.dispatchEvent(press);
+      act(() => showContextMenu(press, [{ label: "Copy", run: () => undefined }]));
+      expect(doc.getSelection()!.toString()).toBe("Selected");
+      act(() => hideContextMenu());
+      await act(async () => {});
+      expect(doc.getSelection()!.toString()).toBe("Selected");
+    } finally {
+      act(() => hideContextMenu());
+      frame.remove();
     }
   });
 
@@ -558,6 +694,46 @@ describe("Menu action enablement", () => {
       act(() => showContextMenu({ x: 0, y: 0 }, rows(3)));
       expect(document.querySelectorAll("[data-menu-number]")).toHaveLength(0);
       act(() => hideContextMenu());
+    });
+  });
+
+  describe("a context menu opened by the right button's press", () => {
+    const open = (items: Parameters<typeof showContextMenu>[1]) => {
+      render(<ContextMenuHost />);
+      fireEvent.mouseDown(document.body, { button: 2, clientX: 10, clientY: 10 });
+      act(() => showContextMenu({ clientX: 10, clientY: 10 }, items));
+    };
+    afterEach(() => act(() => hideContextMenu()));
+
+    it("runs the row the button is released over after dragging onto it", () => {
+      const run = vi.fn();
+      open([
+        { label: "Annotate", run },
+        { label: "Disabled", disabled: true, run },
+      ]);
+      fireEvent.mouseUp(screen.getByRole("menuitem", { name: "Disabled" }), { button: 2, clientX: 40, clientY: 50 });
+      expect(run).not.toHaveBeenCalled();
+      expect(useContextMenuStore.getState().menu).not.toBeNull();
+    });
+
+    it("runs an enabled row released over", () => {
+      const run = vi.fn();
+      open([{ label: "Annotate", run }]);
+      fireEvent.mouseUp(screen.getByRole("menuitem", { name: "Annotate" }), { button: 2, clientX: 40, clientY: 30 });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(useContextMenuStore.getState().menu).toBeNull();
+    });
+
+    it("stays open after a plain right-click, and closes on a release outside after dragging", () => {
+      const run = vi.fn();
+      open([{ label: "Annotate", run }]);
+      fireEvent.mouseUp(screen.getByRole("menuitem", { name: "Annotate" }), { button: 2, clientX: 11, clientY: 10 });
+      expect(useContextMenuStore.getState().menu).not.toBeNull();
+      act(() => hideContextMenu());
+      open([{ label: "Annotate", run }]);
+      fireEvent.mouseUp(document.body, { button: 2, clientX: 300, clientY: 300 });
+      expect(run).not.toHaveBeenCalled();
+      expect(useContextMenuStore.getState().menu).toBeNull();
     });
   });
 });

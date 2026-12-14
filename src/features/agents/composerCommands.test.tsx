@@ -14,6 +14,7 @@ const agentMemoryList = vi.fn();
 const vcsBranches = vi.fn();
 const vcsBranchInfo = vi.fn();
 const clipboardImage = vi.fn();
+const clipboardFileList = vi.fn();
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
@@ -40,6 +41,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
           error: null,
         },
       }),
+      clipboardFileList: () => clipboardFileList(),
       clipboardImage: () => clipboardImage(),
       vcsBranchInfo: (root: string | null) => vcsBranchInfo(root),
       vcsBranches: (root: string | null) => vcsBranches(root),
@@ -68,6 +70,7 @@ vi.mock("@/platform/tauriCore", async (importOriginal) => ({
   invokeLocal: (cmd: string, args: unknown) => invokeLocal(cmd, args),
 }));
 
+import { useContextMenuStore } from "@/ui";
 import { isTauri } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import type { ProjectInfo } from "@/bindings";
@@ -124,10 +127,10 @@ beforeEach(() => {
     data: {
       entries: [],
       providers: [],
-      autoMemory: "inherit",
-      autoMemoryOrigin: "none",
+      workspaceTrusted: true,
     },
   });
+  clipboardFileList.mockReset().mockResolvedValue({ status: "ok", data: [] });
   clipboardImage.mockReset().mockResolvedValue({
     status: "ok",
     data: "data:image/png;base64,iVBORw0KGgo=",
@@ -139,6 +142,7 @@ beforeEach(() => {
   useAgents.setState({
     providers: [claude],
     draft: { provider: "claude", config: {}, isolation: "local", base: null },
+    composers: new Map(),
   });
   updateComposer(HOME, emptyDraft());
 });
@@ -173,11 +177,18 @@ describe("New Task composer commands", () => {
       within(list)
         .getAllByRole("option")
         .map((o) => o.textContent),
-    ).toEqual(["/compact", "/triage", "/review"]);
-    expect(list.textContent).toBe("Commands/compactSkills/triage/review");
+    ).toEqual([
+      "/compact",
+      "/swarm<task>Plan a team of agents that work on this in parallel",
+      "/mcpConfigure MCP servers for this session",
+      "/skillsConfigure skills for this session",
+      "/memoryConfigure memory and instructions for this session",
+      "/triage",
+      "/review",
+    ]);
     expect(within(list).getByRole("option", { selected: true })).toHaveTextContent("/compact");
     fireEvent.keyDown(box, { key: "ArrowDown" });
-    expect(within(list).getByRole("option", { selected: true })).toHaveTextContent("/triage");
+    expect(within(list).getByRole("option", { selected: true })).toHaveTextContent("/swarm");
     fireEvent.keyDown(box, { key: "ArrowUp" });
     fireEvent.keyDown(box, { key: "ArrowUp" });
     expect(within(list).getByRole("option", { selected: true })).toHaveTextContent("/review");
@@ -612,15 +623,73 @@ describe("New Task composer commands", () => {
 });
 
 describe("New Task composer paste", () => {
+  it.each(["Files", "empty", "menu", "file URLs"])("adds copied files to the draft via %s", async (source) => {
+    useProject.setState({ project: { root: "/project", name: "project" } as ProjectInfo });
+    const outside = "/elsewhere/config one.yaml";
+    clipboardFileList.mockResolvedValue({ status: "ok", data: [outside, "/project/README.md", outside] });
+    render(<HomeEditor />);
+    const box = screen.getByRole("textbox");
+    typeIn(box, "review");
+    setCaret(box, 0, 6);
+    if (source === "menu") {
+      fireEvent.contextMenu(box);
+      const item = useContextMenuStore.getState().menu?.items.find((i) => "label" in i && i.label === "Paste");
+      await act(async () => {
+        if (item && "run" in item) item.run?.();
+      });
+    } else {
+      fireEvent.paste(box, {
+        clipboardData: {
+          types: source === "file URLs" ? ["text/uri-list"] : source === "Files" ? ["Files", "text/plain"] : [],
+          files: source === "Files" ? [new File(["yaml"], "config one.yaml")] : [],
+          getData: (type: string) => {
+            if (source === "file URLs" && type === "text/uri-list") return "file:///elsewhere/config%20one.yaml";
+            return source === "Files" && type === "text/plain" ? "config one.yaml" : "";
+          },
+        },
+      });
+    }
+    await waitFor(() =>
+      expect(composerDraft(HOME).files).toEqual([
+        { path: outside, rel: "config one.yaml", attached: true },
+        { path: "/project/README.md", rel: "README.md" },
+      ]),
+    );
+    expect(textOf(box).trim()).toBe("review @README.md");
+    expect(clipboardImage).not.toHaveBeenCalled();
+  });
+
+  it("keeps both the image and the document from a mixed file copy", async () => {
+    clipboardFileList.mockResolvedValue({ status: "ok", data: ["/tmp/shot.png", "/tmp/config.yaml"] });
+    invokeLocal.mockResolvedValueOnce("data:image/png;base64,iVBORw0KGgo=");
+    render(<HomeEditor />);
+    fireEvent.paste(screen.getByRole("textbox"), {
+      clipboardData: {
+        types: ["Files"],
+        files: [new File(["image"], "shot.png", { type: "image/png" }), new File(["yaml"], "config.yaml")],
+        getData: () => "",
+      },
+    });
+    await waitFor(() =>
+      expect(composerDraft(HOME)).toMatchObject({
+        text: "[Image #1]",
+        images: [expect.objectContaining({ name: "shot.png" })],
+        files: [{ path: "/tmp/config.yaml", rel: "config.yaml", attached: true }],
+      }),
+    );
+  });
+
   it("attaches the clipboard's image when WebKitGTK pastes an empty clipboardData", async () => {
     render(<HomeEditor />);
     fireEvent.paste(screen.getByRole("textbox"), {
       clipboardData: { types: [], files: [], getData: () => "" },
     });
     await waitFor(() =>
-      expect(composerDraft(HOME).images).toEqual([{ mimeType: "image/png", data: "iVBORw0KGgo=", name: "image" }]),
+      expect(composerDraft(HOME).images).toEqual([
+        { mimeType: "image/png", data: "iVBORw0KGgo=", name: "image", inlineNumber: 1 },
+      ]),
     );
-    expect(textOf(screen.getByRole("textbox"))).toBe("");
+    expect(textOf(screen.getByRole("textbox"))).toBe("[Image #1]");
   });
 
   it.each([
@@ -641,8 +710,18 @@ describe("New Task composer paste", () => {
     expect(allowed).toBe(false);
     await waitFor(() => expect(composerDraft(HOME).images).toHaveLength(1));
     expect(clipboardImage).toHaveBeenCalledTimes(1);
-    expect(composerDraft(HOME).text).toBe(text);
-    expect(EditorView.findFromDOM(box)!.state.selection.main).toMatchObject({ anchor, head });
+    const marker = "[Image #1]";
+    expect(composerDraft(HOME).text).toBe(text.slice(0, head) + marker + text.slice(head));
+    const state = EditorView.findFromDOM(box)!.state;
+    const selection = state.selection.main;
+    if (anchor === head) {
+      expect(selection).toMatchObject({ anchor: head + marker.length, head: head + marker.length });
+    } else {
+      expect(state.sliceDoc(selection.from, selection.to)).toBe(
+        text.slice(Math.min(anchor, head), Math.max(anchor, head)),
+      );
+      expect(selection.anchor > selection.head).toBe(anchor > head);
+    }
   });
 
   it.each([
@@ -687,9 +766,10 @@ describe("New Task composer paste", () => {
     fireEvent.paste(box, { clipboardData: { types: [], files: [], getData: () => "" } });
     expect(textOf(box)).toBe("keep prompt");
     typeIn(box, "edited while reading");
+    await waitFor(() => expect(clipboardImage).toHaveBeenCalledTimes(1));
     await act(async () => finish({ status: "ok", data: "data:image/png;base64,iVBORw0KGgo=" }));
-    expect(textOf(box)).toBe("edited while reading");
-    expect(composerDraft(HOME)).toMatchObject({ text: "edited while reading", images: [expect.anything()] });
+    expect(textOf(box)).toBe("[Image #1]edited while reading");
+    expect(composerDraft(HOME)).toMatchObject({ text: "[Image #1]edited while reading", images: [expect.anything()] });
   });
 
   it("attaches an image file without replacing selected text or reading the native clipboard", async () => {
@@ -705,8 +785,8 @@ describe("New Task composer paste", () => {
       },
     });
     await waitFor(() => expect(composerDraft(HOME).images).toHaveLength(1));
-    expect(composerDraft(HOME).images[0]).toMatchObject({ name: "shot.png", mimeType: "image/png" });
-    expect(textOf(box)).toBe("keep prompt");
+    expect(composerDraft(HOME).images[0]).toMatchObject({ name: "shot.png", mimeType: "image/png", inlineNumber: 1 });
+    expect(textOf(box)).toBe("keep[Image #1] prompt");
     expect(clipboardImage).not.toHaveBeenCalled();
   });
 
@@ -763,7 +843,7 @@ describe("New Task composer OS file drop", () => {
     drop(["/Users/me/Desktop/recording one.mov", "/Users/me/Desktop/shot.png", "/Users/me/Desktop/huge.png"]);
     await waitFor(() => expect(composerDraft(HOME).files).toHaveLength(2));
     expect(composerDraft(HOME)).toEqual({
-      text: "",
+      text: "[Image #1]",
       files: [
         {
           path: "/Users/me/Desktop/recording one.mov",
@@ -772,7 +852,8 @@ describe("New Task composer OS file drop", () => {
         },
         { path: "/Users/me/Desktop/huge.png", rel: "huge.png", attached: true },
       ],
-      images: [{ mimeType: "image/png", data: "iVBORw0KGgo=", name: "shot.png" }],
+      images: [{ mimeType: "image/png", data: "iVBORw0KGgo=", name: "shot.png", inlineNumber: 1 }],
+      imageSequence: 1,
     });
     expect(screen.getByTitle("/Users/me/Desktop/recording one.mov")).toHaveTextContent("recording one.mov");
     fireEvent.click(

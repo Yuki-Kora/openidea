@@ -70,6 +70,8 @@ struct ManagedDocument {
 }
 
 struct DocumentState {
+    // Split tabs and path aliases in one window share a single frontend session.
+    windows: HashSet<String>,
     document: NotebookDocument,
     generation: u64,
     transitioning: bool,
@@ -176,6 +178,10 @@ impl NotebookService {
     }
 
     pub fn open(&self, path: &Path) -> IdeResult<NotebookSnapshot> {
+        self.open_for(path, "")
+    }
+
+    pub(crate) fn open_for(&self, path: &Path, window: &str) -> IdeResult<NotebookSnapshot> {
         let path = dunce::canonicalize(path)?;
         // Serialize first load with path insertion: split views share one incarnation.
         let mut registry = self.registry.lock();
@@ -183,7 +189,10 @@ impl NotebookService {
             return Err(IdeError::cancelled());
         }
         if let Some(id) = registry.paths.get(&path) {
-            return snapshot(&registry.documents[id]);
+            let mut state = registry.documents[id].state.lock();
+            mutable(&state)?;
+            state.windows.insert(window.to_owned());
+            return Ok(state.document.snapshot());
         }
         let document = NotebookDocument::load(&path)?;
         let initial = document.snapshot();
@@ -196,6 +205,7 @@ impl NotebookService {
                 id,
                 path,
                 state: Mutex::new(DocumentState {
+                    windows: HashSet::from([window.to_owned()]),
                     document,
                     generation: 0,
                     transitioning: false,
@@ -279,10 +289,29 @@ impl NotebookService {
         Ok(())
     }
 
+    /// Takes a notebook another program changed on disk, as an editor reloads a file without
+    /// unsaved changes: only while nothing here is unsaved, running or in a lifecycle
+    /// transition, and without touching its kernel. `None` when there was nothing to take.
+    pub fn reload_external(&self, id: &str) -> IdeResult<Option<NotebookSnapshot>> {
+        let document = self.resolve(id)?;
+        let mut state = document.state.lock();
+        if state.closed
+            || state.transitioning
+            || state.active.is_some()
+            || state.document.is_dirty()
+            || !state.document.changed_on_disk()
+        {
+            return Ok(None);
+        }
+        let snapshot = state.document.reload()?;
+        self.changed(&document.path, &snapshot);
+        Ok(Some(snapshot))
+    }
+
     pub async fn reload(&self, id: &str, restart: bool) -> IdeResult<NotebookSnapshot> {
         let document = self.resolve(id)?;
         let _control = document.control.lock().await;
-        let batch = invalidate(&document)?;
+        let batch = invalidate(&mut document.state.lock())?;
         let result = async {
             let _ = self.kernels.interrupt(&document.path).await;
             self.drain(&document, batch).await?;
@@ -319,16 +348,41 @@ impl NotebookService {
 
     /// Frontend disposal may arrive after project replacement has already retired this id.
     pub async fn close(&self, id: &str) -> IdeResult<()> {
+        self.close_for(id, "").await
+    }
+
+    pub(crate) async fn close_window(&self, window: &str, views: &crate::ProjectViews) {
+        let ids: Vec<_> = self.registry.lock().documents.keys().cloned().collect();
+        for id in ids {
+            if let Err(error) = self.release(&id, window, Some(views)).await {
+                tracing::warn!("notebook window cleanup: {error}");
+            }
+        }
+    }
+
+    pub(crate) async fn close_for(&self, id: &str, window: &str) -> IdeResult<()> {
+        self.release(id, window, None).await
+    }
+
+    async fn release(&self, id: &str, window: &str, detached: Option<&crate::ProjectViews>) -> IdeResult<()> {
         let document = match self.resolve(id) {
             Ok(document) => document,
             Err(error) if error.kind == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
         let _control = document.control.lock().await;
-        if document.state.lock().closed {
-            return Ok(());
-        }
-        let batch = invalidate(&document)?;
+        let batch = {
+            let mut state = document.state.lock();
+            if state.closed || !state.windows.contains(window) || detached.is_some_and(|views| views.contains(window)) {
+                return Ok(());
+            }
+            if state.windows.len() > 1 {
+                state.windows.remove(window);
+                return Ok(());
+            }
+            // Keep the last owner on failure so it can retry. Exclude new opens atomically.
+            invalidate(&mut state)?
+        };
         let result = async {
             let _ = self.kernels.interrupt(&document.path).await;
             self.drain(&document, batch).await?;
@@ -571,9 +625,8 @@ fn snapshot(document: &ManagedDocument) -> IdeResult<NotebookSnapshot> {
     Ok(state.document.snapshot())
 }
 
-fn invalidate(document: &ManagedDocument) -> IdeResult<Option<Arc<Batch>>> {
-    let mut state = document.state.lock();
-    mutable(&state)?;
+fn invalidate(state: &mut DocumentState) -> IdeResult<Option<Arc<Batch>>> {
+    mutable(state)?;
     state.transitioning = true;
     state.generation += 1;
     if let Some(batch) = &state.active {
@@ -885,7 +938,7 @@ mod tests {
         );
         assert_eq!(service.get(&initial.id).unwrap().version, deleted.version);
         let other = initial.cells[1].id.clone();
-        invalidate(&document).unwrap();
+        invalidate(&mut document.state.lock()).unwrap();
         assert!(admission.guard.batch.cancel.is_cancelled());
         assert!(
             commit_output(
@@ -939,6 +992,51 @@ mod tests {
             if error.kind == ErrorKind::NotFound));
         drop(admission);
         service.shutdown().await;
+    }
+
+    #[test]
+    fn a_change_on_disk_reloads_only_a_notebook_without_unsaved_changes() {
+        let (dir, service, initial) = fixture();
+        let path = dir.path().join("session.ipynb");
+        // Nothing changed on disk, or only this notebook's own save: nothing to take.
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+        let external = |source: &str| {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+                    "cells": [
+                        {"id":"first","cell_type":"code","metadata":{},"source":source,"outputs":[
+                            {"output_type":"stream","name":"stdout","text":"ran elsewhere\n"}
+                        ],"execution_count":1},
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        external("x = 2");
+        let reloaded = service.reload_external(&initial.id).unwrap().expect("taken from disk");
+        assert_eq!(reloaded.id, initial.id);
+        assert!(reloaded.version > initial.version);
+        assert_eq!(reloaded.cells.len(), 1);
+        assert_eq!(reloaded.cells[0].source, "x = 2");
+        assert_eq!(reloaded.cells[0].execution_count, Some(1));
+        assert!(!reloaded.dirty);
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+
+        // Unsaved changes here win: the change on disk is left for Save to report.
+        let edited = service
+            .edit(
+                &reloaded.id,
+                reloaded.version,
+                NotebookEdit::SetSource { cell: "first".into(), source: "mine".into() },
+            )
+            .unwrap();
+        external("x = 3");
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+        assert_eq!(service.get(&initial.id).unwrap().cells[0].source, "mine");
+        assert_eq!(service.get(&initial.id).unwrap().version, edited.version);
     }
 
     #[test]

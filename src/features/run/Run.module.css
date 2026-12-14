@@ -1,3 +1,26 @@
+.portWarning {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--fs-small);
+}
+.portWarningRow {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+.portWarningRow > svg {
+  flex: none;
+  margin-top: var(--space-0-5);
+  color: var(--warning);
+}
+
+.composeValue:read-only {
+  color: var(--fg-muted);
+  background: transparent;
+}
+
 .root {
   flex: 1;
   display: flex;
@@ -55,22 +78,7 @@
 }
 
 .toolbar {
-  flex: none;
-  width: 32px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-0-5);
-  padding: 4px 0;
-  border-right: 1px solid var(--border);
-  min-height: 0;
-  /* A pane shorter than the buttons (the Services detail) scrolls them with the wheel
-     instead of growing the pane and adding a second scrollbar. */
-  overflow-y: auto;
-  scrollbar-width: none;
-}
-.toolbar::-webkit-scrollbar {
-  display: none;
+  composes: toolWindowRail from "../../ui/Toolbar.module.css";
 }
 .toolbarGroup {
   display: flex;
@@ -93,7 +101,7 @@
   flex-wrap: wrap;
   gap: var(--space-0-5) var(--space-2);
   padding: var(--space-0-5) var(--space-1);
-  border-right: none;
+  border-inline-end: 0;
   border-bottom: 1px solid var(--border);
 }
 .topToolbarSession .toolbarGroup {
@@ -379,7 +387,6 @@
   min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
   max-width: 260px;
   height: var(--h-toolbar-widget);
   border-radius: var(--radius-toolbar-dropdown);
@@ -417,6 +424,7 @@
   /* Solid buttons need more room between them than the ghost ones. */
   margin-inline: 2px;
   color: var(--fg-on-accent, white);
+  --icon-color: currentColor;
 }
 .widgetFilledRun,
 .widgetFilledRun:hover:not(:disabled) {
@@ -425,6 +433,20 @@
 .widgetFilledStop,
 .widgetFilledStop:hover:not(:disabled) {
   background: var(--danger);
+}
+.stopButton {
+  position: relative;
+  display: inline-flex;
+}
+.stopCount {
+  position: absolute;
+  right: 6px;
+  bottom: 3px;
+  font-size: var(--fs-tiny);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--fg-on-accent, white);
+  pointer-events: none;
 }
 .widgetStopping {
   display: inline-flex;
@@ -451,6 +473,7 @@
   flex: none;
 }
 .widgetChevron {
+  margin-inline-start: calc(var(--toolbar-dropdown-chevron-gap) - var(--toolbar-dropdown-gap));
   color: var(--fg-subtle);
   flex: none;
 }
@@ -458,7 +481,8 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: var(--space-0-5);
+  /* Run, Debug and More keep the main toolbar's 40px button pitch (MainToolbar.Icon.insets 6,5,4,5). */
+  gap: var(--toolbar-item-gap);
 }
 .widgetRun:not(:disabled) {
   color: var(--success);
@@ -599,6 +623,21 @@
   margin-left: 6px;
   color: var(--fg-faint);
 }
+/* A collapsible group header (chevron + label + count) in the chooser; a real button for the keyboard. */
+.chooserGroup {
+  appearance: none;
+  border: none;
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+  user-select: none;
+}
+.chooserGroup:hover {
+  color: var(--fg-secondary);
+}
 .badge {
   flex: none;
   padding: 0 5px;
@@ -734,6 +773,16 @@
 }
 .formHeader > .field {
   grid-column: 1 / -1;
+}
+/* WebKitGTK shifts the tracks of a scrolling subgrid as the dialog resizes (#7469): on Linux the
+   header and the options share a fixed label column instead. */
+html[data-os="linux"] .configFields {
+  --run-config-columns: 150px minmax(0, 1fr);
+  grid-template-columns: var(--run-config-columns);
+}
+html[data-os="linux"] .formSettings {
+  grid-template-columns: var(--run-config-columns);
+  column-gap: var(--space-3);
 }
 .editFormTomcat {
   overflow: hidden;
@@ -1174,6 +1223,9 @@
 }
 
 @container run-config-content (max-width: 360px) {
+  html[data-os="linux"] .configFields {
+    --run-config-columns: minmax(0, 1fr);
+  }
   .configFields,
   .editForm > .field {
     grid-template-columns: minmax(0, 1fr);

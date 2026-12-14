@@ -3,6 +3,8 @@ import { IconButton, type MenuItem } from "@/ui";
 import { useProject } from "@/platform/project";
 import { userScopes } from "@/platform/scopes";
 import { useEditorPrefs } from "@/platform/editorSettings";
+import { isPluginProjectViewPane, projectViewPanes, useProjectViewPanes } from "@/workbench/projectViewPanes";
+import { openFileNestingDialog } from "./FileNestingDialog";
 import {
   VIEW_MODES,
   hasVisibleSelection,
@@ -17,11 +19,13 @@ import {
 import type { SortKey } from "./model";
 
 /** The title's "Project ▾" pane switcher (IDEA: Project / Project Files / Open Files / …). */
-export function useProjectTitleMenu(): { label: string; items: MenuItem[] } {
+export function useProjectTitleMenu(): { label: string; items: MenuItem[]; verbatim?: boolean } {
   const mode = useProjectTree((s) => s.mode);
   const scope = useProjectTree((s) => s.scope);
   const unity = useProjectTree((s) => s.unity);
   const unreal = useProjectTree((s) => s.unreal);
+  const pluginPanes = useProjectViewPanes((s) => s.panes);
+  const pluginPane = isPluginProjectViewPane(mode) ? pluginPanes.get(mode) : undefined;
   // The engine panes only exist in a project of that engine.
   const available = (id: string) => (id !== "unity" || Boolean(unity)) && (id !== "unreal" || Boolean(unreal));
   // User scopes (Settings › Scopes) follow the built-in panes, as in IDEA.
@@ -32,6 +36,14 @@ export function useProjectTitleMenu(): { label: string; items: MenuItem[] } {
     checked: id === mode,
     run: () => setViewMode(id),
   }));
+  for (const pane of projectViewPanes(pluginPanes))
+    items.push({
+      id: pane.id,
+      label: pane.title,
+      verbatim: true,
+      checked: pane.id === mode,
+      run: () => setViewMode(pane.id),
+    });
   if (scopes.length) {
     items.push({ kind: "separator" });
     for (const s of scopes)
@@ -44,7 +56,11 @@ export function useProjectTitleMenu(): { label: string; items: MenuItem[] } {
       });
   }
   return {
-    label: mode === "scope" ? (scope ?? "Project") : (VIEW_MODES.find(([id]) => id === mode)?.[1] ?? "Project"),
+    label:
+      mode === "scope"
+        ? (scope ?? "Project")
+        : (pluginPane?.title ?? VIEW_MODES.find(([id]) => id === mode)?.[1] ?? "Project"),
+    ...(pluginPane ? { verbatim: true } : {}),
     items,
   };
 }
@@ -147,6 +163,8 @@ export function useProjectHeaderMenu(): MenuItem[] {
           ? [option("showUnityMeta", "Show Meta Files"), option("showUnityGenerated", "Show Generated Files")]
           : []),
         ...APPEARANCE_OPTIONS.map(([key, label]) => option(key, label)),
+        { kind: "separator" },
+        { id: "project.fileNesting", label: "File Nesting…", run: openFileNestingDialog },
       ],
     },
     {

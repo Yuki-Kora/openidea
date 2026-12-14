@@ -13,6 +13,9 @@ import { call, commands, isTauri } from "@/platform/ipc";
 import { clearPerforceEditorStatus, setPerforceEditorStatus } from "./perforceDecorations";
 import { useProjectVcs } from "@/platform/projectVcs";
 import { clearGitBufferStatus, setGitBufferStatus } from "./gitBufferDecorations";
+import { gitEnabled } from "@/platform/gitEnabled";
+import { useProject } from "@/platform/project";
+import { onWorkflowSettingsChange } from "@/platform/workflowSettings";
 import {
   LaneMarker,
   changeMarkerDisplay,
@@ -25,8 +28,8 @@ import {
 } from "@/editor/api";
 import { renamedFromPath } from "./changes";
 import { currentHunkText, lineStarts, rollbackEdit } from "./hunks";
-import { onStagingAreaChange, stagingAreaOn } from "./staging";
-import { statusOf, useVcs } from "./store";
+import { hasIndex, onStagingAreaChange, stagingAreaOn } from "./staging";
+import { hasNoCommits, repoOf, statusOf, useVcs } from "./store";
 import { tx } from "@/platform/i18n";
 import { runOp } from "./ops";
 
@@ -49,6 +52,14 @@ export interface EditorHunk extends TrackedHunk {
 }
 
 export const setHunksEffect = StateEffect.define<TrackedHunk[]>();
+const setLinkedHistory = StateEffect.define<boolean>();
+const linkedHistoryField = StateField.define<boolean>({
+  create: () => false,
+  update(value, tr) {
+    for (const effect of tr.effects) if (effect.is(setLinkedHistory)) return effect.value;
+    return value;
+  },
+});
 
 interface HunkState {
   hunks: EditorHunk[];
@@ -149,33 +160,36 @@ export function editorHunks(state: EditorState): EditorHunk[] {
   return state.field(hunkField, false)?.hunks ?? [];
 }
 
+export function hasLinkedHistory(state: EditorState): boolean {
+  return state.field(linkedHistoryField, false) ?? false;
+}
+
 export function editableHunk(view: EditorView, hunk: EditorHunk): boolean {
   const state = view.state.field(hunkField, false);
   return !!state?.hunks.includes(hunk) && (!hunk.staging || (state.fresh && stagingAreaOn()));
 }
 
-async function stagingHunks(path: string): Promise<TrackedHunk[]> {
+async function stagingHunks(path: string): Promise<TrackedHunk[] | null> {
   const file = statusOf(path);
   const headPath = file?.staged === "renamed" ? renamedFromPath(file) : null;
   const result = await call(commands.vcsStagingLineHunks(path, headPath));
-  return (
-    result?.hunks.map((h) => ({
-      kind: h.kind,
-      start: h.start,
-      lines: h.lines,
-      oldStart: h.headStart,
-      oldLines: h.headLines,
-      oldText: h.headText,
-      staging: {
-        indexVersion: result.indexVersion,
-        indexStart: h.indexStart,
-        indexLines: h.indexLines,
-        indexText: h.indexText,
-        staged: h.staged,
-        unstaged: h.unstaged,
-      },
-    })) ?? []
-  );
+  if (!result) return null;
+  return result.hunks.map((hunk) => ({
+    kind: hunk.kind,
+    start: hunk.start,
+    lines: hunk.lines,
+    oldStart: hunk.headStart,
+    oldLines: hunk.headLines,
+    oldText: hunk.headText,
+    staging: {
+      indexVersion: result.indexVersion,
+      indexStart: hunk.indexStart,
+      indexLines: hunk.indexLines,
+      indexText: hunk.indexText,
+      staged: hunk.staged,
+      unstaged: hunk.unstaged,
+    },
+  }));
 }
 
 function sameRange(a: TrackedHunk, b: TrackedHunk): boolean {
@@ -226,6 +240,7 @@ async function editStagingHunks(
         await whenSynced(view);
         const current = await stagingHunks(path);
         if (
+          !current ||
           view.state.doc !== doc ||
           !stagingAreaOn() ||
           !hunks.every((hunk) => current.some((range) => sameRange(hunk, range)))
@@ -325,7 +340,8 @@ function visibleMarkers(state: EditorState): RangeSet<GutterMarker> {
 
 /** Popup opener, injected by `HunkPopup.tsx` (avoids a React import here). */
 export interface HunkPopupHooks {
-  open(view: EditorView, hunk: EditorHunk, path: string): void;
+  /** `at` is the offset of the clicked line, when a click on the lane opened the popup. */
+  open(view: EditorView, hunk: EditorHunk, path: string, at?: number): void;
   /** The document of `view` changed (an open popup for it is stale). */
   docChanged(view: EditorView): void;
   stagingChanged?(view: EditorView): void;
@@ -335,8 +351,8 @@ export function setHunkPopupHooks(hooks: HunkPopupHooks | null) {
   popupHooks = hooks;
 }
 
-export function showHunkPopup(view: EditorView, hunk: EditorHunk, path: string) {
-  popupHooks?.open(view, hunk, path);
+export function showHunkPopup(view: EditorView, hunk: EditorHunk, path: string, at?: number) {
+  popupHooks?.open(view, hunk, path, at);
 }
 
 class HunkFetcher implements PluginValue {
@@ -346,6 +362,8 @@ class HunkFetcher implements PluginValue {
   private readonly unsub: () => void;
   private readonly unsubProvider: () => void;
   private readonly offStaging: () => void;
+  private readonly offGitSettings: () => void;
+  private linkedHistoryProbe: Promise<boolean> | undefined;
 
   constructor(
     private readonly view: EditorView,
@@ -353,14 +371,18 @@ class HunkFetcher implements PluginValue {
   ) {
     this.schedule(30);
     this.unsub = useVcs.subscribe((s, prev) => {
-      if (s.version !== prev.version || s.available !== prev.available) this.schedule(60);
+      const repositoryChanged =
+        s.available !== prev.available ||
+        (s.roots !== prev.roots && repoOf(this.path, s.roots) !== repoOf(this.path, prev.roots));
+      if (repositoryChanged) this.linkedHistoryProbe = undefined;
+      const historyStatusChanged = hasNoCommits(s.byPath.get(this.path)) !== hasNoCommits(prev.byPath.get(this.path));
+      if (s.version !== prev.version || repositoryChanged || historyStatusChanged) this.schedule(60);
     });
     this.unsubProvider = useProjectVcs.subscribe(() => {
       ++this.seq;
       popupHooks?.docChanged(this.view);
-      clearPerforceEditorStatus(this);
-      clearGitBufferStatus(this);
-      if (editorHunks(this.view.state).length) this.view.dispatch({ effects: setHunksEffect.of([]) });
+      this.linkedHistoryProbe = undefined;
+      this.clearHunks();
       this.schedule(30);
     });
     this.offStaging = onStagingAreaChange(() => {
@@ -368,6 +390,14 @@ class HunkFetcher implements PluginValue {
       popupHooks?.docChanged(this.view);
       this.schedule(0);
     });
+    this.offGitSettings = onWorkflowSettingsChange(
+      (s) => [s.vcs.git.enabled, s.vcs.mappings],
+      () => {
+        this.linkedHistoryProbe = undefined;
+        this.view.dispatch({ effects: setLinkedHistory.of(false) });
+        this.schedule(0);
+      },
+    );
   }
 
   update(u: ViewUpdate) {
@@ -384,45 +414,63 @@ class HunkFetcher implements PluginValue {
   }
 
   async fetch(ticket: number) {
-    if (this.destroyed) return;
-    if (!isTauri()) {
-      if (editorHunks(this.view.state).length) this.view.dispatch({ effects: setHunksEffect.of([]) });
-      return;
-    }
-    const provider = useProjectVcs.getState().provider;
-    if (provider !== "git" && provider !== "perforce") {
-      clearPerforceEditorStatus(this);
-      clearGitBufferStatus(this);
-      if (editorHunks(this.view.state).length) this.view.dispatch({ effects: setHunksEffect.of([]) });
-      return;
-    }
-    const staging = provider === "git" && stagingAreaOn();
+    if (this.destroyed || ticket !== this.seq || !isTauri()) return;
+    const { available } = useVcs.getState();
+    const inRepository = available && !!repoOf(this.path);
+    const canProbe = !!useProject.getState().project && gitEnabled();
+    // Both positive and negative probes are reused on edits.
+    const probe = () =>
+      (this.linkedHistoryProbe ??= call(commands.vcsLinkedFileHasHistory(this.path)).catch(() => false));
+    const current = () => !this.destroyed && ticket === this.seq;
     try {
-      if (staging) await whenSynced(this.view);
-      if (this.destroyed || ticket !== this.seq) return;
-      const hunks =
-        provider === "perforce"
-          ? await invoke<LineHunk[]>("p4_line_hunks", { path: this.path, text: this.view.state.doc.toString() })
-          : staging
-            ? await stagingHunks(this.path)
-            : await call(commands.vcsLineHunks(this.path));
-      if (this.destroyed || ticket !== this.seq || useProjectVcs.getState().provider !== provider) return;
+      const { provider, choice } = useProjectVcs.getState();
       if (provider === "perforce") {
-        clearGitBufferStatus(this);
+        const hunks = await invoke<LineHunk[]>("p4_line_hunks", {
+          path: this.path,
+          text: this.view.state.doc.toString(),
+        });
+        if (!current()) return;
         setPerforceEditorStatus(this, this.path, hunks.length > 0);
-      } else {
-        clearPerforceEditorStatus(this);
-        setGitBufferStatus(this, this.path, hunks.length > 0);
+        this.view.dispatch({
+          effects: [setHunksEffect.of(hunks.map((h) => ({ ...h, source: "perforce" }))), setLinkedHistory.of(false)],
+        });
+        return;
       }
-      this.view.dispatch({ effects: setHunksEffect.of(hunks.map((h) => ({ ...h, source: provider }))) });
-      if (staging) popupHooks?.stagingChanged?.(this.view);
+      if (choice === "none" || provider === "ambiguous") {
+        this.clearHunks();
+        return;
+      }
+      const mayBeLinked = !inRepository || hasNoCommits(statusOf(this.path)) || !!this.linkedHistoryProbe;
+      let linked = canProbe && mayBeLinked && (await probe());
+      if (!current()) return;
+      if (!inRepository && !linked) {
+        this.clearHunks();
+        return;
+      }
+
+      await whenSynced(this.view);
+      if (!current()) return;
+      // Linked files and non-Git working copies use base markers, not the workspace's index.
+      const staging = !linked && stagingAreaOn() && hasIndex(this.path);
+      const staged = staging ? await stagingHunks(this.path) : null;
+      if (staging && !staged && canProbe) linked = await probe();
+      if (!current()) return;
+      const hunks = staged ?? (!staging || linked ? await call(commands.vcsLineHunks(this.path)) : []);
+      if (!current()) return;
+      if (provider === "git") setGitBufferStatus(this, this.path, hunks.length > 0);
+      this.view.dispatch({ effects: [setHunksEffect.of(hunks), setLinkedHistory.of(linked)] });
+      if (staged) popupHooks?.stagingChanged?.(this.view);
     } catch {
-      // Paths outside the repository etc.: no markers.
-      if (!this.destroyed && this.seq === ticket) clearPerforceEditorStatus(this);
-      if (!this.destroyed && this.seq === ticket) clearGitBufferStatus(this);
-      if (!this.destroyed && this.seq === ticket && editorHunks(this.view.state).length)
-        this.view.dispatch({ effects: setHunksEffect.of([]) });
+      if (current()) this.clearHunks();
     }
+  }
+
+  private clearHunks() {
+    clearPerforceEditorStatus(this);
+    clearGitBufferStatus(this);
+    const { state } = this.view;
+    if (editorHunks(state).length || hasLinkedHistory(state))
+      this.view.dispatch({ effects: [setHunksEffect.of([]), setLinkedHistory.of(false)] });
   }
 
   destroy() {
@@ -433,6 +481,7 @@ class HunkFetcher implements PluginValue {
     this.unsub();
     this.unsubProvider();
     this.offStaging();
+    this.offGitSettings();
   }
 }
 
@@ -500,7 +549,7 @@ export function laneMouseDown(view: EditorView, event: MouseEvent, path: string)
   if (!hunk || (deletedMarker && hunk.kind !== "deleted")) return false;
   event.preventDefault();
   event.stopPropagation();
-  showHunkPopup(view, hunk, path);
+  showHunkPopup(view, hunk, path, block.from);
   return true;
 }
 
@@ -519,6 +568,7 @@ export function changeMarkers(ctx: EditorDocContext): Extension {
   const path = ctx.path;
   return [
     hunkField,
+    linkedHistoryField,
     gutterLaneMarkers.compute([hunkField, foldState, changeMarkerDisplay], laneMarkers),
     scrollbarMarks.compute([hunkField, changeMarkerDisplay], scrollMarks),
     laneClicks(path),

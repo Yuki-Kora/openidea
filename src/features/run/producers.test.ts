@@ -1,7 +1,11 @@
+import disabledCargoTest from "../../../fixtures/rust-cargo-targets/tests/disabled.rs?raw";
+import declaredCargoTest from "../../../fixtures/rust-cargo-targets/tests/declared/case.rs?raw";
+import declaredCargoExample from "../../../fixtures/rust-cargo-targets/examples/aa/bb.rs?raw";
 import swiftXCTests from "../../../fixtures/swiftpm-app/Tests/TallyTests/TallyXCTests.swift?raw";
 import swiftTesting from "../../../fixtures/swiftpm-app/Tests/TallyTests/TallySwiftTests.swift?raw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as projectRoots from "@/platform/projectRoots";
+import { useBuildModel } from "@/platform/buildModel";
 import type { HierarchyItem, RunConfig } from "@/platform/ipc";
 import {
   innermostTarget,
@@ -12,6 +16,7 @@ import {
   produceDirectory,
   produceFile,
   produceFuzz,
+  projectJavaLauncher,
   shebang,
   shellWord,
   fileTargets,
@@ -25,6 +30,81 @@ import { BUILTIN_TYPES, formParams, withParams } from "./types";
 afterEach(() => clearInheritedMain());
 
 const ROOT = "/work/app";
+
+it("uses a declared Cargo source path for the run gutter and context action", () => {
+  const input = {
+    root: ROOT,
+    path: `${ROOT}/examples/aa/bb.rs`,
+    configs: [],
+    content: declaredCargoExample,
+    line: 0,
+    cargoTargets: () => [
+      { kind: "example" as const, name: "bb", packageName: "cargo-targets", manifestPath: `${ROOT}/Cargo.toml` },
+    ],
+  };
+  expect(fileTargets(input, input.content)).toMatchObject([{ kind: "main", line: 0 }]);
+  expect(produceContext(input, OPTIMISTIC)?.config).toMatchObject({
+    command: "cargo",
+    args: ["run", "--package", "cargo-targets", "--example", "bb"],
+  });
+  expect(
+    fileTargets({ ...input, path: `${ROOT}/examples/disabled.rs`, cargoTargets: () => [] }, input.content),
+  ).toEqual([]);
+});
+
+it("scopes a declared Cargo integration test to its actual target and test name", () => {
+  const input = {
+    root: ROOT,
+    path: `${ROOT}/tests/declared/case.rs`,
+    configs: [],
+    content: declaredCargoTest,
+    line: 1,
+    cargoTargets: () => [
+      {
+        kind: "test" as const,
+        name: "declared-test",
+        packageName: "cargo-targets",
+        manifestPath: `${ROOT}/Cargo.toml`,
+      },
+    ],
+  };
+  expect(fileTargets(input, input.content)).toMatchObject([{ kind: "test", line: 1 }]);
+  expect(
+    fileTargets({ ...input, path: `${ROOT}/tests/disabled.rs`, cargoTargets: () => [] }, disabledCargoTest),
+  ).toEqual([]);
+  expect(produceContext(input, OPTIMISTIC)?.config?.args).toEqual([
+    "test",
+    "--package",
+    "cargo-targets",
+    "--test",
+    "declared-test",
+    "--",
+    "declared_test",
+    "--exact",
+  ]);
+});
+it("offers Cargo targets from both packages that own the same source file", () => {
+  const path = `${ROOT}/b/src/main.rs`;
+  const choices = produceContextChoices(
+    {
+      root: ROOT,
+      path,
+      configs: [],
+      content: "fn main() {}",
+      line: 0,
+      cargoTargets: () => [
+        { kind: "bin", name: "shared", packageName: "b", manifestPath: `${ROOT}/b/Cargo.toml` },
+        { kind: "example", name: "shared", packageName: "a", manifestPath: `${ROOT}/a/Cargo.toml` },
+      ],
+    },
+    OPTIMISTIC,
+  );
+  expect(choices).toMatchObject([
+    { detail: "b", config: { cwd: "b", args: ["run", "--package", "b", "--bin", "shared"] } },
+    { detail: "a", config: { cwd: "a", args: ["run", "--package", "a", "--example", "shared"] } },
+  ]);
+  expect(new Set(choices.map((choice) => choice.config?.id)).size).toBe(2);
+});
 const superItem: Omit<HierarchyItem, "name" | "path"> = {
   kind: "class",
   detail: null,
@@ -234,6 +314,40 @@ describe("single-file producers (scratches)", () => {
       command: ".venv/bin/python",
       args: ["src/tasks/cli.py"],
       cwd: null,
+    });
+  });
+
+  it.each([
+    "C:/Tools/od/backend/venv/Scripts/python.exe",
+    "C:\\Tools\\od\\backend\\venv\\Scripts\\python.exe",
+    "\\\\server\\share/venv/Scripts/python.exe",
+    "/opt/venv/bin/python",
+  ])("Python: preserves the absolute interpreter %s for modules and scripts", (command) => {
+    const root = "C:/Tools/od";
+    const input = {
+      path: `${root}/backend/pkg/cli.py`,
+      root,
+      configs: [cfg({ id: "python:module:pkg", kind: "python", command, cwd: "backend", args: ["-m", "pkg"] })],
+    };
+    for (const tools of [ALL, { ...ALL, python: command }]) {
+      expect(run({ ...input, content: "from .models import TaskList\n" }, tools)).toMatchObject({
+        command,
+        args: ["-m", "pkg.cli"],
+        cwd: "backend",
+      });
+      expect(run({ ...input, content: "import argparse\n" }, tools)).toMatchObject({
+        command,
+        args: ["pkg/cli.py"],
+        cwd: "backend",
+      });
+    }
+  });
+
+  it.each(["C:/Tools/node.exe", "C:\\Tools\\node.exe"])("preserves the absolute shebang interpreter %s", (command) => {
+    expect(produceContext(scratch("tool", `#!${command} --no-warnings\n`), ALL)?.config).toMatchObject({
+      command,
+      args: ["--no-warnings", "tool"],
+      debugAdapter: "js-debug",
     });
   });
 
@@ -597,6 +711,70 @@ describe("single-file producers (scratches)", () => {
       ALL,
     )!;
     expect(ex.config).toMatchObject({ args: ["run", "--example", "demo"], name: "Run demo" });
+    // Cargo's multi-file targets: `<kind>/<name>/main.rs` at a package root is target `<name>`.
+    const with_ = (configs: RunConfig[], path: string, content = "fn main() {}") =>
+      produceContext({ path: `${ROOT}/${path}`, root: ROOT, configs, content }, ALL);
+    const at = (path: string, content?: string) => with_(cargo, path, content);
+    const mains = (configs: RunConfig[], path: string) =>
+      fileTargets({ path: `${ROOT}/${path}`, root: ROOT, configs }, "fn main() {}").filter((t) => t.kind === "main");
+    expect(at("src/bin/server/main.rs")!.config!.id).toBe("cargo:run:server");
+    expect(mains(cargo, "src/bin/server/main.rs")).toHaveLength(1);
+    // Only through the binary's own configuration: without one, no icon rather than another binary.
+    expect(at("src/bin/other/main.rs")).toBeNull();
+    expect(mains(cargo, "src/bin/other/main.rs")).toEqual([]);
+    const pkg = [
+      cfg({ id: "cargo:run:aaa", kind: "cargo", command: "cargo", args: ["run", "-p", "tool", "--bin", "aaa"] }),
+      cfg({ id: "cargo:run:tool:tool", kind: "cargo", command: "cargo", args: ["run", "-p", "tool", "--bin", "tool"] }),
+    ];
+    expect(with_(pkg, "src/bin/tool/main.rs")!.config!.id).toBe("cargo:run:tool:tool");
+    // Program arguments after `--` don't select the binary.
+    const passing = [
+      cfg({
+        id: "cargo:run:other",
+        kind: "cargo",
+        command: "cargo",
+        args: ["run", "--bin", "other", "--", "--bin", "tool"],
+      }),
+    ];
+    expect(with_(passing, "src/bin/tool/main.rs")).toBeNull();
+    expect(mains(passing, "src/bin/tool/main.rs")).toEqual([]);
+    // An id left over on a configuration edited to run another target doesn't select the binary either.
+    const run = (...args: string[]) => [
+      cfg({ id: "cargo:run:tool", kind: "cargo", command: "cargo", args: ["run", ...args] }),
+    ];
+    for (const args of [["--bin", "other"], ["--bin=other"], ["--example", "demo"], ["--example=demo"]]) {
+      expect(with_(run(...args), "src/bin/tool/main.rs")).toBeNull();
+      expect(mains(run(...args), "src/bin/tool/main.rs")).toEqual([]);
+    }
+    expect(with_(run(), "src/bin/tool/main.rs")!.config!.id).toBe("cargo:run:tool");
+    expect(with_(run("--", "--bin", "other"), "src/bin/tool/main.rs")!.config!.id).toBe("cargo:run:tool");
+    // A package nested in the project: detection appends its directory to the id.
+    const nested = [
+      cfg({
+        id: "cargo:run:tool:tools/helper",
+        kind: "cargo",
+        command: "cargo",
+        args: ["run"],
+        module: "tools/helper",
+      }),
+    ];
+    expect(with_(nested, "tools/helper/src/bin/tool/main.rs")!.config!.id).toBe("cargo:run:tool:tools/helper");
+    expect(mains(nested, "tools/helper/src/bin/tool/main.rs")).toHaveLength(1);
+    expect(with_(nested, "tools/helper/src/bin/helper/main.rs")).toBeNull();
+    // A package without that binary doesn't take an outer package's binary of the same name.
+    const outer = [
+      cfg({ id: "cargo:run:tool", kind: "cargo", command: "cargo", args: ["run", "-p", "app", "--bin", "tool"] }),
+      cfg({ id: "cargo:test:lib", kind: "cargo", command: "cargo", args: ["test", "-p", "lib"], module: "crates/lib" }),
+    ];
+    expect(with_(outer, "crates/lib/src/bin/tool/main.rs")).toBeNull();
+    expect(mains(outer, "crates/lib/src/bin/tool/main.rs")).toEqual([]);
+    expect(with_(outer, "crates/lib/examples/x/main.rs")!.config!.args).toEqual(["run", "-p", "lib", "--example", "x"]);
+    expect(at("examples/demo/main.rs")!.config).toMatchObject({ args: ["run", "--example", "demo"], name: "Run demo" });
+    // Its test icon runs `cargo test` unnarrowed: a `[[test]]` may name the directory form otherwise.
+    expect(at("tests/it/main.rs", "#[test]\nfn works() {}\n")!.config!.args).toEqual(["test"]);
+    // Other files of such a directory are its modules, not targets.
+    expect(at("examples/demo/util.rs")).toBeNull();
+    expect(at("tests/it/util.rs", "#[test]\nfn works() {}\n")?.config?.args ?? []).not.toContain("--test");
     expect(
       produceContext({ path: `${ROOT}/src/lib.rs`, root: ROOT, configs: cargo, content: "pub fn x() {}" }, ALL),
     ).toBeNull();
@@ -605,6 +783,55 @@ describe("single-file producers (scratches)", () => {
       ALL,
     )!;
     expect(test.config).toMatchObject({ command: "cargo", args: ["test", "--", "works", "--exact"], name: "works" });
+  });
+
+  it("Rust directory targets belong to the innermost detected package", () => {
+    const member = (pkg: string, module: string, extra: string[] = []) => [
+      cfg({
+        id: `cargo:run:${pkg}`,
+        kind: "cargo",
+        command: "cargo",
+        args: ["run", "-p", pkg, "--bin", pkg, ...extra],
+        module,
+      }),
+      cfg({
+        id: `cargo:test:${pkg}`,
+        kind: "cargo",
+        command: "cargo",
+        args: ["test", "-p", pkg],
+        module,
+        isTest: true,
+      }),
+    ];
+    const workspace = [
+      cfg({ id: "cargo:test", kind: "cargo", command: "cargo", args: ["test", "--workspace"], isTest: true }),
+      cfg({ id: "cargo:build", kind: "cargo", command: "cargo", args: ["build", "--workspace"] }),
+    ];
+    const at = (configs: RunConfig[], path: string, content = "fn main() {}") =>
+      produceContext({ path: `${ROOT}/${path}`, root: ROOT, configs, content }, ALL)?.config?.args ?? null;
+    // A package under `src/bin/` keeps main's targets, and its own directory forms.
+    const nested = [...member("tool", "src/bin/tool"), ...workspace];
+    expect(at(nested, "src/bin/tool/tests/api.rs", "#[test]\nfn works() {}\n")).toEqual([
+      "test",
+      "-p",
+      "tool",
+      "--test",
+      "api",
+    ]);
+    expect(at(nested, "src/bin/tool/examples/api.rs")).toEqual(["run", "-p", "tool", "--example", "api"]);
+    expect(at(nested, "src/bin/tool/examples/demo/main.rs")).toEqual(["run", "-p", "tool", "--example", "demo"]);
+    // A package at `examples/api/`: its `main.rs` is not the root's example `api`.
+    const inExamples = [...member("app", ""), ...member("api", "examples/api"), ...workspace];
+    expect(at(inExamples, "examples/api/main.rs")).toBeNull();
+    expect(at(inExamples, "examples/demo/main.rs")).toEqual(["run", "-p", "app", "--example", "demo"]);
+    // Not at a package root: `src/src/bin/tool/main.rs` is a module.
+    expect(at(nested, "src/src/bin/tool/main.rs")).toBeNull();
+    // A virtual workspace root is no package: its `examples/x/main.rs` gets nothing; a member's does.
+    const virtual = [...member("a", "crates/a"), ...workspace];
+    expect(at(virtual, "examples/x/main.rs")).toBeNull();
+    expect(at(virtual, "crates/a/examples/x/main.rs")).toEqual(["run", "-p", "a", "--example", "x"]);
+    // A package folder named `examples`: `hello/main.rs` in it is not an example.
+    expect(at([...member("examples", "crates/examples"), ...workspace], "crates/examples/hello/main.rs")).toBeNull();
   });
 
   it("Java: java <File>.java outside a build project; the Application configuration inside", () => {
@@ -625,6 +852,27 @@ describe("single-file producers (scratches)", () => {
     )!;
     expect(p.config).toMatchObject({ kind: "application", name: "Hi" });
     expect(p.config!.args.at(-1)).toBe("demo.Hi");
+  });
+
+  it("Java: a single file runs and compiles on the Project JDK, not the java on the PATH", () => {
+    const src = "public class Hi {\n  public static void main(String[] args) {}\n}";
+    // No `java` on the PATH: the Project JDK alone is enough.
+    const jdk: ToolEnv = { ...env({}, { windows: true }), java: "C:/jdk6/bin/java.exe" };
+    expect(run(scratch("Hi.java", src), jdk)).toMatchObject({ command: "C:/jdk6/bin/java.exe", args: ["Hi.java"] });
+    // The `javac` of the same JDK compiles a main class the source launcher would not pick.
+    const two = "class Parent {}\npublic class Test {\n  public static void main(String[] args) {}\n}\n";
+    const compiled = produceContext(scratch("Test.java", two), jdk)!.config!;
+    expect(compiled.command).toContain("C:/jdk6/bin/javac.exe -g");
+    expect(compiled.command).toMatch(/C:\/jdk6\/bin\/java\.exe -cp \S+ Test$/);
+    // A JDK setting is a home, its `bin`, or the launcher; relative to the project root.
+    expect(projectJavaLauncher("D:\\ProgramData\\java\\jdk-6u45", ROOT, true)).toBe(
+      "D:/ProgramData/java/jdk-6u45/bin/java.exe",
+    );
+    expect(projectJavaLauncher("/opt/jdk-17/bin", null, false)).toBe("/opt/jdk-17/bin/java");
+    expect(projectJavaLauncher("/opt/jdk-17/bin/java", null, false)).toBe("/opt/jdk-17/bin/java");
+    expect(projectJavaLauncher("tools/jdk", ROOT, false)).toBe("/work/app/tools/jdk/bin/java");
+    expect(projectJavaLauncher("C:/", ROOT, true)).toBe("C:/bin/java.exe");
+    expect(projectJavaLauncher("  ", ROOT, false)).toBeNull();
   });
 
   it("Java: a main class after another top-level class compiles with javac, then runs with java -cp", () => {
@@ -655,6 +903,10 @@ describe("single-file producers (scratches)", () => {
       command: "/bin/java",
       args: ["Hi.java"],
     });
+    // A type declared before the top-level main is a member of the implicit class, not the launch class.
+    const compact = scratch("Hi.java", "enum Day { MONDAY }\n\nvoid main() {\n  IO.println(Day.MONDAY);\n}\n");
+    expect(run(compact)).toMatchObject({ command: "/bin/java", args: ["Hi.java"] });
+    expect(run({ ...compact, line: 2 })).toMatchObject({ command: "/bin/java", args: ["Hi.java"] });
   });
 
   it("Java: the gutter runs the main class it marks, nested ones and those of a JDK on Windows too", () => {
@@ -873,6 +1125,17 @@ describe("single-file producers (scratches)", () => {
     expect(cpp.debug!.config.debugAdapter).toBe("lldb-dap");
     expect(c.debug!.config.debugAdapter).toBe("lldb-dap");
     expect(produceContext(scratch("lib.c", "int add(int a, int b);"), ALL)).toBeNull();
+  });
+
+  it("C / C++: pass the detected macOS SDK to clang so it finds the system headers", () => {
+    const sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+    const mac = env({ clang: null, "clang++": null, rustc: null }, { macosSysroot: sdk });
+    const c = produceContext(scratch("a.c", "int main(void) { return 0; }"), mac)!;
+    expect(c.config!.command).toContain(`clang -g -isysroot ${sdk} -o `);
+    const cpp = produceContext(scratch("a.cpp", "int main() {}"), mac)!;
+    expect(cpp.config!.command).toContain(`clang++ -g -std=c++17 -isysroot ${sdk} -o `);
+    // The SDK is only a C/C++ compiler flag; other compiled languages keep their own flags.
+    expect(produceContext(scratch("a.rs", "fn main() {}"), mac)!.config!.command).not.toContain("-isysroot");
   });
 
   it("compiled binaries of same-named files in different directories don't collide", () => {
@@ -1173,6 +1436,100 @@ describe("project producers", () => {
     expect(
       produceDirectory({ path: `${ROOT}/shop/api/src/test/java`, root: ROOT, configs: nested })!.config!.args,
     ).toEqual([":api:test"]);
+  });
+
+  // The `test` task finds no test of another source set ("No tests found for given includes").
+  it("Gradle: a test suite's class, method, file and folder run the Test task of its source set", () => {
+    const gradle = [cfg({ id: "gradle:test", kind: "gradle", command: "./gradlew", args: ["test"], isTest: true })];
+    const task = (name: string, ...folders: string[]) => ({ name, sourceFolders: folders });
+    const project = (path: string, dir: string, testTasks?: ReturnType<typeof task>[]) => ({
+      path,
+      name: path,
+      dir,
+      buildFile: null,
+      tasks: [],
+      build: null,
+      testTasks,
+    });
+    // As Gradle reports them after a sync: a JVM test suite and a plain source set with its own Test task.
+    const reported = [
+      project(":", "", [task("test", "src/test/java"), task("integrationTest", "src/integrationTest/java")]),
+      project(":app", "app", [
+        task("test", "app/src/test/java"),
+        task("integrationTest", "app/src/integrationTest/java", "app/src/integrationTest/kotlin"),
+        task("functionalTest", "app/src/functionalTest/java"),
+      ]),
+    ];
+    const sync = (projects: ReturnType<typeof project>[]) =>
+      useBuildModel.setState({
+        model: {
+          maven: null,
+          sbt: [],
+          gradle: [
+            {
+              dir: "",
+              projects,
+              javaVersion: null,
+              command: "gradle",
+              env: {},
+              syncedAt: 1,
+              stale: false,
+              syncError: null,
+            },
+          ],
+        },
+      } as never);
+    const content =
+      "package demo;\n\nimport org.junit.jupiter.api.Test;\n\nclass GreeterIT {\n  @Test\n  void greets() {\n  }\n}\n";
+    const input = (path: string, line?: number): ContextInput => ({
+      path: `${ROOT}/${path}`,
+      root: ROOT,
+      configs: gradle,
+      content,
+      line,
+    });
+    const folder = (path: string) =>
+      produceDirectory({ path: `${ROOT}/${path}`, root: ROOT, configs: gradle })!.config!;
+    try {
+      sync(reported);
+      const file = "app/src/integrationTest/java/demo/GreeterIT.java";
+      expect(produceContext(input(file, 6), ALL)!.config!.args).toEqual([
+        ":app:integrationTest",
+        "--tests",
+        "demo.GreeterIT.greets",
+      ]);
+      expect(produceContext(input(file, 4), ALL)!.config!.args).toEqual([
+        ":app:integrationTest",
+        "--tests",
+        "demo.GreeterIT",
+      ]);
+      expect(produceFile(input(file), ALL)!.config).toMatchObject({
+        cwd: null,
+        args: [":app:integrationTest", "--tests", "*GreeterIT"],
+      });
+      expect(produceFile(input("app/src/functionalTest/java/demo/GreeterIT.java"), ALL)!.config!.args).toEqual([
+        ":app:functionalTest",
+        "--tests",
+        "*GreeterIT",
+      ]);
+      expect(folder("app/src/integrationTest/kotlin")).toMatchObject({
+        name: "All Tests",
+        args: [":app:integrationTest"],
+      });
+      expect(folder("app/src/integrationTest/java/demo").args).toEqual([":app:integrationTest", "--tests", "demo.*"]);
+      // The root project's own suite keeps the task unqualified, like `test`.
+      expect(produceFile(input("src/integrationTest/java/demo/GreeterIT.java"), ALL)!.config!.args).toEqual([
+        "integrationTest",
+        "--tests",
+        "*GreeterIT",
+      ]);
+      expect(produceFile(input("app/src/test/java/demo/GreeterIT.java"), ALL)!.config!.args[0]).toBe(":app:test");
+      // Before Gradle reports its tasks, `test` stays the guess.
+      sync(reported.map((p) => ({ ...p, testTasks: undefined })));
+      expect(produceFile(input(file), ALL)!.config!.args[0]).toBe(":app:test");
+    } finally {
+      useBuildModel.setState({ model: null } as never);
+    }
   });
 });
 
@@ -1565,10 +1922,39 @@ describe("CMake file context", () => {
       produceContextChoices({ ...input, configs: [configure, native, second] }, OPTIMISTIC).map((p) => p.config?.id),
     ).toEqual([native.id, second.id]);
   });
+  it("puts gutter tests on a test executable's sources and runs one test with its filter", () => {
+    const tests = cfg({
+      ...native,
+      id: "cmake:profile:target:unit",
+      name: "unit",
+      isTest: true,
+      testRunner: "gtest",
+      params: { cmakeSources: "test/math_test.cpp" },
+    });
+    const content = "#include <gtest/gtest.h>\n\nTEST(Math, Adds) {\n  EXPECT_EQ(2, 1 + 1);\n}\n";
+    const testInput = { ...input, path: "/p/test/math_test.cpp", configs: [configure, native, tests], content };
+    expect(fileTargets(testInput, content)).toEqual([
+      { line: 2, kind: "test", name: "Math.Adds", path: ["Math", "Adds"] },
+    ]);
+    // Not built into a test executable: no test icons.
+    expect(fileTargets({ ...testInput, configs: [configure, native] }, content)).toEqual([]);
+    const p = produceContext({ ...testInput, line: 3 }, OPTIMISTIC);
+    expect(p?.scope).toBe("element");
+    expect(p?.config).toMatchObject({
+      id: "context:target:cmake:profile:target:unit:test/math_test.cpp:Math/Adds",
+      name: "Math.Adds",
+      command: "/p/build/app",
+      args: ["--gtest_filter=Math.Adds"],
+      testRunner: "gtest",
+      isTest: true,
+    });
+    // The whole file: the executable with every test.
+    expect(produceFile({ ...testInput, line: undefined }, OPTIMISTIC)?.config).toEqual(tests);
+  });
   it("never compiles a CMake source as a standalone file when the target is unknown", () => {
     const p = produceContext({ ...input, configs: [configure] }, OPTIMISTIC);
     expect(p?.config).toBeUndefined();
-    expect(p?.missing?.body).toContain("CMake Configure");
+    expect(p?.missing?.body).toContain("Reload CMake Project");
   });
 });
 
@@ -1676,4 +2062,86 @@ it("nested Ruby scripts use their own source paths relative to their cwd", () =>
   } finally {
     spy.mockRestore();
   }
+});
+
+it("gutter targets and context of a ScalaTest file run its suite and one test on sbt", () => {
+  const content = [
+    "package com.acme.calc", // 0
+    "import org.scalatest.funsuite.AnyFunSuite", // 1
+    "", // 2
+    "class CalcTest extends AnyFunSuite {", // 3
+    '  test("adds numbers") {', // 4
+    "    assert(1 + 1 === 2)", // 5
+    "  }", // 6
+    "}", // 7
+  ].join("\n");
+  const input: ContextInput = {
+    root: ROOT,
+    path: `${ROOT}/src/test/scala/CalcTest.scala`,
+    configs: [cfg({ id: "sbt:test", kind: "sbt", command: "sbt", args: ["test"], isTest: true })],
+    content,
+    line: 4,
+  };
+  // The gutter's targets…
+  expect(fileTargets(input, content).map((t) => [t.kind, t.path.join("/")])).toEqual([
+    ["suite", "CalcTest"],
+    ["test", "CalcTest/adds numbers"],
+  ]);
+  // …and the context at the test produce the same run: sbt's `testOnly` with ScalaTest's filter.
+  expect(produceContext(input, OPTIMISTIC)?.config?.args).toEqual([
+    'testOnly com.acme.calc.CalcTest -- -t "adds numbers"',
+  ]);
+});
+
+it("scopes one sbt command to the closest model project, even with different file and class names", () => {
+  const content = [
+    "package calc",
+    "class First extends munit.FunSuite {",
+    "  /*",
+    '  test("comment") {}',
+    "  */",
+    '  test("a.b (1)") {}',
+    "}",
+    "class Other extends org.scalatest.funsuite.AnyFunSuite {",
+    '  test("adds 1") {}',
+    "}",
+  ].join("\n");
+  const input = {
+    root: ROOT,
+    path: ROOT + "/libs/core/src/test/scala/First.scala",
+    content,
+    configs: [cfg({ id: "sbt:test", kind: "sbt", command: "./sbt", args: ["test"], isTest: true })],
+  };
+  const previous = useBuildModel.getState().model;
+  try {
+    useBuildModel.setState({
+      model: {
+        maven: null,
+        gradle: [],
+        sbt: [
+          { dir: "", command: "./sbt", version: null, projects: [{ dir: "libs/core", id: "engine", root: false }] },
+        ],
+      },
+    });
+    expect(fileTargets(input, content).map((t) => t.line)).toEqual([1, 5, 7, 8]);
+    expect(produceContext({ ...input, line: 5 }, OPTIMISTIC)?.config?.args).toEqual([
+      'engine/testOnly calc.First -- "calc.First.a.b (1)"',
+    ]);
+    expect(produceContext({ ...input, line: 8 }, OPTIMISTIC)?.config?.args).toEqual([
+      'engine/testOnly calc.Other -- -t "adds 1"',
+    ]);
+  } finally {
+    useBuildModel.setState({ model: previous });
+  }
+});
+
+it("does not fall back to a file run for an unfilterable Scala test", () => {
+  const input = {
+    root: ROOT,
+    path: ROOT + "/src/test/scala/CalcTest.scala",
+    content: 'class CalcTest {\n  test("unknown") {}\n}',
+    line: 1,
+    configs: [cfg({ id: "sbt:test", kind: "sbt", command: "sbt", args: ["test"], isTest: true })],
+  };
+  expect(produceContext(input, OPTIMISTIC)).toBeNull();
 });

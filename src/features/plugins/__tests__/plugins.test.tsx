@@ -7,7 +7,13 @@ import type { Consent, InstallPreview, MarketPlugin, PluginInfo, ProjectInfo } f
 import { _setActiveEditor } from "@/editor/api";
 import { executeAction, executeActionFrom, getAction, registerAction } from "@/platform/actions";
 import { useProject } from "@/platform/project";
-import { pluginThemeRef, useContributedIconThemes } from "@/platform/themes";
+import {
+  contributedScheme,
+  pluginSchemeRef,
+  pluginThemeRef,
+  useContributedIconThemes,
+  useContributedSchemes,
+} from "@/platform/themes";
 import { ContextMenuHost, hideContextMenu } from "@/ui";
 import { InputDialogsHost } from "@/workbench/inputDialogs";
 import { MessagesHost } from "@/workbench/messages";
@@ -15,13 +21,16 @@ import {
   searchCategories,
   onEndpointsChanged,
   provideNotificationService,
+  registerSettingsPage,
   searchEndpoints,
+  useContributions,
   type NotificationService,
 } from "@/workbench/contributions";
 import { applyThemeAttributes, previewTheme, useThemeOverride } from "@/workbench/theme";
 import { createMemoryPluginsBackend, sampleCatalog, setPluginsBackend, type PluginsBackend } from "../backend";
 import {
   applyPluginTheme,
+  expireInstalledUpdates,
   followThemeSetting,
   PLUGIN_THEME_STYLE_ID,
   handlePluginEvent,
@@ -29,9 +38,11 @@ import {
   pluginActionId,
   startPluginBridge,
   syncProjection,
+  trackPluginTheme,
 } from "../bridge";
 import { iconResolver, selectedIconTheme, useIconThemes } from "../iconThemes";
 import { markerIcon, placeMarkers } from "../lineMarkerGutter";
+import { IconThemesDetails } from "../corePoints";
 import { SecretsDetails } from "../secrets";
 import { handleRuntimeEvent, startRuntimeUi, statusMenuItems, usePluginStatusItems } from "../runtimeUi";
 import { evaluateWhen, getContext } from "@/platform/context";
@@ -41,7 +52,7 @@ import { defineBuiltinUiPoints } from "../points";
 import { clearUiContributions, defineUiPoint, syncUiContributions } from "../projection";
 import { catalogState, filterCatalog, filterPlugins, NO_REPOSITORY, PluginsPage } from "../PluginsPage";
 import { ConsentDialogHost, capabilityDescription, provideConsentDialog } from "../consent";
-import { useI18n } from "@/platform/i18n";
+import { setLocale, useI18n } from "@/platform/i18n";
 import {
   adoptIconTheme,
   compareVersions,
@@ -53,6 +64,7 @@ import {
   setAllInstalledEnabled,
   setConsentPrompt,
   setPluginEnabled,
+  syncPluginsAcrossWindows,
   usePlugins,
   type ConsentRequest,
 } from "../store";
@@ -135,6 +147,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearUiContributions();
+  useContributedSchemes.setState({ schemes: [] });
   undefinePoints();
   setConsentPrompt(null);
   setPluginsBackend(null);
@@ -206,10 +219,17 @@ describe("plugin actions", () => {
       decl: { id, title: `T ${id}`, ...extra },
     });
     syncUiContributions(
-      [cmd("a", "go"), cmd("a", "when", { when: "editorFocus", category: "Cat" }), cmd("gone", "x")],
+      [
+        cmd("a", "go"),
+        cmd("a", "when", { when: "editorFocus", category: "Cat" }),
+        cmd("a", "plumbing", { hidden: true }),
+        cmd("gone", "x"),
+      ],
       [plugin({ id: "a", name: "Alpha" })],
     );
     expect(getAction("plugin.a.go")).toMatchObject({ title: "T go", category: "Alpha", indicatesRunning: true });
+    expect(getAction("plugin.a.go")?.hidden).toBe(false);
+    expect(getAction("plugin.a.plumbing")?.hidden).toBe(true);
     expect(getAction("plugin.a.when")).toMatchObject({ when: "editorFocus", category: "Cat" });
     expect(getAction("plugin.gone.x")).toBeUndefined();
     expect(pluginActionId("p", "c.d")).toBe("plugin.p.c.d");
@@ -424,6 +444,66 @@ describe("store", () => {
     }
   });
 
+  it("offers a plugin theme's editor colours as a color scheme, and withdraws them with the plugin", async () => {
+    const id = pluginSchemeRef("theme-harbor-night", "harbor-night");
+    const stop = syncProjection();
+    try {
+      await refreshPlugins();
+      await waitFor(() =>
+        expect(contributedScheme(id)).toMatchObject({
+          label: "Harbor Night",
+          kind: "dark",
+          origin: "Harbor Night Theme",
+        }),
+      );
+      expect(contributedScheme(id)?.tokens["--syn-keyword"]).toBe("#e0a46e");
+    } finally {
+      stop();
+    }
+    expect(contributedScheme(id)).toBeUndefined();
+  });
+
+  it("restyles the selected plugin theme in place when its plugin reloads with new tokens", async () => {
+    const stop = [syncProjection(), followThemeSetting(), trackPluginTheme()];
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {});
+    try {
+      useProject.setState({ settings: { appearance: { theme: "plugin:theme-harbor-night/harbor-night" } } as never });
+      await refreshPlugins();
+      await waitFor(() => expect(usePlugins.getState().activeTheme?.theme.id).toBe("harbor-night"));
+      expect(document.getElementById(PLUGIN_THEME_STYLE_ID)?.textContent).toContain("--bg-frame: #1f252e");
+
+      // A reload swaps the contribution: the host announces the new theme and the list follows.
+      const snapshot = await backend.list();
+      const edit = <T extends { tokens?: Record<string, string> }>(t: T): T => ({
+        ...t,
+        tokens: { ...t.tokens, "--bg-frame": "#123456" },
+      });
+      const reloaded = {
+        ...snapshot,
+        ui: snapshot.ui.map((c) => (c.point === "themes" ? { ...c, decl: edit(c.decl as never) } : c)),
+        activeTheme: { ...snapshot.activeTheme!, theme: edit(snapshot.activeTheme!.theme) },
+      };
+      const setTheme = vi.spyOn(backend, "setTheme");
+      setPluginsBackend({ ...backend, list: async () => reloaded });
+      observer.observe(root, { attributes: true, attributeOldValue: true, attributeFilter: ["data-plugin-theme"] });
+      handlePluginEvent({ type: "themeChanged", theme: reloaded.activeTheme });
+      expect(document.getElementById(PLUGIN_THEME_STYLE_ID)?.textContent).toContain("--bg-frame: #123456");
+      await refreshPlugins();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(document.getElementById(PLUGIN_THEME_STYLE_ID)?.textContent).toContain("--bg-frame: #123456");
+      expect(setTheme).not.toHaveBeenCalled();
+      // The theme attribute was never dropped on the way (no flash to the built-in theme).
+      expect(observer.takeRecords().every((r) => r.oldValue === "theme-harbor-night/harbor-night")).toBe(true);
+      expect(usePlugins.getState().activeTheme?.theme.tokens["--bg-frame"]).toBe("#123456");
+    } finally {
+      observer.disconnect();
+      stop.forEach((s) => s());
+      useProject.setState({ settings: null as never });
+    }
+  });
+
   it("leaves a theme another window selected alone until this window's settings change", async () => {
     const stop = [syncProjection(), followThemeSetting()];
     try {
@@ -487,6 +567,19 @@ describe("store", () => {
     setPluginsBackend(createMemoryPluginsBackend([], sampleCatalog()));
     expect(await installFromDisk("plugins/hello")).toBeNull();
     expect(usePlugins.getState().plugins).toEqual([]);
+  });
+
+  it.each([true, false])("releases the preview after the consent dialog closes (accepted: %s)", async (accepted) => {
+    const backend = createMemoryPluginsBackend([], sampleCatalog());
+    const releasePackagePreview = vi.fn(async () => {});
+    setPluginsBackend({ ...backend, releasePackagePreview });
+    setConsentPrompt(async () => {
+      expect(releasePackagePreview).not.toHaveBeenCalled();
+      return accepted ? { optional: [] } : null;
+    });
+
+    expect(await installFromDisk("plugins/hello")).toBe(accepted ? "hello" : null);
+    expect(releasePackagePreview).toHaveBeenCalledExactlyOnceWith("plugins/hello");
   });
 
   it("filters by name, id, author and contribution", () => {
@@ -588,6 +681,7 @@ describe("bridge events", () => {
           path: "/p/a.txt",
           language: "plaintext",
           selections: [{ start: { line: 1, col: 0 }, end: { line: 1, col: 4 } }],
+          visibleLines: [0, 1],
         },
         [],
       ],
@@ -665,6 +759,78 @@ describe("bridge events", () => {
     handleRuntimeEvent({ type: "windowStatusItemChanged", pluginId: "scope", id: "state", item: null });
     expect(usePluginStatusItems.getState().items.get("scope/state")?.item.text).toBe("updated");
     handleRuntimeEvent({ type: "statusItemChanged", pluginId: "scope", id: "state", item: null });
+  });
+
+  it("renders icon-only declared status items and keeps the icon across runtime updates", async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
+    setPluginsBackend({
+      ...backend,
+      assets: vi.fn(async (_id: string, prefix: string): Promise<[string, string][]> =>
+        prefix === "statusBarIcon/tool/" ? [[`${prefix}light`, svg]] : [],
+      ),
+    });
+    usePlugins.setState({
+      plugins: [plugin({ id: "acme", name: "Acme" })],
+      ui: [
+        {
+          pluginId: "acme",
+          point: "statusBar",
+          key: "tool",
+          decl: {
+            id: "tool",
+            text: "",
+            icon: "icons/tool.svg",
+            tooltip: "Acme Tool",
+            command: "open",
+            align: "right",
+            priority: 90,
+          },
+        },
+      ],
+    });
+    const stopProjection = syncProjection();
+    const stopRuntime = startRuntimeUi();
+    try {
+      const entry = useContributions.getState().statusItems.get("plugin.acme/tool");
+      expect(entry).toBeDefined();
+      const StatusComponent = entry!.component;
+      render(<StatusComponent />);
+      const button = screen.getByRole("button", { name: "Acme Tool" });
+      await waitFor(() => expect(button.querySelector("svg circle")).not.toBeNull());
+      expect(button.textContent).toBe("");
+
+      act(() => {
+        handleRuntimeEvent({
+          type: "statusItemChanged",
+          pluginId: "acme",
+          id: "tool",
+          item: {
+            text: "",
+            tooltip: "Acme Running",
+            command: "open",
+            menu: [{ kind: "action", label: "Open Panel", description: null, command: "open", argument: null }],
+          },
+        });
+      });
+      expect(screen.getByRole("button", { name: "Acme Running" }).textContent).toBe("");
+      expect(button.querySelector("svg circle")).not.toBeNull();
+
+      act(() => {
+        handleRuntimeEvent({
+          type: "statusItemChanged",
+          pluginId: "acme",
+          id: "tool",
+          item: { text: "04:59", tooltip: "Acme Timer", command: "open" },
+        });
+      });
+      const withText = screen.getByRole("button", { name: "Acme Timer" });
+      expect(withText.textContent).toBe("04:59");
+      expect(withText.querySelector("svg circle")).not.toBeNull();
+    } finally {
+      handleRuntimeEvent({ type: "statusItemChanged", pluginId: "acme", id: "tool", item: null });
+      stopRuntime();
+      stopProjection();
+    }
   });
 
   it("executes host command requests through actions and returns plugin command results", async () => {
@@ -765,6 +931,7 @@ describe("plugin prompts", () => {
           kind: "quickPick",
           title: "Pick targets",
           multiple: true,
+          anchor: null,
           items: [
             { key: "a", label: "Alpha", description: null },
             { key: "b", label: "Beta", description: "second" },
@@ -1262,6 +1429,95 @@ describe("secrets", () => {
     await waitFor(() => expect(screen.getByText("Not set")).toBeInTheDocument());
     expect(await backend.secrets("ai")).toEqual([]);
   });
+  it("translates plugin headings, badges and permissions on locale changes, preserving plugin text", async () => {
+    const review = plugin({
+      id: "review",
+      name: "Settings",
+      status: "inactive",
+      depends: [{ id: "base", name: "Base", version: null, optional: false, state: "missing" }],
+      capabilities: [
+        {
+          id: "project.read",
+          risk: "low",
+          description: "Read files in the open project",
+          optional: false,
+          granted: true,
+        },
+        {
+          id: "editor.write",
+          risk: "medium",
+          description: "Change text in the editor",
+          optional: false,
+          granted: true,
+        },
+        {
+          id: "fs.read:Log",
+          risk: "high",
+          description: "Read files under Log, outside the project",
+          optional: false,
+          granted: true,
+        },
+      ],
+      contributions: [
+        { point: "secrets", label: "Token" },
+        { point: "languages", label: "Review" },
+        { point: "Log", label: "Refresh" },
+      ],
+    });
+    const ui = [{ pluginId: review.id, point: "secrets", key: "token", decl: { name: "token", label: "Token" } }];
+    setPluginsBackend({ ...backend, list: async () => ({ plugins: [review], activeTheme: null, ui }) });
+    render(<PluginsPage initialTab="installed" />);
+    expect(await screen.findByRole("heading", { name: "Secrets" })).toBeVisible();
+    try {
+      await act(() => setLocale("zh"));
+      const details = within(screen.getByLabelText("Settings 详细信息"));
+      for (const text of [
+        "已启用",
+        "未安装",
+        "低",
+        "中",
+        "高",
+        "读取当前项目中的文件",
+        "修改编辑器中的文本",
+        "读取项目外 Log 下的文件",
+      ]) {
+        expect(details.getByText(text)).toBeVisible();
+      }
+      for (const name of ["密钥", "权限", "语言", "Log"]) {
+        const region = screen.getByRole("region", { name });
+        expect(within(region).getByRole("heading", { name })).toBeVisible();
+      }
+      expect(screen.getByRole("list", { name: "密钥" })).toBeVisible();
+      expect(screen.getByRole("heading", { name: "Settings" })).toBeVisible();
+      expect(screen.getByText("Refresh")).toBeVisible();
+      expect(within(screen.getByRole("list", { name: "已安装的插件" })).getByText("已安装")).toBeVisible();
+    } finally {
+      await act(() => setLocale("en"));
+    }
+    expect(screen.getByText("Enabled")).toBeVisible();
+    expect(screen.getByText("Low")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Secrets" })).toBeVisible();
+  });
+
+  it("translates plugin permission templates without translating their arguments", async () => {
+    try {
+      await setLocale("zh");
+      for (const [id, expected] of [
+        ["net:Settings", "连接到 Settings（从项目所在的计算机）"],
+        ["net:setting:Settings", "连接到 `Settings` 设置中指定的主机（从项目所在的计算机）"],
+        ["net.http:setting:Settings", "通过未加密的 HTTP 连接到 `Settings` 设置中指定的主机（从项目所在的计算机）"],
+        ["process:Run", "运行 Run — 等同于在此计算机上运行任意代码"],
+        ["fs.write:Log", "修改项目外 Log 下的文件"],
+      ] as const) {
+        expect(capabilityDescription({ id, description: "", risk: "high", granted: false, optional: false })).toBe(
+          expected,
+        );
+      }
+    } finally {
+      await setLocale("en");
+    }
+  });
+
   it("shows a declared secret on the plugin's details page", async () => {
     const ai = plugin({ id: "ai", name: "AI Commit", contributions: [{ point: "secrets", label: "API key" }] });
     const snapshot = {
@@ -1360,7 +1616,7 @@ describe("marketplace", () => {
     expect(asked[0]).toMatchObject({ pluginId: "hello", kind: "install" });
   });
 
-  it("lists community plugins before the examples, selects the first and installs from a row", async () => {
+  it("lists featured and all plugins, selects the first and installs from a row", async () => {
     setConsentPrompt(async () => ({ optional: [] }));
     const entry = (id: string, name: string, more: object = {}) => ({
       id,
@@ -1382,7 +1638,6 @@ describe("marketplace", () => {
       ...createMemoryPluginsBackend([], sampleCatalog()),
       marketUrl: async () => "https://plugins.example/index.json",
       market: async () => [
-        entry("openidea.sample", "Sample"),
         entry("acme.rare", "Rare", { downloads: 2 }),
         entry("acme.popular", "Popular", { downloads: 1500, featured: true, publisherName: "Acme Inc." }),
       ],
@@ -1394,16 +1649,14 @@ describe("marketplace", () => {
     const user = userEvent.setup();
     render(<PluginsPage />);
     const list = await screen.findByRole("list", { name: "Available plugins" });
-    await waitFor(() => expect(within(list).getByText("Examples")).toBeInTheDocument());
+    await waitFor(() => expect(within(list).getByText("All Plugins")).toBeInTheDocument());
     const headers = within(list)
-      .getAllByText(/^(Featured|All Plugins|Examples|Local)$/)
+      .getAllByText(/^(Featured|All Plugins|Local)$/)
       .map((h) => h.textContent);
-    expect(headers).toEqual(["Featured", "All Plugins", "Examples", "Local"]);
+    expect(headers).toEqual(["Featured", "All Plugins", "Local"]);
     // The first listed plugin is shown without a click.
     expect(screen.getByRole("heading", { name: "Popular" })).toBeInTheDocument();
     expect(screen.getByText("Signed by:").nextElementSibling).toHaveTextContent("Acme Inc.");
-    await user.click(within(list).getByText("Sample"));
-    expect(screen.getByRole("note")).toHaveTextContent("not maintained as a product");
     await user.click(within(list).getByRole("button", { name: "Install Rare" }));
     await waitFor(() => expect(downloads).toEqual(["acme.rare"]));
   });
@@ -1637,7 +1890,7 @@ describe("marketplace", () => {
           capabilities: [
             {
               id: "net:api.example",
-              description: "Connect to api.example",
+              description: "Connect to api.example (from the machine the project is on)",
               risk: "medium",
               optional: true,
               granted: false,
@@ -1653,7 +1906,15 @@ describe("marketplace", () => {
       const done = installFromDisk("b");
       const reason = await screen.findByText("Fetches the schema you pick.");
       expect(reason.closest("p")).toHaveTextContent("The plugin says: Fetches the schema you pick.");
-      expect(screen.getByText("Connect to api.example")).toBeInTheDocument();
+      expect(screen.getByText("Connect to api.example (from the machine the project is on)")).toBeInTheDocument();
+      try {
+        await act(() => setLocale("zh"));
+        expect(screen.getByText("连接到 api.example（从项目所在的计算机）")).toBeVisible();
+        expect(screen.getByText("中")).toBeVisible();
+        expect(screen.getByText("Fetches the schema you pick.")).toBeVisible();
+      } finally {
+        await act(() => setLocale("en"));
+      }
       // Only the capability that has one shows a reason.
       expect(screen.getAllByText("The plugin says:")).toHaveLength(1);
       await userEvent.setup().click(screen.getByRole("button", { name: "Cancel" }));
@@ -1769,6 +2030,26 @@ describe("marketplace", () => {
       await user.click(within(list).getAllByRole("button", { name: /^b/i })[0]!);
       await user.click(await screen.findByRole("button", { name: "Update to 2.0.0" }));
       await waitFor(() => expect(consents.map(([id]) => id)).toEqual(["b"]));
+    });
+
+    it("hides the update notice once another window installed the updates (#7742)", async () => {
+      const expire = vi.fn();
+      provideNotificationService({ notify: (n) => void notes.push(n), expire });
+      const base = createMemoryPluginsBackend([plugin({ id: "a", version: "1.0.0" })]);
+      setPluginsBackend(base);
+      const stops = [expireInstalledUpdates(), syncPluginsAcrossWindows()];
+      await refreshPlugins();
+      handlePluginEvent({ type: "updatesAvailable", updates: [{ id: "a", name: "A", version: "1.1.0" }] });
+      expect(notes.at(-1)).toMatchObject({ key: "plugins.updates" });
+      // The other window updated A and announced it; this one reads the plugins again.
+      const list = vi.spyOn(base, "list").mockResolvedValue({
+        ...(await base.list()),
+        plugins: [plugin({ id: "a", version: "1.1.0" })],
+      });
+      window.dispatchEvent(new StorageEvent("storage", { key: "openidea.plugins.changed.v1" }));
+      await waitFor(() => expect(expire).toHaveBeenCalledWith("plugins.updates"));
+      expect(list).toHaveBeenCalled();
+      stops.forEach((stop) => stop());
     });
 
     it("announces updates with actions to install them or show the plugins", async () => {
@@ -2118,6 +2399,51 @@ describe("icon themes", () => {
     } finally {
       clearUiContributions();
     }
+  });
+
+  describe("details pane", () => {
+    const items = [iconThemeUi("acme.icons", "atom.dark"), iconThemeUi("acme.icons", "plain")];
+    const PAGE = "plugins.acme-icons.atom-dark";
+    const settingsButton = (label: string) =>
+      screen.queryByRole("button", { name: `Settings for icon theme ${label}` });
+    const renderDetails = () => render(<IconThemesDetails plugin={plugin({ id: "acme.icons" })} items={items} />);
+    const registerPage = (id: string) => registerSettingsPage({ id, title: id, component: () => null });
+
+    it("links a theme to its settings page once that page is registered", async () => {
+      renderDetails();
+      expect(settingsButton("ATOM.DARK")).toBeNull();
+      let unregister = () => {};
+      act(() => {
+        unregister = registerPage(PAGE);
+      });
+      expect(settingsButton("ATOM.DARK")).not.toBeNull();
+      expect(settingsButton("PLAIN")).toBeNull();
+      act(() => unregister());
+      expect(settingsButton("ATOM.DARK")).toBeNull();
+    });
+
+    it("opens Settings at the theme's page", async () => {
+      const run = vi.fn();
+      const offAction = registerAction({ id: "file.settings", title: "Settings…", run });
+      const offPage = registerPage(PAGE);
+      try {
+        renderDetails();
+        await userEvent.setup().click(settingsButton("ATOM.DARK")!);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(run.mock.calls[0]?.[0].arg).toBe(PAGE);
+      } finally {
+        offPage();
+        offAction();
+      }
+    });
+
+    it("leaves themes without a settings page as before", () => {
+      renderDetails();
+      expect(screen.queryAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual([
+        "Apply icon theme ATOM.DARK",
+        "Apply icon theme PLAIN",
+      ]);
+    });
   });
 
   it("adopts nothing for plugins without icon themes", async () => {

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { executeAction } from "@/platform/actions";
 import { useTx } from "@/platform/i18n";
 import type { RemoteTarget } from "@/platform/ipc";
-import { basename } from "@/platform/project";
+import { basename, useProject } from "@/platform/project";
 import { parseRemoteLocation, recentRemotes, sameTarget, targetName } from "@/platform/remote";
 import { refreshWindowGroup, reorderedTabs, useWindowGroup } from "@/platform/windowGroups";
 import { dropIndex, Icon, IconButton, registerDropTarget, showContextMenu, startPointerDrag } from "@/ui";
@@ -54,6 +54,7 @@ function run(work: Promise<unknown>) {
 
 export function WindowGroupTabs() {
   const tabs = useWindowGroup((state) => state.tabs);
+  const hidden = useProject((s) => s.settings?.appearance?.showProjectTabs === false);
   useSyncExternalStore(subscribeTabColors, tabColorsVersion);
   const [dragging, setDragging] = useState<string | null>(null);
   const [drop, setDrop] = useState<number | null>(null);
@@ -140,7 +141,7 @@ export function WindowGroupTabs() {
     };
   }, [grouped]);
 
-  if (tabs.length < 2) return null;
+  if (hidden || tabs.length < 2) return null;
   return (
     <div ref={bar} className={styles.bar} data-window-group>
       <div
@@ -225,7 +226,10 @@ export function WindowGroupTabs() {
                 aria-selected={tab.current}
                 tabIndex={tab.current ? 0 : -1}
                 title={tabTitle}
-                onClick={() => {
+                onClick={(e) => {
+                  // Mouse clicks leave focus on the clicked tab in the outgoing window, which would
+                  // resurface its hover/focus controls when switching back later.
+                  if (e.detail > 0) e.currentTarget.blur();
                   if (!dragEnded.current) run(executeAction("window.selectTab", tab.label));
                 }}
                 onKeyDown={(e) => {

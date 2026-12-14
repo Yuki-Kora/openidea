@@ -9,6 +9,28 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// fwcd uses one classpath per process. Keep each Android module's test
+/// dependencies out of its production files and out of sibling modules.
+pub const ANDROID_SOURCE_SET: &str = "OPENIDEA_ANDROID_SOURCE_SET";
+
+pub(crate) fn android_source_set(server: &str, project: &Path, file: &Path) -> Option<String> {
+    if !cfg!(unix) || server != "kotlin-language-server" {
+        return None;
+    }
+    let src = file
+        .ancestors()
+        .take_while(|p| p.starts_with(project))
+        .find(|p| p.ends_with("src") && p.join("main/AndroidManifest.xml").is_file())?;
+    let name = file.strip_prefix(src).ok()?.iter().next()?.to_str()?;
+    let scope = ["androidTest", "test"]
+        .into_iter()
+        .find(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(char::is_uppercase))
+        })
+        .unwrap_or("main");
+    Some(src.join(scope).to_str()?.to_owned())
+}
+
 /// The server's name in `languages/kotlin.toml`.
 pub const KOTLIN_LSP: &str = "kotlin-lsp";
 /// A cold start imports the Gradle model before answering `initialize`.
@@ -56,6 +78,31 @@ pub(crate) fn record_import_state(server: &Server, generation: u64, params: &Val
         .filter_map(|folder| folder["folderUri"].as_str().and_then(crate::uri::uri_to_path))
         .collect();
     server.set_import_state(generation, ImportState { finished: params["phase"] == "FINISHED", failed });
+}
+
+/// The Gradle step an `intellij/importLog` line names (`> Task :app:compileKotlin`,
+/// `> Configure project :app`), shown as the import task's message.
+pub(crate) fn import_step(line: &str) -> Option<&str> {
+    let line = line.trim();
+    (line.starts_with("> Task :") || line.starts_with("> Configure project ")).then_some(line)
+}
+
+/// The warning for an `intellij/importLog` line saying the Gradle daemon ran out of heap
+/// (it then spends minutes in GC and the import never finishes). Gradle's own message
+/// spans several lines: `The Daemon will expire after the build after running out of JVM
+/// heap space.` … `The currently configured max heap space is '4 GiB' and …`; the second
+/// one names the heap, so it is the one recognized.
+pub(crate) fn gradle_out_of_memory(line: &str) -> Option<String> {
+    let heap = line.split_once("currently configured max heap space is '").and_then(|(_, rest)| rest.split_once('\''));
+    let oom =
+        heap.is_some() || line.contains("java.lang.OutOfMemoryError") || line.contains("GC overhead limit exceeded");
+    if !oom {
+        return None;
+    }
+    let configured = heap.map(|(heap, _)| format!(" (configured max heap: {heap})")).unwrap_or_default();
+    Some(format!(
+        "The Gradle daemon importing the project ran out of memory{configured}, so the import may never finish. Raise -Xmx in org.gradle.jvmargs in gradle.properties, stop the Gradle daemon and restart kotlin-lsp."
+    ))
 }
 
 fn importing(server: &Server) -> bool {
@@ -166,6 +213,35 @@ mod tests {
     use super::*;
     use ide_core::{IdeEvent, SharedSink};
     use std::sync::Arc;
+
+    #[test]
+    fn import_output_lines_that_name_a_gradle_step() {
+        assert_eq!(import_step("> Task :app:compileKotlin\n"), Some("> Task :app:compileKotlin"));
+        assert_eq!(import_step("> Configure project :lib"), Some("> Configure project :lib"));
+        for line in ["", "BUILD SUCCESSFUL in 3s", "> Task", "w: Some warning > Task :x", "> Transform x"] {
+            assert_eq!(import_step(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn gradle_out_of_memory_lines() {
+        let heap = "The currently configured max heap space is '4 GiB' and the configured max metaspace is '384 MiB'.";
+        assert!(gradle_out_of_memory(heap).unwrap().contains("(configured max heap: 4 GiB)"));
+        let oom =
+            gradle_out_of_memory("Exception in thread \"x\" java.lang.OutOfMemoryError: Java heap space").unwrap();
+        assert!(!oom.contains("configured max heap") && oom.contains("org.gradle.jvmargs"), "{oom}");
+        assert!(gradle_out_of_memory("java.lang.OutOfMemoryError: GC overhead limit exceeded").is_some());
+        // An unterminated quote names no heap, but is not Gradle's message either.
+        assert_eq!(gradle_out_of_memory("currently configured max heap space is '4 GiB"), None);
+        for line in [
+            "",
+            "The Daemon will expire after the build after running out of JVM heap space.",
+            "These settings can be adjusted by setting 'org.gradle.jvmargs' in 'gradle.properties'.",
+            "> Task :app:compileKotlin",
+        ] {
+            assert_eq!(gradle_out_of_memory(line), None, "{line:?}");
+        }
+    }
 
     #[test]
     fn an_instance_that_was_replaced_does_not_record_its_import() {

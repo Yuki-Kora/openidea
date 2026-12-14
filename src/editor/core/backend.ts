@@ -79,7 +79,6 @@ export interface DocBackend {
   languageOf?(path: string, firstLine?: string): Promise<DocumentLanguage>;
   onPatched(handler: (e: DocPatchedEvent) => void): () => void;
   onDirty(handler: (e: DocDirtyEvent) => void): () => void;
-  onReadOnly?(handler: (e: { doc: DocId; readOnly: boolean }) => void): () => void;
   /** Files changed on disk (used to refresh nothing but closed-file state). */
   onFsChanged?(handler: (e: { removed: string[] }) => void): () => void;
   /** A file changed on disk (or was deleted) while its buffer had unsaved changes, which the buffer kept. */
@@ -100,6 +99,8 @@ export interface DocBackend {
   onEncoding?(
     handler: (e: { doc: DocId; encoding: string; hasBom: boolean; lineEnding: LineEnding }) => void,
   ): () => void;
+  /** An open file was made read-only or writable outside the IDE. */
+  onReadOnly?(handler: (e: { doc: DocId; readOnly: boolean }) => void): () => void;
 }
 
 export const ipcBackend: DocBackend = {
@@ -126,7 +127,6 @@ export const ipcBackend: DocBackend = {
   languageOf: (path, firstLine) => call(commands.docLanguage(path, firstLine ?? null)),
   onPatched: (h) => onIdeEvent("docPatched", (e) => h(e)),
   onDirty: (h) => onIdeEvent("docDirty", (e) => h(e)),
-  onReadOnly: (h) => onIdeEvent("docReadOnly", (e) => h(e)),
   onFsChanged: (h) => onIdeEvent("fsChanged", (e) => h(e)),
   onDiskConflict: (h) => onIdeEvent("docDiskConflict", (e) => h(e)),
   reloadDiscarding: async (doc) => void (await call(commands.docReloadFromDisk(doc))),
@@ -137,6 +137,7 @@ export const ipcBackend: DocBackend = {
   },
   onLanguage: (h) => onIdeEvent("docLanguage", (e) => h(e)),
   onEncoding: (h) => onIdeEvent("docEncoding", (e) => h({ ...e, lineEnding: e.lineEnding as LineEnding })),
+  onReadOnly: (h) => onIdeEvent("docReadOnly", (e) => h(e)),
 };
 
 // ---------------------------------------------------------------------------
@@ -614,6 +615,7 @@ export function createMemoryBackend(files: Record<string, string> = {}): MemoryB
         throw new IpcError({ kind: "invalidInput", message: "only a file document can be copied to a new path" });
       if (byPath.get(path) === doc) return false;
       if (byPath.has(path)) throw new IpcError({ kind: "invalidInput", message: `${path} is already open` });
+      if (store.has(path)) throw new IpcError({ kind: "alreadyExists", message: `${path} already exists` });
       store.set(path, d.text);
       savedBoms.set(path, d.hasBom);
       return true;

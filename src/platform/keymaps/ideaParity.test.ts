@@ -18,6 +18,8 @@ describe("IDEA keymap parity", () => {
     ["editor.decreaseFontSize", [], []],
     ["editor.increaseFontSizeAll", ["Ctrl+Shift+."], ["Alt+Shift+."]],
     ["editor.decreaseFontSizeAll", ["Ctrl+Shift+,"], ["Alt+Shift+,"]],
+    ["editor.resetFontSize", [], []],
+    ["editor.resetFontSizeAll", [], []],
     ["vcs.changelist.move", ["Meta+Shift+M"], ["Alt+Shift+M"]],
     ["vcs.changelist.edit", ["F2", "Shift+F6"], ["F2", "Shift+F6"]],
     ["code.quickDocumentation", ["F1", "Ctrl+J"], ["Ctrl+Q"]],
@@ -114,6 +116,8 @@ describe("IDEA keymap parity", () => {
     ["editor.toggleLocalGutterIcons", [], []],
     ["editor.toggleLocalIndentGuides", [], []],
     ["editor.toggleBreadcrumbs", [], []],
+    // PopupHector: Configure Current File Analysis.
+    ["editor.highlightingLevel", ["Meta+Alt+Shift+H"], ["Ctrl+Alt+Shift+H"]],
     // CopyAsPlainText / CopyAsRichText have no shortcut.
     ["code.copyAsPlainText", [], []],
     ["code.copyAsRichText", [], []],
@@ -136,6 +140,23 @@ describe("IDEA keymap parity", () => {
     // Back / Forward also carry the mouse side buttons (`<mouse-shortcut keystroke="button4"/>`).
     ["editor.codeBlockStartWithSelection", ["Meta+Alt+Shift+["], ["Ctrl+Shift+["]],
     ["editor.codeBlockEndWithSelection", ["Meta+Alt+Shift+]"], ["Ctrl+Shift+]"]],
+    // Plain caret moves and their With Selection variants stay unbound so CodeMirror handles arrows and Home/End by default.
+    ["editor.up", [], []],
+    ["editor.down", [], []],
+    ["editor.left", [], []],
+    ["editor.right", [], []],
+    ["editor.lineStart", [], []],
+    ["editor.lineEnd", [], []],
+    ["editor.textStart", [], []],
+    ["editor.textEnd", [], []],
+    ["editor.upWithSelection", [], []],
+    ["editor.downWithSelection", [], []],
+    ["editor.leftWithSelection", [], []],
+    ["editor.rightWithSelection", [], []],
+    ["editor.lineStartWithSelection", [], []],
+    ["editor.lineEndWithSelection", [], []],
+    ["editor.textStartWithSelection", [], []],
+    ["editor.textEndWithSelection", [], []],
     // EditorForwardParagraph / EditorBackwardParagraph (and with Selection) have no shortcut.
     ["editor.paragraphForward", [], []],
     ["editor.paragraphBackward", [], []],
@@ -206,5 +227,6 @@ describe("IDEA keymap parity", () => {
     // Inline (text editor only) wins over New Branch.
     order(km, "vcs.newBranch", "refactor.inline");
     order(km, "vcs.addToVcs", "diff.applyRightSide");
+    order(km, "code.reformat", "vcs.reformatCommitMessage");
   });
 });

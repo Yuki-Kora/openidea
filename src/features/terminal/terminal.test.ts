@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SshConfigValid } from "@/platform/remoteSettings";
+import { sshItems } from "./TerminalView";
 import { FIT_SETTLE_MS, PROCESS_RESIZE_DELAY_MS, fitScheduler, settledResize } from "./fit";
-import { isAllowedIdeShortcut, terminalKeyAction } from "./keys";
+import { isAllowedIdeAction, isAllowedIdeShortcut, terminalKeyAction } from "./keys";
 import { matchCounter } from "./FindBar";
 import { buildSearchDecorations } from "./theme";
 import { findTerminalLinks, resolvePath, trimUrl } from "./links";
 import {
   layoutGroups,
+  localizeTabName,
   nextTabName,
   removeFromLayout,
   reorderTabs,
@@ -156,6 +159,12 @@ describe("terminal keys", () => {
     expect(terminalKeyAction(key({ key: "C", code: "KeyC", ctrlKey: true, shiftKey: true }), true)).toEqual({
       kind: "copy",
     });
+    // Without a selection it reaches the shell as nothing, but a program tracking the mouse
+    // (Claude Code) keeps its own selection and copies it on ^C.
+    const ctrlShiftC = key({ key: "C", code: "KeyC", ctrlKey: true, shiftKey: true });
+    expect(terminalKeyAction(ctrlShiftC, false)).toEqual({ kind: "pass" });
+    expect(terminalKeyAction(ctrlShiftC, false, true)).toEqual({ kind: "send", data: "\x03" });
+    expect(terminalKeyAction(ctrlShiftC, true, true)).toEqual({ kind: "copy" });
     expect(terminalKeyAction(key({ key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }), false)).toEqual({
       kind: "paste",
     });
@@ -285,6 +294,24 @@ describe("terminal keys", () => {
     expect(isAllowedIdeShortcut("Ctrl+E", bindings)).toBe(false);
     expect(isAllowedIdeShortcut("Ctrl+K", bindings)).toBe(false);
     expect(isAllowedIdeShortcut("Ctrl+R", bindings)).toBe(false);
+    // The key reaches only the allowed action, not another one bound to it (#7889).
+    expect(isAllowedIdeAction("terminal.new", "Ctrl+Shift+T")).toBe(true);
+    expect(isAllowedIdeAction("editor.reopenClosedTab", "Ctrl+Shift+T")).toBe(false);
+  });
+
+  it("lets Next / Previous Tab switch terminal tabs, except on the shell's Alt+Left / Alt+Right", () => {
+    const bindings: Array<[string, string]> = [
+      ["Ctrl+Right", "editor.nextTab"],
+      ["Meta+Shift+]", "editor.nextTab"],
+      ["Ctrl+Left", "editor.prevTab"],
+      ["Alt+Right", "editor.nextTab"],
+      ["Alt+Left", "editor.prevTab"],
+    ];
+    expect(isAllowedIdeShortcut("Ctrl+Right", bindings)).toBe(true);
+    expect(isAllowedIdeShortcut("Meta+Shift+]", bindings)).toBe(true);
+    expect(isAllowedIdeShortcut("Ctrl+Left", bindings)).toBe(true);
+    expect(isAllowedIdeShortcut("Alt+Right", bindings)).toBe(false);
+    expect(isAllowedIdeShortcut("Alt+Left", bindings)).toBe(false);
   });
 });
 
@@ -294,6 +321,15 @@ describe("tab names", () => {
     expect(nextTabName(["Local"])).toBe("Local (2)");
     expect(nextTabName(["Local", "Local (2)"])).toBe("Local (3)");
     expect(nextTabName(["Local"], "api")).toBe("api");
+  });
+
+  it("localizes a default name but not its duplicate counter", () => {
+    const zh = (text: string) => (text === "Local" ? "本地" : text);
+    expect(localizeTabName("Local", zh)).toBe("本地");
+    expect(localizeTabName("Local (2)", zh)).toBe("本地 (2)");
+    expect(localizeTabName("Local (12)", zh)).toBe("本地 (12)");
+    expect(localizeTabName("app (2)", zh)).toBe("app (2)");
+    expect(localizeTabName("My Tab (2) Name", zh)).toBe("My Tab (2) Name");
   });
 });
 
@@ -488,8 +524,29 @@ describe("terminalFont", () => {
   });
 });
 
+describe("new session menu", () => {
+  it("lists each saved SSH connection that has a host, by name or user@host", () => {
+    const config = (id: string, name: string, host: string) =>
+      ({ id, name, host, user: "deploy", port: null }) as unknown as SshConfigValid;
+    const items = sshItems([config("a", "Build box", "b1"), config("b", "", "b2"), config("c", "Draft", "")]);
+    expect(items).toMatchObject([
+      { action: "ssh.startSession", arg: "a", label: "Build box" },
+      { action: "ssh.startSession", arg: "b", label: "deploy@b2" },
+    ]);
+    expect(items).toHaveLength(2);
+  });
+});
+
 describe("terminal tab titles", () => {
-  const tab: TerminalTab = { id: "t1", name: "Local", customName: null, shell: null, session: "s1", group: "g1" };
+  const tab: TerminalTab = {
+    id: "t1",
+    name: "Local",
+    generatedName: true,
+    customName: null,
+    shell: null,
+    session: "s1",
+    group: "g1",
+  };
   const snap = (appTitle: string | null, commandRunning = true): Record<string, SessionSnapshot> => ({
     s1: {
       status: "running",
@@ -511,11 +568,28 @@ describe("terminal tab titles", () => {
 
   it("follows the title the running program sets, else the default name", () => {
     expect(tabTitle(tab, snap(null))).toBe("Local");
+    expect(tabTitle(tab, snap("Local"), () => "本地")).toBe("Local");
     expect(tabTitle(tab, snap("vim notes.md"))).toBe("vim notes.md");
     const long = "ssh deploy@build-server-01.internal.example.com";
     expect(tabTitle(tab, snap(long))).toHaveLength(30);
     expect(tabTitle(tab, snap(long))).toBe(trimMiddle(long, 30));
     expect(tabFullTitle(tab, snap(long))).toBe(long);
+  });
+
+  it("can keep an SSH connection's name over the remote host's title", () => {
+    const ssh = snap("deploy@build-01: ~");
+    ssh.s1!.ssh = true;
+    expect(tabTitle(tab, ssh)).toBe("deploy@build-01: ~");
+    useProject.setState({
+      settings: { terminal: { keepSshTabName: true, appTitleAsTabName: "always" } } as unknown as Settings,
+    });
+    try {
+      expect(tabTitle(tab, ssh)).toBe("Local");
+      expect(tabFullTitle(tab, ssh)).toBe("Local");
+      expect(tabTitle(tab, snap("vim notes.md"))).toBe("vim notes.md");
+    } finally {
+      useProject.setState({ settings: null });
+    }
   });
 
   it("uses the program's title always or never, per Settings › Terminal", () => {

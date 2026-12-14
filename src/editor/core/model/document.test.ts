@@ -2,10 +2,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChangeSet, EditorState, StateEffect } from "@codemirror/state";
 import { showTooltip, type Tooltip } from "@codemirror/view";
 import { foldedRanges, indentUnit, language as languageFacet } from "@codemirror/language";
-import { HEAVY_LIMIT, onEditorEvent, registerSaveParticipant, remoteChange, shownAgain } from "@/editor/api";
-import { createMemoryBackend, type MemoryBackend } from "../backend";
+import {
+  HEAVY_LIMIT,
+  onEditorEvent,
+  registerSaveParticipant,
+  remoteChange,
+  setLibraryRoots,
+  shownAgain,
+} from "@/editor/api";
+import type { DocId } from "@/platform/ipc";
+import { createMemoryBackend, type DocDirtyEvent, type MemoryBackend } from "../backend";
 import { _resetLanguages } from "../cm/languages";
-import { DocumentManager, ModifiedRanges, saveCleanupChanges, useDocMeta } from "./document";
+import { heavyExtension } from "../cm/setup";
+import { DocModel, DocumentManager, ModifiedRanges, saveCleanupChanges, useDocMeta } from "./document";
 import { EditorSlot, type SlotHost } from "./slot";
 import { formatOptionsOf } from "@/editor/lsp/format";
 import { convertIndentsToSpacesSpec, convertIndentsToTabsSpec } from "../cm/lines";
@@ -58,6 +67,29 @@ function setup(files: Record<string, string>, settings = {}) {
 afterEach(() => useDocMeta.setState({}, true));
 
 describe("DocumentManager + slots", () => {
+  it("keeps a mounted editor and its offline typing when a host assigns a new document id", async () => {
+    const { manager, backend, frame } = setup({ "/p/a.txt": "abc" });
+    const model = await manager.acquire("/p/a.txt");
+    const slot = new EditorSlot(model, "t1", host);
+    try {
+      const original = model.doc;
+      model.sync.pause();
+      await backend.close(original);
+      backend.files.set("/p/a.txt", "remote abc");
+      slot.dispatchLocal({ changes: { from: 3, insert: "!" }, userEvent: "input.type" });
+      await frame();
+      await manager.resumeDocuments(new AbortController().signal);
+      await frame();
+      expect(model.doc).not.toBe(original);
+      expect(manager.byId.get(model.doc)).toBe(model);
+      expect(manager.byId.has(original)).toBe(false);
+      expect(slot.currentState().doc.toString()).toBe("remote abc!");
+      expect(await backend.snapshot(model.doc)).toMatchObject({ text: "remote abc!", dirty: true });
+    } finally {
+      manager.stop();
+    }
+  });
+
   it("emits a versioned document change from a real local edit", async () => {
     const { manager, frame } = setup({ "/p/a.txt": "abc" });
     const model = await manager.acquire("/p/a.txt");
@@ -146,12 +178,97 @@ describe("DocumentManager + slots", () => {
   });
 
   it.each([
-    ["Palette.kt", "fun greet() {}", 1],
-    ["demo.py", "def greet(): pass", 0],
-    ["demo.ex", "defmodule Demo do\nend", 1],
-    ["Large.kt", " ".repeat(HEAVY_LIMIT + 1), 1],
-  ])("debounces backend highlights after an edit burst in %s", async (name, text, requests) => {
+    ["allowed by the backend", HEAVY_LIMIT + 1, false, true],
+    ["blocked by the backend", 128, true, false],
+  ] as const)("loads Go syntax for documents %s", async (_case, size, large, allowed) => {
+    const path = "/p/service.pb.go";
+    const { backend, manager, frame } = setup({ [path]: "package p\n".padEnd(size, " ") });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({ ...(await open(file)), uiMode: "Go", large }));
+    const folding = vi.spyOn(backend, "folding");
+    try {
+      const model = await manager.acquire(path);
+      await model.loadLanguage();
+      await frame();
+      expect(Boolean(model.language)).toBe(allowed);
+      expect(!!model.ctx().large).toBe(large);
+      expect(model.getMeta().readOnly).toBe(false);
+      expect(model.getMeta().banner).toBe(allowed ? null : "codeInsightDisabled");
+      if (large) expect(folding).not.toHaveBeenCalled();
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it("retains the per-line decoration limit independently of language support", () => {
+    expect(heavyExtension(HEAVY_LIMIT)).not.toEqual([]);
+    expect(heavyExtension(HEAVY_LIMIT + 1)).toEqual([]);
+  });
+
+  it.each([
+    [false, "codeInsightDisabled"],
+    [true, "tooLarge"],
+  ] as const)("distinguishes the editing limit from the insight limit (tooLarge=%s)", async (tooLarge, banner) => {
+    const path = "/p/generated.go";
+    const { backend, manager } = setup({ [path]: "package p" });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({
+      ...(await open(file)),
+      readOnly: true,
+      large: true,
+      tooLarge,
+    }));
+    try {
+      const model = await manager.acquire(path);
+      expect(model.getMeta().banner).toBe(banner);
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it.each([false, true])("honours the backend size flag in a read-only virtual document (large=%s)", async (large) => {
+    const uri = "git:/project/logic.pb.go";
+    const { backend, manager } = setup({ [uri]: "package p" });
+    const openVirtual = backend.openVirtual.bind(backend);
+    vi.spyOn(backend, "openVirtual").mockImplementation(async (path) => ({
+      ...(await openVirtual(path)),
+      uiMode: "Go",
+      large,
+    }));
+    try {
+      const model = await manager.acquire(uri);
+      await model.loadLanguage();
+      expect(Boolean(model.language)).toBe(!large);
+      expect(model.ctx().virtual).toBe(true);
+      expect(model.getMeta().banner).toBeNull();
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it("enables language support for an untitled buffer without a size flag", async () => {
+    const { backend, manager } = setup({});
+    try {
+      const model = manager.adopt(await backend.openUntitled(null));
+      model.setLanguage("go", "Go");
+      await model.loadLanguage();
+      expect(model.language).not.toBeNull();
+      expect(model.ctx().large).toBeFalsy();
+      expect(model.ctx().virtual).toBeFalsy();
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it.each([
+    ["Palette.kt", "fun greet() {}", 1, false],
+    ["demo.py", "def greet(): pass", 0, false],
+    ["demo.ex", "defmodule Demo do\nend", 1, false],
+    ["Large.kt", " ".repeat(HEAVY_LIMIT + 1), 0, true],
+  ] as const)("debounces backend highlights after an edit burst in %s", async (name, text, requests, large) => {
     const { backend, manager, frame } = setup({ [`/p/${name}`]: text });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({ ...(await open(file)), large }));
     const highlights = vi.spyOn(backend, "highlights");
     try {
       const model = await manager.acquire(`/p/${name}`);
@@ -222,6 +339,32 @@ describe("DocumentManager + slots", () => {
       expect(slot.currentState().facet(indentUnit)).toBe("\t");
     }
     expect(useDocMeta.getState()["/p/A.java"]?.indent).toEqual({ tabSize: 1, insertSpaces: false });
+  });
+
+  it("applies an indent chosen in the status bar to every open file of its language (#9394)", async () => {
+    const { manager } = setup({
+      "/p/1.ts": "let a = 1;\nlet b = 2;\n",
+      "/p/2.ts": "let c = 3;\nlet d = 4;\n",
+      "/p/3.ts": "let e = 5;\n",
+      "/p/A.java": "class A {}\n",
+    });
+    const one = await manager.acquire("/p/1.ts");
+    const two = await manager.acquire("/p/2.ts");
+    const java = await manager.acquire("/p/A.java");
+    expect(one.effectiveIndent()).toEqual({ tabSize: 2, insertSpaces: true });
+    expect(two.effectiveIndent()).toEqual({ tabSize: 2, insertSpaces: true });
+    const javaIndent = java.effectiveIndent();
+    manager.setIndent("/p/1.ts", { tabSize: 8, insertSpaces: false });
+    // Another language keeps its own Code Style.
+    expect(java.effectiveIndent()).toEqual(javaIndent);
+    manager.setIndent("/p/1.ts", { tabSize: 4, insertSpaces: true });
+    expect(one.effectiveIndent()).toEqual({ tabSize: 4, insertSpaces: true });
+    expect(two.effectiveIndent()).toEqual({ tabSize: 4, insertSpaces: true });
+    expect(useDocMeta.getState()["/p/1.ts"]?.indent).toEqual({ tabSize: 4, insertSpaces: true });
+    expect(useDocMeta.getState()["/p/2.ts"]?.indent).toEqual({ tabSize: 4, insertSpaces: true });
+    // A file of the language opened afterwards (a tab not shown yet) takes it too.
+    const three = await manager.acquire("/p/3.ts");
+    expect(three.effectiveIndent()).toEqual({ tabSize: 4, insertSpaces: true });
   });
 
   it("converts indents to tabs with the Code Style tab size, not the detected indent (#5702)", async () => {
@@ -647,6 +790,37 @@ describe("DocumentManager + slots", () => {
     }
   });
 
+  it("follows a file made read-only or writable outside the IDE", async () => {
+    const { backend, manager } = setup({ "/p/a.txt": "abc", "/lib/Dep.java": "class Dep {}" });
+    let handler: Parameters<NonNullable<typeof backend.onReadOnly>>[0] = () => {};
+    backend.onReadOnly = (h) => {
+      handler = h;
+      return () => {};
+    };
+    manager.stop();
+    manager.start();
+    const removeLibraryRoots = setLibraryRoots("test", ["/lib"]);
+    const model = await manager.acquire("/p/a.txt");
+    const library = await manager.acquire("/lib/Dep.java");
+    const slot = new EditorSlot(model, "t1", host);
+    try {
+      handler({ doc: model.doc, readOnly: true });
+      expect(useDocMeta.getState()["/p/a.txt"]).toMatchObject({ readOnly: true, banner: "readOnly" });
+      expect(slot.currentState().readOnly).toBe(true);
+      handler({ doc: model.doc, readOnly: false });
+      expect(useDocMeta.getState()["/p/a.txt"]).toMatchObject({ readOnly: false, banner: null });
+      expect(slot.currentState().readOnly).toBe(false);
+      // Library sources stay read-only whatever their files allow, as when they open.
+      handler({ doc: library.doc, readOnly: false });
+      expect(library.getMeta().readOnly).toBe(true);
+    } finally {
+      slot.dispose();
+      removeLibraryRoots();
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
   it.each(["ts", "mts", "cts"])("loads Angular inline templates for .%s documents", async (ext) => {
     const path = `/p/src/app.${ext}`;
     const { manager } = setup({
@@ -700,6 +874,36 @@ describe("DocumentManager + slots", () => {
       expect(manager.byPath.get(untitled.path)).toBe(untitled);
       expect(await manager.acquire("/p/a.txt")).not.toBe(a);
     } finally {
+      manager.stop();
+    }
+  });
+
+  it("does not reuse an untitled open that is still pending across a project switch", async () => {
+    const { backend, manager } = setup({});
+    const draft = await backend.openUntitled(null);
+    const held = deferred();
+    vi.spyOn(backend, "openUntitled")
+      .mockImplementationOnce(async () => {
+        await held.promise;
+        return draft;
+      })
+      .mockResolvedValueOnce({ ...draft, id: draft.id + 1, text: "new registry" });
+    try {
+      const stale = Promise.allSettled([manager.acquire(draft.path)]);
+      manager.releaseProjectDocuments(false);
+      const reopened = manager.acquire(draft.path);
+      held.resolve();
+      const active = await reopened;
+      expect(active.doc).toBe(draft.id + 1);
+      expect(manager.get(draft.path)).toBe(active);
+      expect(await stale).toEqual([
+        {
+          status: "rejected",
+          reason: expect.objectContaining({ message: "The project changed while opening the document" }),
+        },
+      ]);
+    } finally {
+      held.resolve();
       manager.stop();
     }
   });
@@ -897,6 +1101,116 @@ describe("save reliability", () => {
     slot.dispose();
     manager.stop();
   });
+
+  it("releases a moved document without saving when the new window is its only owner", async () => {
+    const { backend, manager } = setup({ "/p/run.py": "old\n" });
+    const model = await manager.acquire("/p/run.py");
+    const moved = new EditorSlot(model, "t1", host);
+    try {
+      moved.dispatchLocal({ changes: { from: 0, insert: "x" } });
+      model.handoffRelease = true;
+      moved.dispose();
+      await settle();
+      expect(backend.files.get("/p/run.py")).toBe("old\n");
+      expect(manager.get("/p/run.py")).toBeUndefined();
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it.each(["a tab", "an attachment"])("saves edits when %s takes over before the deferred handoff", async (owner) => {
+    const { backend, manager } = setup({ "/p/run.py": "old\n" });
+    const model = await manager.acquire("/p/run.py");
+    const moved = new EditorSlot(model, "t1", host);
+    try {
+      moved.dispatchLocal({ changes: { from: 0, insert: "x" } });
+      model.handoffRelease = true;
+      moved.dispose();
+      const attachment = { applyExternal: vi.fn() };
+      const tab = owner === "a tab" ? new EditorSlot(model, "t2", host) : null;
+      if (!tab) model.attach(attachment);
+      await settle();
+      if (tab) tab.dispose();
+      else model.detach(attachment);
+      await settle();
+      expect(backend.files.get("/p/run.py")).toBe("xold\n");
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it("keeps edits for Save All if a tab reopens and closes while handoff waits for an edit acknowledgement", async () => {
+    const path = "/p/run.py";
+    const { backend, manager } = setup({ [path]: "old\n" }, { files: { autoSave: false } });
+    const model = await manager.acquire(path);
+    const moved = new EditorSlot(model, "t1", host);
+    const reply = deferred();
+    const edit = backend.edit.bind(backend);
+    vi.spyOn(backend, "edit").mockImplementationOnce(async (...args) => {
+      const version = await edit(...args);
+      await reply.promise;
+      return version;
+    });
+    const idle = vi.spyOn(model.sync, "whenIdle");
+    try {
+      moved.dispatchLocal({ changes: { from: 0, insert: "x" } });
+      model.handoffRelease = true;
+      moved.dispose();
+      await vi.waitFor(() => expect(idle).toHaveBeenCalled());
+      const reopened = new EditorSlot(await manager.acquire(path), "t2", host);
+      reopened.dispatchLocal({ changes: { from: 0, insert: "y" } });
+      reopened.dispose();
+      reply.resolve();
+      await model.sync.whenIdle();
+      await settle();
+      expect(backend.files.get(path)).toBe("old\n");
+      await manager.saveAll("explicit");
+      expect(backend.files.get(path)).toBe("yxold\n");
+    } finally {
+      reply.resolve();
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("saves a split document when its last tab closes after the other tab moved to an editor window", async () => {
+    const { backend, manager } = setup({ "/p/run.py": "old\n" });
+    const model = await manager.acquire("/p/run.py");
+    const moved = new EditorSlot(model, "t1", host);
+    const kept = new EditorSlot(model, "t2", host);
+    try {
+      // The tab moved to an editor window: only its own release skips autosave.
+      model.handoffRelease = true;
+      moved.dispose();
+      await settle();
+      kept.dispatchLocal({ changes: { from: 0, insert: "x" } });
+      kept.dispose();
+      await settle();
+      expect(backend.files.get("/p/run.py")).toBe("xold\n");
+    } finally {
+      manager.stop();
+    }
+  });
+  it("keeps a split document's changes when its last tab closes after the other tab moved, with autosave off", async () => {
+    const { backend, manager } = setup({ "/p/run.py": "old\n" }, { files: { autoSave: false } });
+    const model = await manager.acquire("/p/run.py");
+    const moved = new EditorSlot(model, "t1", host);
+    const kept = new EditorSlot(model, "t2", host);
+    try {
+      model.handoffRelease = true;
+      moved.dispose();
+      await settle();
+      kept.dispatchLocal({ changes: { from: 0, insert: "x" } });
+      kept.dispose();
+      await settle();
+      expect(backend.files.get("/p/run.py")).toBe("old\n");
+      expect(manager.get("/p/run.py")).toBe(model);
+      expect(model.getMeta().dirty).toBe(true);
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
 });
 
 describe("save cleanup", () => {
@@ -912,5 +1226,140 @@ describe("save cleanup", () => {
       { from: 1, to: 3 },
       { from: 11, to: 11, insert: "\n" },
     ]);
+  });
+});
+
+describe("DocumentManager.acquire", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([".txt", ".ts"])("keeps another window's edit made while a %s document is opening", async (ext) => {
+    const path = `/p/a${ext}`;
+    const { backend, manager } = setup({ [path]: "abc" }, { files: { autoSave: false } });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementationOnce(async (p) => {
+      const info = await open(p);
+      // Typed in another window after this window's doc_open answered, before its model exists.
+      backend.patch(info.id, [{ from: 3, to: 3, insert: "X" }]);
+      return info;
+    });
+    try {
+      const model = await manager.acquire(path);
+      expect(model.sync.localText.toString()).toBe("abcX");
+      expect(model.getMeta().dirty).toBe(true);
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("applies edits made while the language loads in order, once each", async () => {
+    const path = "/p/a.ts";
+    const { backend, manager } = setup({ [path]: "abc" }, { files: { autoSave: false } });
+    const open = backend.open.bind(backend);
+    let doc: DocId | undefined;
+    vi.spyOn(backend, "open").mockImplementationOnce(async (p) => {
+      const pre = await open(p);
+      // Already in the text doc_open returns: must not be applied twice.
+      backend.patch(pre.id, [{ from: 0, to: 0, insert: "<" }]);
+      doc = pre.id;
+      return backend.snapshot(pre.id);
+    });
+    const load = DocModel.prototype.loadLanguage;
+    vi.spyOn(DocModel.prototype, "loadLanguage").mockImplementationOnce(async function (this: DocModel) {
+      backend.patch(doc!, [{ from: 4, to: 4, insert: "1" }]);
+      backend.patch(doc!, [{ from: 5, to: 5, insert: "2" }]);
+      return load.call(this);
+    });
+    try {
+      const model = await manager.acquire(path);
+      expect(model.sync.localText.toString()).toBe("<abc12");
+      expect(model.sync.serverVersion).toBe((await backend.snapshot(model.doc)).version);
+      expect(model.getMeta().dirty).toBe(true);
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("gives concurrent first opens of one file the edit made while opening", async () => {
+    const path = "/p/a.txt";
+    const { backend, manager } = setup({ [path]: "abc" }, { files: { autoSave: false } });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementationOnce(async (p) => {
+      const info = await open(p);
+      backend.patch(info.id, [{ from: 3, to: 3, insert: "X" }]);
+      return info;
+    });
+    try {
+      const [a, b] = await Promise.all([manager.acquire(path), manager.acquire(path)]);
+      expect(a).toBe(b);
+      expect(a.sync.localText.toString()).toBe("abcX");
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("keeps the edit for a second path spelling of a document another tab already shows", async () => {
+    const path = "/p/a.txt";
+    const alias = "/p/link/a.txt";
+    const { backend, manager } = setup({ [path]: "abc" }, { files: { autoSave: false } });
+    try {
+      const first = await manager.acquire(path);
+      // The backend resolves a symlinked spelling to the document it already has.
+      vi.spyOn(backend, "open").mockImplementationOnce(async () => {
+        const info = await backend.snapshot(first.doc);
+        backend.patch(info.id, [{ from: 3, to: 3, insert: "X" }]);
+        return info;
+      });
+      const second = await manager.acquire(alias);
+      expect(first.sync.localText.toString()).toBe("abcX");
+      expect(second.sync.localText.toString()).toBe("abcX");
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("does not replay a dirty state older than the opened text", async () => {
+    const path = "/p/a.txt";
+    const { backend, manager } = setup({ [path]: "abc" }, { files: { autoSave: false } });
+    const held: DocDirtyEvent[] = [];
+    let hold = false;
+    let replay: (e: DocDirtyEvent) => void = () => {};
+    const onDirty = backend.onDirty.bind(backend);
+    vi.spyOn(backend, "onDirty").mockImplementation((h) => {
+      replay = h;
+      return onDirty((e) => {
+        if (hold) held.push(e);
+        else h(e);
+      });
+    });
+    manager.stop();
+    manager.start();
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementationOnce(async (p) => {
+      const first = await open(p);
+      hold = true;
+      // Edited and undone elsewhere before this window's doc_open read the text (version 2, clean).
+      await backend.edit(first.id, 0, [{ from: 3, to: 3, insert: "X" }]);
+      await backend.edit(first.id, 1, [{ from: 3, to: 4, insert: "" }]);
+      const info = await backend.snapshot(first.id);
+      // Only the version 1 dirty event reaches this window before its model exists.
+      replay(held[0]!);
+      return info;
+    });
+    try {
+      const model = await manager.acquire(path);
+      expect(held.map((e) => [e.version, e.dirty])).toEqual([
+        [1, true],
+        [2, false],
+      ]);
+      expect(model.sync.serverVersion).toBe(2);
+      expect(model.getMeta().dirty).toBe(false);
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
   });
 });

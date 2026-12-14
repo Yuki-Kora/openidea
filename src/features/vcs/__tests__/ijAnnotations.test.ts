@@ -5,6 +5,7 @@
 // change) is crates/ide-svn/tests/ij_history.rs.
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BlameLine } from "@/bindings";
 import { useI18n } from "@/platform/i18n";
@@ -78,7 +79,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  closeBlamePopup();
+  // Inside act: the popup's root renders the close now, not after the test environment is gone.
+  act(() => closeBlamePopup());
   view?.destroy();
   view = undefined;
   vi.useRealTimers();
@@ -143,10 +145,9 @@ describe("annotations after the file changes in Subversion (SvnAnnotationIsClose
     expect(gutter(v)).toEqual(["2", "4"]);
   });
 
-  // A commit leaves the text as it is: only the new revision tells the gutter to annotate
-  // again. BlameRefresher (blame.ts) re-annotates on a new Git `headCommit`; a Subversion
-  // root has none (`vcs_branch_info` gives only its line), so the committed lines keep
-  // "Not committed yet" until the file is edited or annotations are reopened.
+  // A commit leaves the text as it is. BlameRefresher (blame.ts) re-annotates on a new Git
+  // `headCommit`; a Subversion root has none (`vcs_branch_info` gives only its line), so the
+  // refresh that drops the committed file from the status annotates it again.
   it("annotates again after a commit from the IDE or a terminal (testClosedByCommitFromIdea, testClosedByExternalCommit)", async () => {
     const modified = {
       path: "/wc/notes.txt",

@@ -62,7 +62,7 @@
   flex: none;
   display: inline-flex;
   justify-content: center;
-  color: var(--fg-muted);
+  color: var(--fg-icon);
 }
 /* Numeric mnemonics (IDEA Select In): a fixed column left of the icon. */
 .mnemonic {
@@ -135,5 +135,10 @@
 
 /* Settings › Appearance › "Display icons in menu items" off: keep the column, drop the icon. */
 :global(:root[data-menu-icons="off"]) .icon[data-menu-icon] > * {
+  display: none;
+}
+
+/* No keyboard, no shortcuts to show. */
+:global(:root[data-touch]) .shortcut {
   display: none;
 }

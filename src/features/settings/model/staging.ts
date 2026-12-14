@@ -10,6 +10,8 @@ import { call, commands, isTauri, type Settings } from "@/platform/ipc";
 import { loadSettings, useProject } from "@/platform/project";
 import { lastSettingsPage, rememberSettingsPage } from "./lastPage";
 import { deepEqual, getAt, putAt, setAt, validateSettings, type ValidSettings } from "./schema";
+import { createWebDescriptors } from "@/platform/projectFacets";
+import { validateProjectStructure } from "@/platform/languageSettings";
 
 export type Scope = "global" | "project";
 
@@ -122,10 +124,26 @@ export const useSettingsDialog = create<SettingsDialogState>(() => ({
 
 const stageKey = (scope: Scope, key: string) => `${scope}|${key}`;
 
+/** Legacy settings page ids redirected into their consolidated targets. */
+const PAGE_ALIASES: Record<string, string> = {
+  "agents.mcpServers": "agents.mcp.servers",
+  "agents.mcpServer": "agents.mcp.server",
+};
+
 /** `page#focus` → the page and what to select on it. */
 export function splitPageTarget(target: string): { pageId: string; focus: string | null } {
   const i = target.indexOf("#");
-  return i < 0 ? { pageId: target, focus: null } : { pageId: target.slice(0, i), focus: target.slice(i + 1) || null };
+  const rawId = i < 0 ? target : target.slice(0, i);
+  const rawFocus = i < 0 ? null : target.slice(i + 1) || null;
+  const alias = PAGE_ALIASES[rawId];
+  if (alias) {
+    const ai = alias.indexOf("#");
+    return {
+      pageId: ai < 0 ? alias : alias.slice(0, ai),
+      focus: rawFocus ?? (ai < 0 ? null : alias.slice(ai + 1) || null),
+    };
+  }
+  return { pageId: rawId, focus: rawFocus };
 }
 
 export function openSettings(pageId?: string, opts: { newProjects?: boolean; globalBase?: ValidSettings } = {}) {
@@ -535,6 +553,22 @@ export async function applySettings(deps: PersistDeps = defaultDeps()): Promise<
   const external = Object.entries(initial.stagedExternal);
   if (!changes.length && !secrets.length && !external.length) return true;
   useSettingsDialog.setState({ saving: true, error: null });
+  const root = useProject.getState().project?.root;
+  if (
+    deps.backend &&
+    root &&
+    changes.some(
+      (c) => c.scope === "project" && (c.key === "projectStructure" || c.key.startsWith("projectStructure.facets")),
+    )
+  ) {
+    try {
+      const ps = validateProjectStructure(stagedValue(initial, "project", "projectStructure"));
+      await createWebDescriptors(root, ps.facets);
+    } catch (e) {
+      useSettingsDialog.setState({ saving: false, error: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
+  }
   const result = await persistChanges(changes, deps);
   const { written } = result;
   let { error } = result;

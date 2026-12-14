@@ -1,39 +1,56 @@
-import type { AgentEntry, AgentImage, AgentTask } from "@/bindings";
+import type { AgentEntry, AgentImage } from "@/bindings";
+import { swarmNames, swarmNotice, useSwarm, useSwarms } from "../swarm";
+import { SwarmNotice } from "./SwarmNotice";
 import { useTx } from "@/platform/i18n";
-import { isImeKey } from "@/platform/ime";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { isMacHost } from "@/platform/keymap";
-import { basename } from "@/platform/project";
+import { basename, useProject } from "@/platform/project";
 import { Button, copyText, fileIconName, Icon, IconButton, T } from "@/ui";
-import { notifications } from "@/workbench/contributions";
+import { notifications, usePaneShown } from "@/workbench/contributions";
 import clsx from "clsx";
-import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { AgentReply, MessageActions, ReplyActions } from "../AgentReply";
 import { CliSignInDialog } from "@/workbench/CliSignInDialog";
+import { Composer } from "../Composer";
+import { mobileImage, originalImages } from "../mobileImages";
 import { ImageStrip } from "../ImageStrip";
 import { ReferencedText } from "../ReferenceChip";
 import styles from "../Session.module.css";
 import { SubmitButton } from "../SubmitButton";
-import { useAgentSettings } from "../agentSettings";
-import { messageTokens, parseMention } from "../composerModel";
+import { useAgentSettings } from "@/platform/agentSettings";
+import { canSend, messageTokens, parseMention, resolveTyped, toPrompt, type FileRef } from "../composerModel";
+import { prependImagePrompt } from "../composerImages";
 import { formatDuration, formatSentAt, userMessageText } from "../conversation";
 import { isSignInErrorMessage, useAgentErrorText } from "../loginHint";
-import { isBusy, recoveryDividerLabel, type ReplyTimes, type ReplyTurn } from "../model";
+import {
+  canForkAt,
+  fileCheckpointExpired,
+  isBusy,
+  recoveryDividerLabel,
+  type ReplyTimes,
+  type ReplyTurn,
+} from "../model";
+import { useReadAloudWhenFinished } from "../readAloud";
 import { useRevealedText } from "../reveal";
 import {
+  NO_COMMANDS,
   composerDraft,
   forkTask,
   refreshProviders,
+  removeComposerDraft,
   rerunFrom,
   resendMessage,
   retrySubmittedDraft,
   submittedDraft,
   updateComposer,
+  useAgentCommands,
   useAgents,
 } from "../store";
-import { PermissionLine, QuestionForm, type QuestionAnswer } from "./QuestionForm";
-import { providerName, samePropsExcept, type UserEntry } from "./shared";
-import { SubagentCard, ThoughtEntry, ToolEntry } from "./toolEntries";
+import { PermissionLine, QuestionForm, QuestionRecord, type QuestionAnswer } from "./QuestionForm";
+import { providerName, type RowTask, samePropsExcept, type UserEntry } from "./shared";
+import { PlanEntry, SubagentCard, ThoughtEntry, ToolEntry } from "./toolEntries";
+
+const NO_IMAGES: AgentImage[] = [];
 
 /** When a message was sent, or when the turn behind a reply finished, and how long it took. */
 function MessageTime({
@@ -59,6 +76,8 @@ function MessageTime({
 /** Memoized: the earlier entries rendered behind a reopened conversation leave the rest alone. */
 function AgentMessage({
   task,
+  sessionKey,
+  entryIndex,
   text,
   turnCount,
   reply,
@@ -66,7 +85,9 @@ function AgentMessage({
   working,
   onDiagramDrawn,
 }: {
-  task: AgentTask;
+  task: RowTask;
+  sessionKey?: string;
+  entryIndex?: number;
   text: string;
   turnCount: number;
   reply?: ReplyTurn;
@@ -75,8 +96,15 @@ function AgentMessage({
   working: boolean;
   onDiagramDrawn: () => void;
 }) {
-  const { smoothText } = useAgentSettings();
+  const { smoothText, readRepliesAloud } = useAgentSettings();
   const shown = useRevealedText(text, working && smoothText);
+  const paneShown = usePaneShown();
+  // Settings › Agents › General › Read replies aloud: the turn this reply ends has finished.
+  useReadAloudWhenFinished(
+    !!reply && reply.turn === turnCount - 1 && task.status === "ready",
+    text,
+    readRepliesAloud && paneShown,
+  );
   // The revealed text grows the conversation between its renders: keep following the end.
   useLayoutEffect(() => {
     if (working) onDiagramDrawn();
@@ -86,8 +114,11 @@ function AgentMessage({
       <div className={styles.agentCard}>
         <AgentReply
           text={shown}
+          streaming={working}
           cwd={task.cwd}
           task={task}
+          sessionKey={sessionKey}
+          entryIndex={entryIndex}
           reply={reply}
           turnCount={turnCount}
           onDiagramDrawn={onDiagramDrawn}
@@ -106,7 +137,10 @@ function AgentMessage({
 }
 
 interface EntryProps {
-  task: AgentTask;
+  index: number;
+  task: RowTask;
+  /** Conversation entries key (`task.id` or `entriesKey(task.id, subagent.id)`). */
+  sessionKey?: string;
   entry: AgentEntry;
   /** Number of the turn this message started (from 0), when it started one. */
   turn: number | null;
@@ -124,7 +158,9 @@ interface EntryProps {
 }
 
 function EntryView({
+  index,
   task,
+  sessionKey,
   entry,
   turn,
   turnCount,
@@ -143,6 +179,8 @@ function EntryView({
       return (
         <AgentMessage
           task={task}
+          sessionKey={sessionKey}
+          entryIndex={index}
           text={entry.text}
           turnCount={turnCount}
           reply={reply}
@@ -155,6 +193,8 @@ function EntryView({
       return (
         <ThoughtEntry
           task={task}
+          sessionKey={sessionKey}
+          entryIndex={index}
           text={entry.text}
           took={thoughtMs ?? null}
           working={working}
@@ -164,30 +204,13 @@ function EntryView({
     case "tool":
       return <ToolEntry task={task} entry={entry} />;
     case "plan":
-      return (
-        <div className={styles.plan}>
-          <div className={styles.planTitle}>
-            <T>Plan</T>
-          </div>
-          {entry.items.map((item, i) => (
-            <div
-              // oxlint-disable-next-line react/no-array-index-key -- plan items can repeat; position is the identity
-              key={i}
-              className={clsx(styles.planItem, item.status === "completed" && styles.planDone)}
-            >
-              <Icon
-                name={item.status === "completed" ? "check" : item.status === "in_progress" ? "run" : "minus"}
-                size={12}
-              />
-              {item.content}
-            </div>
-          ))}
-        </div>
-      );
+      return <PlanEntry items={entry.items} foldId={`plan:${index}`} />;
     case "subagent":
       return (
         <SubagentCard
           task={task}
+          sessionKey={sessionKey}
+          entryIndex={index}
           entry={entry}
           onOpen={() => onOpenSubagent(entry.id)}
           onDiagramDrawn={onDiagramDrawn}
@@ -208,7 +231,14 @@ function EntryView({
           <div className={styles.messageFrom}>
             <T>Report to the parent agent</T>
           </div>
-          <AgentReply text={entry.text} cwd={task.cwd} task={task} onDiagramDrawn={onDiagramDrawn} />
+          <AgentReply
+            text={entry.text}
+            cwd={task.cwd}
+            task={task}
+            sessionKey={sessionKey}
+            entryIndex={index}
+            onDiagramDrawn={onDiagramDrawn}
+          />
         </div>
       );
     case "permission":
@@ -218,16 +248,12 @@ function EntryView({
       if (!entry.questions?.length) return null;
       return <QuestionForm key={entry.id} task={task} entry={entry} questions={entry.questions} drafts={drafts} />;
     case "question":
+      if (entry.chosen) return <QuestionRecord task={task} entry={entry} />;
       return (
-        <div className={clsx(styles.permissionLine, entry.chosen ? styles.permissionDone : styles.permissionAsking)}>
-          <Icon name={!entry.chosen ? "warning" : entry.chosen === "Skipped" ? "minus" : "check"} size={14} />
+        <div className={clsx(styles.permissionLine, styles.permissionAsking)}>
+          <Icon name="warning" size={14} />
           <div className={styles.permissionBody}>
             <span className={styles.permissionTitle}>{entry.title}</span>
-            {entry.chosen && (
-              <span className={styles.permissionRecord}>
-                {entry.chosen === "Skipped" ? <T>Skipped</T> : entry.chosen}
-              </span>
-            )}
           </div>
         </div>
       );
@@ -253,15 +279,16 @@ export const Entry = memo(
 );
 
 /** Offers recovery for the current writer conflict without replacing the saved conversation. */
-function AgentErrorEntry({ task, message }: { task: AgentTask; message: string }) {
+function AgentErrorEntry({ task, message }: { task: RowTask; message: string }) {
   const [signingIn, setSigningIn] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const text = useAgentErrorText(message);
   const providerCanSignIn = useAgents((s) => s.providers.find((p) => p.id === task.provider)?.canSignIn ?? false);
+  const providerBase = useAgents((s) => s.providers.find((p) => p.id === task.provider)?.base ?? task.provider);
   const entries = useAgents((s) => s.entries.get(task.id));
   const canSignIn = isTauri() && providerCanSignIn && isSignInErrorMessage(message);
   const locked =
-    task.provider === "codex" &&
+    providerBase === "codex" &&
     task.status === "failed" &&
     task.error === message &&
     message.includes("already has an active writer");
@@ -275,7 +302,9 @@ function AgentErrorEntry({ task, message }: { task: AgentTask; message: string }
     try {
       const original =
         (lastUser && submittedDraft(task.id, lastUser.text)) ??
-        (lastUser ? { text: lastUser.text, images: lastUser.images ?? [], files: [] } : undefined);
+        (lastUser
+          ? { text: lastUser.text, images: await originalImages(lastUser.images ?? []), files: [] }
+          : undefined);
       if (!fork) {
         if (original) await retrySubmittedDraft(task.id, original);
         return;
@@ -284,9 +313,8 @@ function AgentErrorEntry({ task, message }: { task: AgentTask; message: string }
       if (target && original) {
         const draft = composerDraft(task.id);
         updateComposer(target, {
-          text: [original.text, draft.text].filter(Boolean).join("\n"),
+          ...prependImagePrompt(draft, original),
           files: [...original.files, ...draft.files],
-          images: [...original.images, ...draft.images],
         });
       }
     } catch (error) {
@@ -336,49 +364,66 @@ function AgentErrorEntry({ task, message }: { task: AgentTask; message: string }
   );
 }
 
-function UserMessage({
+export function UserMessage({
   task,
   entry,
   turn,
   turnCount,
+  pending = false,
 }: {
-  task: AgentTask;
+  task: RowTask;
   entry: UserEntry;
   turn: number | null;
   turnCount: number;
+  pending?: boolean;
 }) {
   const tx = useTx();
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<AgentImage[] | null>(null);
   const [editWidth, setEditWidth] = useState<number | null>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
+  const swarm = useSwarm(useAgents((s) => s.tasks.get(task.id)?.swarm?.swarmId));
+  const providers = useAgents((s) => s.providers);
+  const machines = useSwarms((s) => s.machines);
+  // In a swarm `@` also names agents and machines: they stay text too.
+  const names = useMemo(
+    () =>
+      swarm
+        ? new Set([...swarmNames(swarm), ...providers.map((p) => p.id), ...machines.map((m) => m.handle)])
+        : undefined,
+    [swarm, providers, machines],
+  );
   if (entry.recovery) {
+    const attempt = entry.retryAttempt;
     return (
       <div className={styles.recoveryDivider} role="separator">
         <span className={styles.recoveryRule} aria-hidden="true" />
         <span className={styles.recoveryPill}>
           <Icon name="agent-resume" size={12} />
-          <span>{tx(recoveryDividerLabel(entry.recovery))}</span>
+          <span>{attempt != null ? tx`Retry ${attempt}` : tx(recoveryDividerLabel(entry.recovery))}</span>
           <MessageTime sentMs={entry.sentMs ?? null} doneMs={null} />
         </span>
         <span className={styles.recoveryRule} aria-hidden="true" />
       </div>
     );
   }
+  const notice = swarmNotice(entry.text);
+  if (notice !== null) return <SwarmNotice text={notice} />;
   const failed = (title: string) => (e: unknown) => notifications().notify({ level: "error", title, body: String(e) });
   const fail = failed("Couldn't send the message");
   const archived = task.status === "archived";
-  const idle = !archived && !isBusy(task.status) && turn !== null;
-  const { fork = false, rollback = false } = task.capabilities ?? {};
+  const { rollback = false } = task.capabilities ?? {};
+  const expired = turn !== null && fileCheckpointExpired(task, turn);
   // Editing and running again from a message need an agent that can drop turns.
-  const inPlace = !archived && rollback && turn !== null;
-  // A copy up to an earlier turn drops the later ones from the copied session.
-  const canFork = idle && fork && (rollback || turn === turnCount - 1);
+  const canRewind = !archived && rollback && turn !== null;
+  const inPlace = canRewind && !expired;
+  const canFork = turn !== null && canForkAt(task, turn, turnCount);
   const text = userMessageText(entry.text);
-  const images = entry.images ?? [];
+  const images = entry.images ?? NO_IMAGES;
   const startEditing = () => {
     const width = bubbleRef.current?.getBoundingClientRect().width ?? 0;
     setEditWidth(width > 0 ? width : null);
-    setEditing(true);
+    if (images.some(mobileImage)) void originalImages(images).then(setEditing, fail);
+    else setEditing(images);
   };
   // Images are listed after the files in `attachments` and shown as thumbnails instead.
   // Files mentioned in the text are chips there already.
@@ -393,16 +438,17 @@ function UserMessage({
     <div className={clsx(styles.message, styles.userMessage)}>
       {/* Actions and the time sit beside the author on hover: the reply under it has the turn's duration. */}
       <div className={styles.messageHead}>
-        {!(editing && turn !== null) && (
+        {!pending && !(editing && turn !== null) && (
           <MessageActions>
             <IconButton size="small" icon="copy" title="Copy" onClick={() => void copyText(text)} />
             {inPlace && entry.text && <IconButton size="small" icon="edit" title="Edit" onClick={startEditing} />}
-            {inPlace && (
+            {canRewind && (
               <IconButton
                 size="small"
                 icon="diff-revert"
                 iconSize={14}
-                title="Roll Back to Here"
+                title={expired ? "File rollback is unavailable because this checkpoint expired." : "Roll Back to Here"}
+                disabled={expired}
                 action="agents.rollBackToMessage"
                 actionArg={{ task: task.id, turn }}
               />
@@ -441,18 +487,21 @@ function UserMessage({
       </div>
       {editing && turn !== null ? (
         <MessageEditor
+          key={`edit:${task.id}:${turn}`}
+          task={task}
+          turn={turn}
           initial={text}
-          initialImages={images}
+          initialImages={editing}
           initialWidth={editWidth}
           later={turn < turnCount - 1}
-          onCancel={() => setEditing(false)}
-          onSend={async (nextText, nextImages) => {
-            if (await rerunFrom(task.id, turn, nextText, nextImages)) setEditing(false);
+          onCancel={() => setEditing(null)}
+          onSend={async (nextText, nextImages, nextFiles) => {
+            if (await rerunFrom(task.id, turn, nextText, nextImages, undefined, nextFiles)) setEditing(null);
           }}
         />
       ) : (
         <div ref={bubbleRef} className={styles.user}>
-          <ReferencedText text={text} cwd={task.cwd} />
+          <ReferencedText text={text} cwd={task.cwd} names={names} />
           <ImageStrip images={images} />
           {files.length > 0 && (
             <div className={styles.attachments}>
@@ -471,8 +520,24 @@ function UserMessage({
   );
 }
 
-/** An earlier message edited where it is: sending runs the conversation again from it. */
+/** File mentions already written in `text`, so they render as chips while editing. */
+function mentionFilesOf(text: string, cwd: string): FileRef[] {
+  const seen = new Set<string>();
+  const out: FileRef[] = [];
+  for (const token of messageTokens(text)) {
+    if (token.kind !== "file") continue;
+    const mention = parseMention(token.value);
+    if (!mention || seen.has(mention.rel)) continue;
+    seen.add(mention.rel);
+    out.push({ path: resolveTyped(cwd, mention.rel), rel: mention.rel });
+  }
+  return out;
+}
+
+/** An earlier message edited in place using the full Composer: sending runs the conversation again from it. */
 function MessageEditor({
+  task,
+  turn,
   initial,
   initialImages,
   initialWidth,
@@ -480,6 +545,8 @@ function MessageEditor({
   onCancel,
   onSend,
 }: {
+  task: RowTask;
+  turn: number;
   initial: string;
   initialImages: AgentImage[];
   /** Measured width of the bubble being replaced, so editing starts in place without jumping. */
@@ -487,23 +554,28 @@ function MessageEditor({
   /** Turns follow it (they are dropped on send). */
   later: boolean;
   onCancel: () => void;
-  onSend: (text: string, images: AgentImage[]) => Promise<void>;
+  onSend: (text: string, images: AgentImage[], files: string[]) => Promise<void>;
 }) {
-  const tx = useTx();
-  const [text, setText] = useState(initial);
-  const [images, setImages] = useState(initialImages);
+  const project = useProject((s) => s.project);
+  const fullTask = useAgents((s) => s.tasks.get(task.id));
+  const agentCommands = useAgentCommands(task.provider, task.id, fullTask?.commands ?? NO_COMMANDS);
+  const editKey = `edit:${task.id}:${turn}`;
+  const draft = useAgents((s) => s.composers.get(editKey));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(false);
   const cardRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [initialSnapshot] = useState(() => ({
+    text: initial,
+    files: mentionFilesOf(initial, task.cwd),
+    images: initialImages,
+  }));
+
   useLayoutEffect(() => {
-    const box = textareaRef.current;
-    if (!box) return;
-    // Avoid native autoFocus scroll jumps; only nudge if the expanded footer sits past the bottom edge.
-    box.focus({ preventScroll: true });
-    box.setSelectionRange(box.value.length, box.value.length);
+    updateComposer(editKey, initialSnapshot);
     const card = cardRef.current;
+    // Focus without native autoFocus scroll jumps; only nudge if the expanded footer sits past the bottom edge.
+    card?.querySelector<HTMLElement>(".cm-content")?.focus({ preventScroll: true });
     const scroller = card?.closest(`.${styles.stream}`);
     if (card && scroller instanceof HTMLElement) {
       const view = scroller.getBoundingClientRect();
@@ -513,14 +585,19 @@ function MessageEditor({
         if (nudge > 0) scroller.scrollTop += nudge;
       }
     }
-  }, []);
+    return () => removeComposerDraft(editKey);
+  }, [editKey, initialSnapshot]);
+
+  const canSubmit = !!draft && canSend(draft);
   const send = async () => {
-    if ((!text.trim() && images.length === 0) || pending.current) return;
+    const current = composerDraft(editKey);
+    if (!canSend(current) || pending.current) return;
+    const prompt = toPrompt(current);
     pending.current = true;
     setSending(true);
     setError(null);
     try {
-      await onSend(text.trim(), images);
+      await onSend(prompt.text, prompt.images, prompt.files);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       notifications().notify({
@@ -537,54 +614,40 @@ function MessageEditor({
   return (
     <>
       <div ref={cardRef} className={styles.editCard} style={cardStyle}>
-        <div className={styles.editField}>
-          <div className={styles.editMirror} aria-hidden="true">
-            {text.endsWith("\n") ? `${text}\u200b` : text || "\u200b"}
-          </div>
-          <textarea
-            ref={textareaRef}
-            className={styles.editMessage}
-            value={text}
-            rows={1}
-            readOnly={sending}
-            aria-label={tx("Message")}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (isImeKey(e.nativeEvent)) return;
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!pending.current) onCancel();
-              } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          />
-        </div>
-        {images.length > 0 && (
-          <div className={styles.editImages}>
-            <ImageStrip
-              images={images}
-              onRemove={sending ? undefined : (i) => setImages(images.filter((_, j) => j !== i))}
-            />
-          </div>
-        )}
-        <div className={styles.editFooter}>
-          <span className={styles.editHint} aria-hidden="true">
-            <kbd>{isMacHost() ? "⌘" : "Ctrl"}</kbd>
-            <kbd>↵</kbd>
-          </span>
-          <span className={styles.editButtons}>
-            <IconButton icon="close" title="Cancel" disabled={sending} onClick={onCancel} />
-            <SubmitButton
-              label="Send"
-              pending={sending}
-              disabled={(!text.trim() && images.length === 0) || sending}
-              onClick={() => void send()}
-            />
-          </span>
-        </div>
+        <Composer
+          id={editKey}
+          placeholder="Edit message"
+          root={task.cwd}
+          projectRoot={fullTask?.projectRoot ?? project?.root ?? task.cwd}
+          commands={agentCommands}
+          history={[]}
+          config={[]}
+          sendWithOverride="modEnter"
+          hideStash
+          readOnly={sending}
+          disabled={!canSubmit || sending}
+          onSubmit={() => void send()}
+          onEscape={() => {
+            if (!pending.current) onCancel();
+          }}
+          toolbar={
+            <span className={styles.editHint} aria-hidden="true">
+              <kbd>{isMacHost() ? "⌘" : "Ctrl"}</kbd>
+              <kbd>↵</kbd>
+            </span>
+          }
+          actions={
+            <span className={styles.editButtons}>
+              <IconButton icon="close" title="Cancel" disabled={sending} onClick={onCancel} />
+              <SubmitButton
+                label="Send"
+                pending={sending}
+                disabled={!canSubmit || sending}
+                onClick={() => void send()}
+              />
+            </span>
+          }
+        />
       </div>
       {error && (
         <div className={clsx(styles.error, styles.editError)} role="alert">

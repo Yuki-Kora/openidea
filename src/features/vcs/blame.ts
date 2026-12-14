@@ -16,6 +16,7 @@ import { closeBlamePopup, scheduleCloseBlamePopup, scheduleOpenBlamePopup } from
 import { formatPrettyDay } from "@/platform/dateFormat";
 import { saveVcsSetting } from "./settingsUi";
 import { repoOf, useVcs, vcsKindOf } from "./store";
+import { showCommitInLogLabel } from "./vcsKind";
 
 const ZERO = /^0+$/;
 
@@ -671,13 +672,15 @@ function blameExtension(lines: BlameLine[], source: BlameSource): Extension {
           click(view, block) {
             closeBlamePopup(view);
             const l = lineAt(view, block.from);
-            if (l && !isUncommitted(l) && !l.commit.startsWith("p4:")) void executeAction("vcs.showCommit", l.commit);
+            if (l && !isUncommitted(l) && !l.commit.startsWith("p4:"))
+              void executeAction("vcs.showCommit", { id: l.commit, path, file: l.originPath ?? path });
             return true;
           },
           contextmenu(view, block, event) {
             closeBlamePopup(view);
             const l = lineAt(view, block.from);
             const origin = l?.originPath ?? path;
+            const kind = vcsKindOf(repoOf(path));
             event.preventDefault();
             showContextMenu(event as MouseEvent, [
               { label: "Close Annotations", run: () => setAnnotations(view, null, source) },
@@ -688,7 +691,7 @@ function blameExtension(lines: BlameLine[], source: BlameSource): Extension {
                       icon: "diff",
                       run: () =>
                         void import("./annotateRevision").then((m) =>
-                          m.showRevisionDiff(origin, l.commit, l.originLine),
+                          m.showRevisionDiff(origin, l.commit, l.originLine, { pathAtCommit: kind === "git" }),
                         ),
                     },
                     {
@@ -718,15 +721,21 @@ function blameExtension(lines: BlameLine[], source: BlameSource): Extension {
                         void import("./annotateRevision").then((m) => m.annotatePreviousRevision(origin, l.commit)),
                     },
                     {
-                      label: "Show Commit in Git Log",
+                      label: showCommitInLogLabel(kind),
                       icon: "commit",
-                      run: () => void executeAction("vcs.showCommit", l.commit),
+                      run: () =>
+                        void executeAction("vcs.showCommit", { id: l.commit, path, file: l.originPath ?? path }),
                     },
-                    {
-                      label: "Ignore This Commit",
-                      icon: "hide",
-                      run: () => void ignoreCommit(path, l.commit, () => view.plugin(refresher)?.schedule(0)),
-                    },
+                    // Git's blame.ignoreRevsFile: svn has no list of revisions to skip.
+                    ...(kind === "git"
+                      ? [
+                          {
+                            label: "Ignore This Commit",
+                            icon: "hide",
+                            run: () => void ignoreCommit(path, l.commit, () => view.plugin(refresher)?.schedule(0)),
+                          },
+                        ]
+                      : []),
                   ]
                 : []),
               optionsMenu(),
@@ -807,8 +816,9 @@ export async function toggleAnnotations(view: EditorView, path: string, text?: s
 }
 
 async function liveBlame(path: string, text: string): Promise<BlameLine[]> {
-  const provider = useProjectVcs.getState().provider;
-  if (provider === "git" || useProjectVcs.getState().root === null) return call(commands.vcsBlame(path, null, null));
+  const { provider, root, choice } = useProjectVcs.getState();
+  if (provider === "git" || root === null || (choice === "auto" && provider === "none"))
+    return call(commands.vcsBlame(path, null, null));
   if (provider === "perforce") return perforceBlame(path, text);
   return [];
 }

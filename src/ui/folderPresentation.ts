@@ -1,7 +1,8 @@
 /** Shared folder-role, module-glyph, and package-icon resolution for Project and Commit trees. */
 import { effectiveRoots, rootFor, rootRole, type FolderRole, type RootFolder } from "@/platform/languageSettings";
-import { basename, relativePath } from "@/platform/project";
-import { moduleFolderIcon, type BuildPresentation } from "@/platform/projectPresentation";
+import { basename, relativePath, useProject } from "@/platform/project";
+import { webResourceRoots } from "@/platform/projectFacets";
+import { moduleFolderIcon, useBuildPresentation, type BuildPresentation } from "@/platform/projectPresentation";
 import type { AttachedProject } from "@/platform/projectRoots";
 import { folderIconName, themedFolderIconName, type FolderKind, type IconName } from "./icons";
 
@@ -14,7 +15,7 @@ const ROLE_KIND: Record<FolderRole, FolderKind> = {
 };
 
 // `Gradle` / `<module>/Gradle` marks the source sets a Gradle sync reported (ide-host `with_gradle_roots`).
-const JVM_BUILD = /(^|\/)(Gradle|pom\.xml|build\.gradle(\.kts)?|\.classpath)$/;
+export const JVM_BUILD = /(^|\/)(Gradle|pom\.xml|build\.gradle(\.kts)?|\.classpath)$/;
 const JVM_DIR = /(^|\/)(java|kotlin|scala|groovy)$/;
 
 const isAbsolute = (path: string) => path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
@@ -53,14 +54,33 @@ export function projectScopeForPath(
   };
 }
 
-/** Inside a Java / Kotlin source or test root, where IDEA shows "Package" instead of "Directory". */
-export function isJvmSourcePackage(rel: string, roots: readonly RootFolder[]): boolean {
-  const root = rootFor(roots, rel);
-  if (root?.kind === "excluded") return false;
-  return (
-    (root?.kind === "source" || root?.kind === "test") &&
-    (JVM_BUILD.test(root.detectedFrom ?? "") || JVM_DIR.test(root.path))
+/** `path` (absolute) or `rel` (project-relative) lies in one of the Maven / Gradle modules. */
+function inBuildModule(
+  path: string | null,
+  rel: string,
+  modules: BuildPresentation["modules"],
+  attachedMember = false,
+): boolean {
+  return [...modules.keys()].some((dir) =>
+    isAbsolute(dir)
+      ? path !== null && (path === dir || path.startsWith(`${dir}/`))
+      : !attachedMember && (!dir || rel === dir || rel.startsWith(`${dir}/`)),
   );
+}
+
+/**
+ * Inside a Java / Kotlin source or test root, where IDEA shows "Package" instead of "Directory".
+ * A folder marked as a root by hand holds packages too when it is in a Maven / Gradle module.
+ */
+export function isJvmSourcePackage(
+  rel: string,
+  roots: readonly RootFolder[],
+  modules: BuildPresentation["modules"] = useBuildPresentation.getState().modules,
+): boolean {
+  const root = rootFor(roots, rel);
+  if (root?.kind !== "source" && root?.kind !== "test") return false;
+  if (JVM_BUILD.test(root.detectedFrom ?? "") || JVM_DIR.test(root.path)) return true;
+  return root.detectedFrom === null && inBuildModule(null, rel, modules);
 }
 
 /** Output roles are relative to detected JVM modules, never arbitrary package names. */
@@ -103,6 +123,7 @@ export function directoryFolderKind(
   _detected: readonly RootFolder[] = [],
   excluded = false,
   attachedMember = false,
+  webRoots: readonly string[] = [],
 ): FolderKind {
   const rel = root ? (path === root ? "" : relativePath(root, path)) : null;
   const role = rel === null ? null : rootRole(roots, rel);
@@ -112,15 +133,12 @@ export function directoryFolderKind(
     return ROLE_KIND[role];
   const containing = rel === null ? null : rootFor(roots, rel);
   if (excluded || containing?.kind === "excluded") return "excluded";
+  if (webRoots.includes(path)) return "web";
   if (role) return ROLE_KIND[role];
   if (output) return output;
   if (rel !== null && (containing?.kind === "source" || containing?.kind === "test")) {
-    const inModule = [...(build?.modules.keys() ?? [])].some((dir) =>
-      isAbsolute(dir)
-        ? path === dir || path.startsWith(`${dir}/`)
-        : !attachedMember && (!dir || rel.startsWith(`${dir}/`)),
-    );
-    if (inModule || isJvmSourcePackage(rel, roots)) return "package";
+    const modules = build?.modules ?? new Map();
+    if (inBuildModule(path, rel, modules, attachedMember) || isJvmSourcePackage(rel, roots, modules)) return "package";
   }
   return basename(path) === ".github" ? "github" : "plain";
 }
@@ -147,13 +165,30 @@ export function directoryIconName(opts: DirectoryIconOptions): IconName {
     detected,
     attached,
   );
-  const kind = directoryFolderKind(path, ownerRoots, ownerRoot, build, ownerDetected, !!opts.excluded, attachedMember);
-  if (kind !== "plain") return folderIconName(kind);
+  const facets = attachedMember
+    ? attached.find((p) => p.root === ownerRoot)?.structure.facets
+    : useProject.getState().project?.root === root
+      ? useProject.getState().settings?.projectStructure?.facets
+      : undefined;
+  const webRoots = ownerRoot && facets ? webResourceRoots(ownerRoot, facets) : [];
+  const kind = directoryFolderKind(
+    path,
+    ownerRoots,
+    ownerRoot,
+    build,
+    ownerDetected,
+    !!opts.excluded,
+    attachedMember,
+    webRoots,
+  );
+  const named = (role: IconName) =>
+    themedFolderIconName(basename(path), !!opts.expanded, !!opts.holdsOpen, path, role) ?? role;
+  if (kind !== "plain") return named(folderIconName(kind));
   const rel = ownerRoot ? (path === ownerRoot ? "" : relativePath(ownerRoot, path)) : null;
   if (build) {
     const key = ownerRoot && rel !== null && !attachedMember && build.modules.has(rel) ? rel : path;
     const mod = moduleFolderIcon(key, !!ownerRoot && path === ownerRoot, build.modules);
-    if (mod) return mod as IconName;
+    if (mod) return named(mod as IconName);
   }
   if (ownerRoot && path === ownerRoot) return "module";
   const themed = themedFolderIconName(basename(path), !!opts.expanded, !!opts.holdsOpen, path);

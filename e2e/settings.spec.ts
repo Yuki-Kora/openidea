@@ -275,6 +275,70 @@ test("Language Servers page installs a tool with progress (in-memory installer)"
   await expect(dialog.getByLabel("solargraph details")).toContainText("gem install solargraph");
 });
 
+test("Language Servers list can be resized by pointer and keyboard", async ({ workbench: page }) => {
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.keyboard.press("Meta+,");
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByRole("textbox", { name: "Search settings" }).fill("Language Servers");
+  await dialog.getByRole("treeitem", { name: "Language Servers", exact: true }).click();
+  const languages = dialog.getByRole("list", { name: "Languages", exact: true });
+  const divider = dialog.getByRole("separator", { name: "Resize language server panes" });
+  await expect(divider).toHaveAttribute("aria-orientation", "vertical");
+  const width = () => languages.evaluate((list) => list.clientWidth);
+  const initial = await width();
+  const bounds = (await divider.boundingBox())!;
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width / 2 + 40, bounds.y + bounds.height / 2, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(width).toBeGreaterThan(initial + 20);
+  const dragged = await width();
+  await divider.press("ArrowLeft");
+  await expect.poll(width).toBeLessThan(dragged);
+});
+
+test("Vue Language Server accepts a manual managed version in Settings", async ({ workbench: page }) => {
+  await page.evaluate(async () => {
+    const path = "/src/features/tools/backend.ts";
+    const { MemoryToolsBackend, sampleTools, setToolsBackend } = (await import(
+      /* @vite-ignore */ path
+    )) as typeof import("../src/features/tools/backend");
+    const sample = sampleTools().find((tool) => tool.name === "gopls")!;
+    setToolsBackend(
+      new MemoryToolsBackend([
+        {
+          ...sample,
+          name: "vue-language-server",
+          displayName: "Vue Language Server",
+          command: "vue-language-server",
+          languages: ["Vue"],
+          installMethod: "npm",
+        },
+      ]),
+    );
+  });
+  await page.keyboard.press("Meta+,");
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await dialog.getByRole("textbox", { name: "Search settings" }).fill("Language Servers");
+  await dialog.getByRole("treeitem", { name: "Language Servers", exact: true }).click();
+  await dialog
+    .getByRole("list", { name: "Languages", exact: true })
+    .getByRole("button", { name: /^Vue\b/ })
+    .click();
+  await dialog.locator('[data-tool="vue-language-server"]').click();
+  const version = dialog.getByLabel(/Vue Language Server version/);
+  await expect(version).toBeEmpty();
+  await version.fill("../invalid");
+  await expect(version).toHaveAttribute("aria-invalid", "true");
+  await version.fill("3.0.8");
+  await expect(version).not.toHaveAttribute("aria-invalid", "true");
+  const apply = dialog.getByRole("button", { name: "Apply", exact: true });
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await expect(apply).toBeDisabled();
+  await expect(version).toHaveValue("3.0.8");
+});
+
 test("font picker supports manual families and CJK fallback in browser development", async ({ workbench: page }) => {
   await page.keyboard.press("Meta+,");
   const dialog = page.getByRole("dialog", { name: "Settings" });

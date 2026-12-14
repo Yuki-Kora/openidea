@@ -17,6 +17,38 @@
   flex: 1;
   min-width: 0;
 }
+.projectSettings {
+  container: settings-content / inline-size;
+  row-gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.toolchainSettings {
+  overflow-wrap: anywhere;
+}
+.projectSettings .sdkField,
+.toolchainSettings .sdkField,
+.toolchainSettings .pathRow,
+.localDistribution,
+.alignedField {
+  display: grid;
+  /* Reserve the refresh and browse columns even on rows with fewer actions. */
+  grid-template-columns: minmax(0, 1fr) repeat(2, 20px);
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  max-width: 560px;
+  min-width: 0;
+}
+.alignedField > :first-child,
+.localDistribution > :first-child {
+  max-width: none;
+  width: 100%;
+  min-width: 0;
+}
+.alignedBrowse,
+.toolchainSettings .pathRow > button {
+  grid-column: 3;
+}
 /* Editable ComboBox (Maven home): a text field with the combo's arrow inside its frame. */
 .sdkEditable {
   display: inline-flex;
@@ -30,39 +62,13 @@
   min-width: 0;
   max-width: none;
 }
-.sdkCombo {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-width: 0;
-}
-.sdkComboInput {
-  flex: 1;
-  padding-right: 26px;
-}
-.sdkComboArrow {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  display: flex;
-  align-items: center;
-  padding: 0 6px;
-  color: var(--fg-muted);
-}
-.sdkComboPopup {
-  padding: 6px 0;
-  overflow: hidden;
-}
 .sdkProblem {
   color: var(--danger);
   font-size: var(--fs-small);
 }
 
-.mavenSettings .sdkField,
-.mavenSettings .sdkEditable {
+.toolchainSettings .sdkEditable {
   min-width: 0;
-  max-width: none;
 }
 
 .mavenThreads {
@@ -231,6 +237,15 @@
 .error {
   color: var(--danger);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A command to copy (the Android page's `sdkmanager` line): wraps instead of being cut off. */
+.command {
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 .installBar {
   display: flex;
@@ -249,7 +264,7 @@
   padding: 6px 8px;
   border-radius: var(--radius-small);
   background: var(--bg-editor);
-  color: var(--fg-secondary);
+  color: var(--fg-editor);
   font-family: var(--font-mono);
   font-size: var(--fs-small);
   white-space: pre-wrap;
@@ -328,28 +343,20 @@
   min-width: 0;
 }
 
-.gradleSettings .pathRow {
-  max-width: 560px;
+.localDistribution {
+  grid-template-columns: minmax(0, 180px) minmax(0, 1fr) repeat(2, 20px);
 }
-
-.gradleSettings .sdkField {
-  min-width: 0;
+.localDistribution > .pathRow {
+  grid-column: 2 / -1;
+  grid-template-columns: subgrid;
 }
-
-.gradleDistribution {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  width: 560px;
-}
-
-.gradleDistribution > :first-child {
-  flex: 0 1 180px;
-}
-
-.gradleDistribution > .pathRow {
-  flex: 1 1 230px;
+@container settings-content (max-width: 600px) {
+  .localDistribution {
+    grid-template-columns: minmax(0, 1fr) repeat(2, 20px);
+  }
+  .localDistribution > .pathRow {
+    grid-column: 1 / -1;
+  }
 }
 
 /* Project Structure */
@@ -599,15 +606,20 @@
   flex-wrap: wrap;
   min-height: 0;
 }
+/* The module list takes the height of the module's details beside it and scrolls inside it; its
+   own items don't grow the row. Wrapped below the details, it keeps a height of its own. */
 .modulesLayout > .sideList {
   flex: 1 1 140px;
   min-width: 0;
+  contain: size;
+  min-height: min(360px, 42vh);
 }
 .modulesLayout > .detailPane {
   flex: 4 1 370px;
 }
 .modulesLayout .sideItems {
-  max-height: min(360px, 42vh);
+  flex: 1 1 0;
+  min-height: 0;
 }
 .splitLayout {
   display: grid;
@@ -938,4 +950,34 @@
   margin: 0;
   padding: 0;
   border: 0;
+}
+
+/* Settings › .NET: the installed SDKs, one per line. */
+.dotnetSdks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  margin: 0;
+  /* The first line sits level with the row label. */
+  padding: max(0px, calc((var(--h-field) - 1.4em) / 2)) 0 0;
+  list-style: none;
+}
+.sideItem.moduleFacet {
+  padding-inline-start: calc(var(--space-4) + var(--space-2));
+}
+
+:global(:root[data-form-factor="phone"]) {
+  .tableToolbar {
+    --size-icon-button-small: var(--h-list-row);
+  }
+  .tableToolbar > .search {
+    flex: 1 1 112px;
+    min-width: 0;
+  }
+  .table :is(th, td) {
+    padding-inline: var(--space-1-5);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

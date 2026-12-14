@@ -7,6 +7,7 @@ import clsx from "clsx";
 import type { Diagnostic, Severity } from "@/bindings";
 import { call, commands } from "@/platform/ipc";
 import { useEditorRegistry } from "@/editor/api";
+import { useFileTabSize } from "@/editor/core/fileTabSize";
 import { previewColors } from "@/editor/lineTokens";
 import { executeAction } from "@/platform/actions";
 import { formatBinding, hasPrimaryModifier, hostBinding, shortcutLabel } from "@/platform/keymap";
@@ -14,7 +15,7 @@ import { basename, relativeDir, useProject } from "@/platform/project";
 import { diagnosticInspection, producerOf, type InspectionRef } from "@/platform/inspections";
 import { problemControls } from "@/platform/inspectionControls";
 import { editorService, maybeEditorService, useOccurrenceNavigator } from "@/workbench/contributions";
-import { useToolWindowLayout } from "@/workbench/toolwindows/store";
+import { useToolWindowPanelAnchor } from "@/workbench/toolwindows/store";
 import {
   EmptyState,
   Icon,
@@ -317,7 +318,7 @@ export function ProblemsView() {
   const options = useProblemsOptions();
   const current = useCurrentPath();
   const root = useProject((s) => s.project?.root ?? "");
-  const sideDocked = useToolWindowLayout((s) => (s.placements.problems?.anchor ?? "bottom") !== "bottom");
+  const sideDocked = useToolWindowPanelAnchor("problems", "bottom") !== "bottom";
   const previewMinimum = sideDocked ? "25%" : 120;
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [lead, setLead] = useState<Node | null>(null);
@@ -422,6 +423,7 @@ export function ProblemsView() {
     );
 
   const selected = target(lead);
+  const previewTabSize = useFileTabSize(selected?.path ?? null);
   const treeView = (
     <Tree<Node>
       aria-label="Problems"
@@ -526,6 +528,7 @@ export function ProblemsView() {
                 highlights={selected ? [diagHighlight(selected.d)] : []}
                 load={previewText}
                 colorize={previewColors}
+                tabSize={previewTabSize}
               />
             </SplitPanel>
           </SplitGroup>

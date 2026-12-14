@@ -16,6 +16,7 @@ import { notifications } from "@/workbench/contributions";
 import { activeSession, useDebug, useExecutionPoint, resumeExecution } from "../state";
 import { useOverlays, type InlineStepTarget, type SmartStepTarget } from "../ui/popoverStore";
 import styles from "./editor.module.css";
+import { charAround } from "@/platform/codePoints";
 
 const IDENT = /[\p{L}\p{N}_$]/u;
 
@@ -38,7 +39,7 @@ function isCallBoundary(text: string, from: number): boolean {
 
 function identifierEnd(text: string, from: number): number {
   let i = from;
-  while (i < text.length && IDENT.test(text[i]!)) i++;
+  while (i < text.length && IDENT.test(charAround(text, i))) i++;
   return i;
 }
 
@@ -69,7 +70,9 @@ export function locateStepTargets(lineText: string, line: number, targets: StepI
         break;
       }
     }
-    if (from < 0 || to <= from || used.has(from)) return null;
+    // A column inside a surrogate pair cannot be drawn; fall back to the chooser.
+    const split = (i: number) => !lineText.startsWith(charAround(lineText, i), i);
+    if (from < 0 || to <= from || used.has(from) || split(from) || split(to)) return null;
     used.add(from);
     out.push({ id: t.id, from, to });
   }
@@ -102,7 +105,7 @@ export function pausedLineTargets(targets: StepInTarget[]): StepInTarget[] {
 async function managedFunctionName(doc: number, line: number, col: number, label: string, property: boolean) {
   const [hover, definitions] = await Promise.all([
     call(commands.lspHover(nextRequestId(), doc, { line, col })),
-    call(commands.lspGoto(doc, { line, col }, "definition")),
+    call(commands.lspGoto(doc, { line, col }, "definition", true)),
   ]);
   if (!hover || definitions.length !== 1) return null;
   const signature = hover.contents.value.split("\n").find((text) => text.includes(`.${label}`));

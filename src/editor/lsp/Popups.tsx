@@ -36,7 +36,9 @@ import { DOC_MIN_HEIGHT, DOC_MIN_WIDTH, loadDocSize, saveDocSize, useDocWindow }
 import { DocView, DomContent } from "./DocView";
 import { renderCode } from "./markdown";
 import { describeSummary } from "./workspaceEdit";
+import { searchInComments, setSearchInComments } from "./renameOptions";
 import { useUsagesStatus } from "./navigation";
+import { useFileColors } from "@/workbench/fileColors";
 import styles from "./Popups.module.css";
 import fieldsetStyles from "@/ui/DialogFieldset.module.css";
 import { tx } from "@/platform/i18n";
@@ -125,6 +127,7 @@ function ListPopup({ popup }: { popup: Extract<LspPopup, { kind: "list" }> }) {
   const activeItem = activeRow?.kind === "action" ? activeRow.item : undefined;
   const showIcons = !popup.compact || popup.items.some((item) => item.icon || item.symbol);
   const hasTargets = popup.items.some((item) => item.target);
+  const fileColors = useFileColors("navigation");
 
   // Choosers highlight what the selected row would act on.
   useEffect(() => activeItem?.onActive?.(), [activeItem]);
@@ -305,6 +308,9 @@ function ListPopup({ popup }: { popup: Extract<LspPopup, { kind: "list" }> }) {
             hoverSelects
             autoFocus
             aria-label={popup.title}
+            rowTint={(row) =>
+              fileColors && row.kind === "action" && row.item.location ? fileColors(row.item.location.path) : undefined
+            }
             onActivate={(row) => row.kind === "action" && activate(row.item)}
             empty={
               popup.busy ? (
@@ -452,7 +458,7 @@ function RenamePopup({ popup }: { popup: Extract<LspPopup, { kind: "rename" }> }
             if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pick(e.key === "ArrowDown" ? 1 : -1))
               e.preventDefault();
           }}
-          invalid={!value.trim()}
+          invalid={!popup.allowEmpty && !value.trim()}
           aria-label="New name"
         />
         {suggestions.length > 1 && (
@@ -479,6 +485,7 @@ function RenamePopup({ popup }: { popup: Extract<LspPopup, { kind: "rename" }> }
 
 function SymbolRenameDialog({ popup }: { popup: Extract<LspPopup, { kind: "symbolRename" }> }) {
   const [value, setValue] = useState(popup.initial);
+  const [comments, setComments] = useState(searchInComments);
   const field = useId();
   const name = value.trim();
   return (
@@ -496,6 +503,7 @@ function SymbolRenameDialog({ popup }: { popup: Extract<LspPopup, { kind: "symbo
           disabled: !name,
           onClick: () => {
             closePopup();
+            if (popup.commentsOption) setSearchInComments(comments);
             popup.onSubmit(name);
           },
         },
@@ -518,6 +526,11 @@ function SymbolRenameDialog({ popup }: { popup: Extract<LspPopup, { kind: "symbo
             onChange={(e) => setValue(e.target.value)}
             invalid={!name}
           />
+          {popup.commentsOption && (
+            <div className={styles.symbolRenameOption}>
+              <Checkbox checked={comments} onChange={setComments} label="Search in comments and strings" />
+            </div>
+          )}
           {popup.note && <div className={styles.symbolRenameNote}>{popup.note}</div>}
         </div>
       </div>
@@ -707,6 +720,7 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
   const root = useProject((s) => s.project?.root ?? "");
   const { summary } = popup;
   const [initialSize] = useState(loadPreviewSize);
+  const [excluded, setExcluded] = useState<ReadonlySet<number>>(new Set<number>());
   return (
     <Dialog
       open
@@ -728,7 +742,7 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
           autoFocus: true,
           onClick: () => {
             closePopup();
-            popup.onConfirm();
+            popup.onConfirm(excluded);
           },
         },
         { label: "Cancel", role: "cancel" },
@@ -798,14 +812,58 @@ function PreviewDialog({ popup }: { popup: Extract<LspPopup, { kind: "preview" }
           })}
         </ul>
       )}
+      {popup.textMatches && (
+        <>
+          <div className={styles.previewSummary}>
+            <T>Non-code usages</T>
+          </div>
+          <ul className={clsx(styles.previewMatches, popup.renameThemeClasses)} aria-label={tx("Non-code usages")}>
+            {popup.textMatches.map((m, i) => (
+              <li key={`${m.path}:${m.line}:${m.from}`} className={styles.previewRow}>
+                <Checkbox
+                  className={styles.previewMatchRow}
+                  checked={!excluded.has(i)}
+                  onChange={(on) => {
+                    const next = new Set(excluded);
+                    if (on) next.delete(i);
+                    else next.add(i);
+                    setExcluded(next);
+                  }}
+                  label={
+                    <>
+                      <span className={styles.previewLocation} title={relativePath(root, m.path)}>
+                        {basename(m.path)}:{m.line + 1}
+                      </span>
+                      <span className={styles.previewCode}>
+                        {m.text.slice(0, m.from).trimStart()}
+                        <mark className={styles.previewMatch}>{m.text.slice(m.from, m.to)}</mark>
+                        {m.text.slice(m.to)}
+                      </span>
+                    </>
+                  }
+                />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </Dialog>
   );
 }
 
 /** Reformat File… (⌥⇧⌘L): scope and options, then Reformat Code. */
 function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat" }> }) {
-  const [selectionOnly, setSelectionOnly] = useState(popup.hasSelection && popup.initial.selectionOnly);
+  type Scope = "changes" | "selection" | "file";
+  const [scope, setScope] = useState<Scope>(() =>
+    popup.hasSelection && popup.initial.selectionOnly
+      ? "selection"
+      : popup.hasVcsChanges && popup.initial.changedTextOnly
+        ? "changes"
+        : "file",
+  );
+  const selectionOnly = scope === "selection";
   const [optimizeImports, setOptimizeImports] = useState(popup.canOptimizeImports && popup.initial.optimizeImports);
+  const [rearrange, setRearrange] = useState(popup.canRearrange && popup.initial.rearrange);
   return (
     <Dialog
       open
@@ -819,7 +877,7 @@ function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat"
           autoFocus: true,
           onClick: () => {
             closePopup();
-            popup.onRun({ selectionOnly, optimizeImports });
+            popup.onRun({ selectionOnly, changedTextOnly: scope === "changes", optimizeImports, rearrange });
           },
         },
         { label: "Cancel", role: "cancel" },
@@ -832,15 +890,22 @@ function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat"
           </legend>
           <Radio
             name="reformat-scope"
+            checked={scope === "changes"}
+            disabled={!popup.hasVcsChanges}
+            onChange={() => setScope("changes")}
+            label="Only VCS changed text"
+          />
+          <Radio
+            name="reformat-scope"
             checked={selectionOnly}
             disabled={!popup.hasSelection}
-            onChange={() => setSelectionOnly(true)}
+            onChange={() => setScope("selection")}
             label="Selected text"
           />
           <Radio
             name="reformat-scope"
-            checked={!selectionOnly}
-            onChange={() => setSelectionOnly(false)}
+            checked={scope === "file"}
+            onChange={() => setScope("file")}
             label="Whole file"
           />
         </fieldset>
@@ -853,6 +918,12 @@ function ReformatDialog({ popup }: { popup: Extract<LspPopup, { kind: "reformat"
             disabled={!popup.canOptimizeImports}
             onChange={setOptimizeImports}
             label="Optimize imports"
+          />
+          <Checkbox
+            checked={rearrange && scope === "file"}
+            disabled={!popup.canRearrange || scope !== "file"}
+            onChange={setRearrange}
+            label="Rearrange entries"
           />
         </fieldset>
       </div>

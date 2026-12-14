@@ -108,18 +108,34 @@ export function profileKey(profile: MavenProfile): string {
   return profile.projectRoot ? JSON.stringify([profile.projectRoot, profile.id]) : profile.id;
 }
 
-/** Whether a profile is active for runs: the explicit choice, else `activeByDefault`. */
-export function profileChecked(profile: MavenProfile, choices: Record<string, boolean>): boolean {
-  return choices[profileKey(profile)] ?? profile.activeByDefault;
+/** How a Maven profile shows: active by default (grey check), explicitly enabled or disabled, or off. */
+type MavenProfileState = "default" | "enabled" | "disabled" | "unchecked";
+
+export function profileState(profile: MavenProfile, choices: Record<string, boolean>): MavenProfileState {
+  const choice = choices[profileKey(profile)];
+  if (choice === true) return "enabled";
+  if (choice === false) return profile.activeByDefault ? "disabled" : "unchecked";
+  return profile.activeByDefault ? "default" : "unchecked";
 }
 
-/** `-P` value for the choices that differ from the defaults (`a,!b`), or null. */
+/**
+ * The choice a click stores: explicitly disabled → enabled → default, as IDEA's Toggle Profile. From
+ * the default, an active profile becomes explicitly disabled and an inactive one explicitly enabled.
+ */
+export function nextProfileChoice(profile: MavenProfile, choices: Record<string, boolean>): boolean | undefined {
+  const choice = choices[profileKey(profile)];
+  if (choice === false) return true;
+  if (choice === true) return undefined;
+  return !profile.activeByDefault;
+}
+
+/** `-P` value for explicit profile choices (`a,!b`), or null. Explicitly enabled default profiles are included so `-P` does not deactivate them. */
 export function profilesArg(profiles: readonly MavenProfile[], choices: Record<string, boolean>): string | null {
   const ids: string[] = [];
   for (const p of profiles) {
-    const checked = profileChecked(p, choices);
-    if (checked && !p.activeByDefault) ids.push(p.id);
-    else if (!checked && p.activeByDefault) ids.push(`!${p.id}`);
+    const choice = choices[profileKey(p)];
+    if (choice === true) ids.push(p.id);
+    else if (choice === false && p.activeByDefault) ids.push(`!${p.id}`);
   }
   return ids.length ? ids.join(",") : null;
 }
@@ -367,17 +383,17 @@ export function nodeLabel(node: BuildNode): string {
     case "goal":
       return `${node.plugin.prefix}:${node.goal}`;
     case "dependencies":
-      return "Dependencies";
+      return tx("Dependencies");
     case "dependency":
       return dependencyLabel(node.dependency);
     case "runConfigs":
-      return "Run Configurations";
+      return tx("Run Configurations");
     case "runConfig":
       return node.config.name;
     case "gradleProject":
       return node.project.name;
     case "tasks":
-      return "Tasks";
+      return tx("Tasks");
     case "taskGroup":
       return node.group;
     case "task":
@@ -392,14 +408,14 @@ export function nodeIcon(node: BuildNode): string {
     case "profile":
       return "maven-profiles";
     case "mavenProject":
-      return node.project.aggregated ? "maven-module" : "maven-project";
+      // Every Maven module shows the Maven logo, including aggregated submodules.
+      return "maven-project";
     case "lifecycle":
     case "plugins":
-    case "runConfigs":
     case "tasks":
       return "folder";
-    case "phase":
-      return "maven-goal";
+    case "runConfigs":
+      return node.configs[0]?.kind === "maven" ? "build-task" : "folder";
     case "plugin":
       return "maven-plugin";
     case "goal":
@@ -408,12 +424,13 @@ export function nodeIcon(node: BuildNode): string {
       return "folder-library";
     case "dependency":
       return "library";
-    case "runConfig":
-      return node.config.kind === "gradle" ? "build-task" : "maven-goal";
     case "gradleProject":
       return "file-gradle";
     case "taskGroup":
       return "build-task-group";
+    case "runConfig":
+      return node.config.kind === "maven" ? "file-maven" : "build-task";
+    case "phase":
     case "task":
       return "build-task";
   }

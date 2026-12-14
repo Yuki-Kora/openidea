@@ -29,10 +29,11 @@ import {
   mavenChildren,
   mavenGoalConfig,
   mavenRoots,
+  nextProfileChoice,
   nodeIcon,
   nodeLabel,
   pluginCoordinates,
-  profileChecked,
+  profileState,
   withGradleOptions,
   gradleHasTestTask,
   type BuildNode,
@@ -57,6 +58,8 @@ export function MavenView() {
 export function GradleView() {
   return <BuildToolView tool="gradle" />;
 }
+
+const isMavenGoal = (node: BuildNode | undefined) => node?.kind === "phase" || node?.kind === "goal";
 
 /** The run configuration a runnable node (or several of one project) starts. */
 export function nodeConfig(
@@ -181,9 +184,10 @@ function Toolbar({ tool, selection }: { tool: BuildTool; selection: BuildNode[] 
     observer.observe(node);
     return () => observer.disconnect();
   }, [tool]);
-  const config = model && nodeConfig(selection.filter(isRunnable), model);
+  const runnable = selection.filter(isRunnable);
+  const config = model && nodeConfig(runnable, model);
   const runSelected = () => {
-    if (config) runConfig(config, "run");
+    if (config) runConfig(config, "run", isMavenGoal(runnable[0]));
   };
   const maven = tool === "maven";
   const projectActions: ToolbarItem[] = [
@@ -300,13 +304,14 @@ function NodeRow({ node, state }: { node: BuildNode; state: TreeRowState }) {
   const mavenSkipTests = useBuild((s) => s.settings.maven.skipTests);
   const gradleSkipTests = useBuild((s) => s.settings.gradle.skipTests);
   if (node.kind === "profile") {
+    const state = profileState(node.profile, choices);
     return (
       <span className={styles.row} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
         <Checkbox
-          checked={profileChecked(node.profile, choices)}
-          onChange={(v) => setProfile(node.profile, v)}
-          label={node.profile.id}
-          className={styles.profile}
+          checked={state === "default" || state === "enabled"}
+          onChange={() => setProfile(node.profile, nextProfileChoice(node.profile, choices))}
+          label={<span>{node.profile.id}</span>}
+          className={clsx(styles.profile, state === "default" && styles.profileDefault)}
         />
       </span>
     );
@@ -390,7 +395,7 @@ function BuildToolView({ tool }: { tool: BuildTool }) {
 
   const run = (nodes: BuildNode[], mode: "run" | "debug") => {
     const config = model && nodeConfig(nodes, model);
-    if (config) runConfig(config, mode);
+    if (config) runConfig(config, mode, isMavenGoal(nodes[0]));
   };
 
   const contextMenu = (node: BuildNode | null, keys: Set<string>, e: MouseEvent) => {
@@ -398,11 +403,13 @@ function BuildToolView({ tool }: { tool: BuildTool }) {
     e.preventDefault();
     const nodes = keys.has(node.key) ? nodesByKey(keys) : [node];
     const items: MenuItem[] = [];
-    const config = isRunnable(node) && model ? nodeConfig(nodes.filter(isRunnable), model) : null;
+    const runnable = nodes.filter(isRunnable);
+    const config = isRunnable(node) && model ? nodeConfig(runnable, model) : null;
     if (config) {
+      const mavenGoal = isMavenGoal(runnable[0]);
       items.push(
-        { label: tx`Run '${config.name}'`, icon: "run", run: () => runConfig(config, "run") },
-        { label: tx`Debug '${config.name}'`, icon: "debug", run: () => runConfig(config, "debug") },
+        { label: tx`Run '${config.name}'`, icon: "run", run: () => runConfig(config, "run", mavenGoal) },
+        { label: tx`Debug '${config.name}'`, icon: "debug", run: () => runConfig(config, "debug", mavenGoal) },
         { kind: "separator" },
       );
       if (node.kind === "runConfig")
@@ -500,7 +507,7 @@ function BuildToolView({ tool }: { tool: BuildTool }) {
           renderNode={(n, state) => <NodeRow node={n} state={state} />}
           onActivate={(n) => {
             if (n.kind === "profile") {
-              setProfile(n.profile, !profileChecked(n.profile, useBuild.getState().settings.maven.profiles));
+              setProfile(n.profile, nextProfileChoice(n.profile, useBuild.getState().settings.maven.profiles));
               return;
             }
             if (isRunnable(n)) run([n], "run");

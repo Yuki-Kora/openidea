@@ -1,7 +1,8 @@
-import { call, commands, nextRequestId, type RunConfig } from "@/platform/ipc";
+import { Channel } from "@tauri-apps/api/core";
+import { call, commands, isCancelled, nextRequestId, type BuildEvent, type RunConfig } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
 import { resolveJavaLaunch } from "@/platform/javaLaunch";
-import { followLaunchBuild } from "@/features/build/store";
+import { followLaunchBuild } from "@/workbench/contributions";
 import type { RunConfigTypeContribution } from "@/workbench/contributions";
 import { updatePolicyDefaults, updatePolicyFields } from "./updatePolicies";
 import { runUpdateBuild, updateBuildError } from "./buildUpdate";
@@ -140,14 +141,14 @@ export const tomcatType: RunConfigTypeContribution = {
     },
   ],
   commandLine: () => ({ command: "catalina", args: ["run"] }),
-  async prepareLaunch(config) {
+  async prepareLaunch(config, options) {
     if (config.target) throw new Error("Tomcat Local requires the local machine");
     await call(commands.runTomcatHome(config.params?.tomcatHome ?? ""));
     if (
       config.params?.buildArtifact === "true" &&
       !config.beforeLaunch?.some((task) => task.kind === TOMCAT_BUILD_TASK)
     )
-      await buildTomcatArtifact(config);
+      await buildTomcatArtifact(config, { report: options?.report });
     return config;
   },
 };
@@ -238,12 +239,38 @@ export function tomcatDeploymentConfigs(config: RunConfig): RunConfig[] {
   return [config, ...extras];
 }
 
-/** Builds the WAR of every artifact deployment that is out of date. */
-export async function buildTomcatArtifact(config: RunConfig): Promise<void> {
-  for (const deployment of tomcatDeploymentConfigs(config)) {
+export interface BuildTomcatOptions {
+  /** Rebuild the WAR even if the existing archive is current (e.g. for Redeploy). */
+  fullWar?: boolean;
+  /** Build only the selected deployment. */
+  deploymentIndex?: number;
+  /** Echoes build steps into the owning launch console while the build runs. */
+  report?: (text: string, kind?: "system" | "stderr") => void;
+}
+
+/** Builds the WAR of every artifact deployment that is out of date, streaming progress to Build & status bar. */
+export async function buildTomcatArtifact(config: RunConfig, options: BuildTomcatOptions = {}): Promise<void> {
+  const deployments = tomcatDeploymentConfigs(config);
+  const selected =
+    options.deploymentIndex == null
+      ? deployments
+      : deployments.slice(options.deploymentIndex, options.deploymentIndex + 1);
+  for (const deployment of selected) {
     if ((deployment.params?.deployment ?? "artifact") !== "artifact") continue;
-    // oxlint-disable-next-line no-await-in-loop -- one build at a time, like IDEA's Before launch
-    const build = await call(commands.runTomcatBuild(deployment));
+    const request = nextRequestId();
+    const follower = followLaunchBuild(request, tx`Build before launch: ${config.name}`, options.report);
+    const channel = new Channel<BuildEvent>();
+    channel.onmessage = (event) => follower.onEvent(event);
+    let build: RunConfig | null;
+    try {
+      follower.onEvent({ kind: "progress", message: tx("Resolving WAR artifact…"), fraction: null });
+      // oxlint-disable-next-line no-await-in-loop -- deployments build in order
+      build = await call(commands.runTomcatBuild(deployment, request, channel, options.fullWar ?? false));
+      follower.finish("success");
+    } catch (e) {
+      follower.finish(isCancelled(e) ? "cancelled" : "failed");
+      throw e;
+    }
     // oxlint-disable-next-line no-await-in-loop
     if (build) await runUpdateBuild(build);
   }
@@ -259,7 +286,9 @@ export async function syncTomcatOutputs(
   config: RunConfig,
   resourcesOnly: boolean,
   buildPolicy: "make" | "noBuild" = "make",
-): Promise<boolean> {
+): Promise<false | { classFiles: string[]; outputDirs: string[] }> {
+  const classFiles = new Set<string>();
+  const outputDirs = new Set<string>();
   const deployments = tomcatDeploymentConfigs(config);
   if (deployments.some((d) => (d.params?.deployment ?? "artifact") !== "artifact")) return false;
   const artifacts = await call(commands.runTomcatArtifacts());
@@ -282,13 +311,54 @@ export async function syncTomcatOutputs(
     // oxlint-disable-next-line no-await-in-loop
     if (!(await call(commands.runTomcatSync(deployment, artifact.module, info.classPaths, resourcesOnly))))
       return false;
+    for (const file of info.writtenClasses) classFiles.add(file);
+    for (const dir of info.outputDirs) outputDirs.add(dir);
   }
-  return true;
+  return { classFiles: [...classFiles], outputDirs: [...outputDirs] };
 }
 
-export function tomcatBrowserUrl(config: RunConfig): string {
-  const p = config.params ?? {};
-  const host = "localhost";
+/**
+ * Localized `org.apache.catalina.startup.Catalina.start` completion lines across Tomcat 7–11
+ * (`LocalStrings_*.properties`), plus a locale-agnostic fallback for `OneLineFormatter`.
+ */
+const TOMCAT_STARTUP_PATTERNS = [
+  /Server startup in/i,
+  /服务器在\s*\[?\d[\d,.\s]*\]?\s*(?:毫秒|ms)/,
+  /服务在\s*\[?\d[\d,.\s]*\]?\s*(?:毫秒|ms)/,
+  /伺服器在\s*\[?\d[\d,.\s]*\]?\s*(?:毫秒|ms)/,
+  /サーバーは\s*\[?\d[\d,.\s]*\]?\s*ミリ秒で起動しました/,
+  /サーバーの起動が完了しました/,
+  /서버가\s*\[?\d[\d,.\s]*\]?\s*(?:밀리초|ms)/,
+  /Le démarrage du serveur a pris\s*\[?\d/i,
+  /Démarrage du serveur en\s*\[?\d/i,
+  /Arranque del servidor en\s*\[?\d/i,
+  /Serverstart in\s*\[?\d/i,
+  /Inicialização do servidor em\s*\[?\d/i,
+  /Запуск сервера за\s*\[?\d/i,
+  /Start serveru za\s*\[?\d/i,
+];
+
+const TOMCAT_SEVERE_LEVEL = /\b(?:SEVERE|FATAL|ERROR)\b|严重|嚴重|致命|重大|GRAVE|SCHWERWIEGEND|심각/i;
+const TOMCAT_CATALINA_START = /\borg\.apache\.catalina\.startup\.Catalina\.start\b/;
+const TOMCAT_DURATION = /\[\d[\d,.\s]*\]|\b\d[\d,.\s]*\s*(?:ms|millisecond|Millisekund|milisegundo|мс)/i;
+
+/** Whether `line` announces that Tomcat finished starting up (any JVM locale). */
+export function isTomcatStartupLine(line: string): boolean {
+  if (TOMCAT_SEVERE_LEVEL.test(line)) return false;
+  return (
+    TOMCAT_STARTUP_PATTERNS.some((re) => re.test(line)) ||
+    (TOMCAT_CATALINA_START.test(line) && TOMCAT_DURATION.test(line))
+  );
+}
+
+export function tomcatDeploymentUrl(
+  config: RunConfig,
+  deploymentConfig: RunConfig = config,
+  index = 0,
+  contextPath?: string,
+): string {
+  const p = deploymentConfig.params ?? {};
+  const port = config.params?.httpPort || "8080";
   const name =
     p.artifactName ||
     p.deploymentPath
@@ -297,6 +367,12 @@ export function tomcatBrowserUrl(config: RunConfig): string {
       .pop()
       ?.replace(/\.war$/i, "") ||
     "";
-  const context = p.contextPath || (name && name !== "ROOT" ? `/${name}` : "/");
-  return p.browserUrl || `http://${host}:${p.httpPort || "8080"}${context === "/" ? "/" : `${context}/`}`;
+  const explicit = index === 0 ? config.params?.browserUrl?.trim() : undefined;
+  if (explicit) return explicit;
+  const context = contextPath || p.contextPath?.trim() || (name && name !== "ROOT" ? `/${name}` : "/");
+  return `http://localhost:${port}${context === "/" ? "/" : `/${context.replace(/^\/+|\/+$/g, "")}/`}`;
+}
+
+export function tomcatBrowserUrl(config: RunConfig): string {
+  return tomcatDeploymentUrl(config);
 }

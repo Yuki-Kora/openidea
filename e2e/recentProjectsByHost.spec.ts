@@ -1,6 +1,6 @@
 import { expect, stubDesktop, test } from "./fixtures";
 
-test("keeps the project switcher flat while grouping Welcome and Recent Projects without row overlap", async ({
+test("keeps local and remote projects flat in all recent-project lists without row overlap", async ({
   workbench: page,
 }) => {
   await page.setViewportSize({ width: 980, height: 740 });
@@ -72,7 +72,9 @@ test("keeps the project switcher flat while grouping Welcome and Recent Projects
   });
 
   // 1. The project widget uses the same row layout for local and remote projects.
-  await page.getByRole("button", { name: "openidea_all" }).click();
+  const projectWidget = page.getByRole("button", { name: "openidea_all" });
+  await expect(projectWidget.locator("[data-project-widget-icon][data-remote-badge]")).toHaveCount(0);
+  await projectWidget.click();
   const projectPopup = page.getByRole("dialog", { name: "Projects" });
   await expect(projectPopup).toBeVisible();
   await expect(projectPopup).toContainText("Open Projects");
@@ -111,7 +113,50 @@ test("keeps the project switcher flat while grouping Welcome and Recent Projects
   await page.keyboard.press("Escape");
   await expect(projectPopup).toBeHidden();
 
-  // 2. Recent Projects popup groups by host and never overlaps rows (grouped or 3-line search results).
+  // Remote project windows show the matching remote badge on the title bar project widget icon.
+  await page.evaluate(async () => {
+    const projectMod = "/src/platform/project.ts";
+    const remoteMod = "/src/platform/remote.ts";
+    const { useProject } = await import(/* @vite-ignore */ projectMod);
+    const { useRemote } = await import(/* @vite-ignore */ remoteMod);
+    useRemote.setState({
+      session: {
+        target: { kind: "ssh", config: "devbox" },
+        root: "/home/coder/git/openidea_all",
+        host: "dev@devbox.coder:22",
+        os: "linux",
+        commands: [],
+        idlePolicy: null,
+      },
+      lost: null,
+      takenOver: false,
+      reconnecting: false,
+    });
+    const prev = useProject.getState().project;
+    if (prev) {
+      useProject.setState({
+        project: { ...prev, name: "openidea_all", displayName: "openidea_all", root: "/home/coder/git/openidea_all" },
+      });
+    }
+  });
+  await expect(projectWidget.locator("[data-project-widget-icon][data-remote-badge]")).toHaveCount(1);
+  await expect(projectWidget.locator("[data-project-widget-icon] svg")).toBeVisible();
+  await page.evaluate(async () => {
+    const projectMod = "/src/platform/project.ts";
+    const remoteMod = "/src/platform/remote.ts";
+    const { useProject } = await import(/* @vite-ignore */ projectMod);
+    const { useRemote } = await import(/* @vite-ignore */ remoteMod);
+    useRemote.setState({ session: null, lost: null, takenOver: false, reconnecting: false });
+    const prev = useProject.getState().project;
+    if (prev) {
+      useProject.setState({
+        project: { ...prev, name: "openidea_all", displayName: "openidea_all", root: "/Users/dev/git/openidea_all" },
+      });
+    }
+  });
+  await expect(projectWidget.locator("[data-project-widget-icon][data-remote-badge]")).toHaveCount(0);
+
+  // 2. Recent Projects popup is flat and never overlaps rows, including search results.
   await page.evaluate(async () => {
     const popupMod = "/src/features/welcome/RecentProjectsPopup.tsx";
     const { showRecentProjectsPopup } = await import(/* @vite-ignore */ popupMod);
@@ -128,20 +173,28 @@ test("keeps the project switcher flat while grouping Welcome and Recent Projects
       expect(boxes[i]!.y).toBeGreaterThanOrEqual(boxes[i - 1]!.y + boxes[i - 1]!.height - 0.5);
     }
   };
+  await expect(recentDialog.getByRole("option")).toHaveCount(6);
+  await expect(recentDialog.locator("[aria-expanded]")).toHaveCount(0);
+  await expect(recentDialog.locator("[data-remote-badge]")).toHaveCount(4);
   await assertNoVerticalOverlap();
   await recentDialog.getByRole("textbox", { name: "Search recent projects" }).fill("openidea_all");
   await assertNoVerticalOverlap();
   await page.keyboard.press("Escape");
   await expect(recentDialog).toBeHidden();
 
-  // 3. Welcome › Projects folds and unfolds host groups.
+  // 3. Welcome › Projects keeps all projects in recency order without host headers.
   await page.evaluate(async () => {
     const projectMod = "/src/platform/project.ts";
     const { useProject } = await import(/* @vite-ignore */ projectMod);
     useProject.setState({ project: null, lightEdit: false });
   });
   const welcomeList = page.getByRole("listbox", { name: "Recent projects" });
-  await expect(welcomeList.getByRole("option")).toHaveCount(11);
-  await welcomeList.getByRole("option").first().click();
-  await expect(welcomeList.getByRole("option")).toHaveCount(9);
+  const welcomeRows = welcomeList.getByRole("option");
+  await expect(welcomeRows).toHaveCount(7);
+  await expect(welcomeList.locator("[aria-expanded]")).toHaveCount(0);
+  await expect(welcomeList.locator("[data-remote-badge]")).toHaveCount(4);
+  await expect(welcomeRows.nth(0)).toContainText("dev@devbox.coder:22:/home/coder/git/openidea_all");
+  await expect(welcomeRows.nth(1)).toContainText("dev-mbp1.local:/Users/dev/git/gocommon");
+  await expect(welcomeRows.nth(2)).toContainText("~/git/gocommon");
+  await expect(welcomeRows.nth(3)).toContainText("dev@devbox.coder:22:/home/coder/git/gocommon");
 });

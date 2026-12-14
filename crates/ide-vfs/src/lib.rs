@@ -35,11 +35,14 @@ pub use decode_stream::{DecodedReader, decode_stream};
 use encoding::SNIFF_LEN;
 pub use encoding::{
     Fallback, LARGE_FILE_THRESHOLD, MAX_OPEN_SIZE, READ_ONLY_THRESHOLD, decode_properties_escapes, encode,
-    encode_properties_ascii, save_properties_text, write_atomic, write_atomic_private, write_atomic_strict,
+    encode_properties_ascii, save_file, save_file_strict, save_properties_text, sync, sync_file, write_atomic,
+    write_atomic_private, write_atomic_strict, write_atomic_unsynced,
 };
 pub use private::create_private_dir;
 pub use rules::ExcludeMatcher;
-pub use watch::{WatchMode, Watcher};
+#[cfg(windows)]
+pub use watch::RecursiveWatchSet;
+pub use watch::{WatchMode, WatchScope, Watcher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -124,15 +127,22 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 ///
 /// Inside an archive (`<archive>!/<entry>`, or the archive file itself) lists its entries.
 pub fn read_dir(dir: &Path, excludes: &[String]) -> IdeResult<Vec<FileEntry>> {
-    read_dir_with(dir, excludes, None)
+    read_dir_in(dir, dir, excludes)
+}
+
+/// Like [`read_dir`], but anchors exclusions at the repository enclosing `root`, or at `root` outside Git.
+pub fn read_dir_in(dir: &Path, root: &Path, excludes: &[String]) -> IdeResult<Vec<FileEntry>> {
+    read_dir_with(dir, excludes, None, Some(root))
 }
 
 /// [`read_dir`] matching `.gitignore` / `.ignore` with `shared` rules (a watcher's, kept current by its
 /// events) instead of rules looked up afresh: on a network share each lookup is several round trips.
+/// When the directory has no enclosing repository, `exclude_base` anchors root-relative excludes.
 pub(crate) fn read_dir_with(
     dir: &Path,
     excludes: &[String],
     shared: Option<&rules::GitignoreStack>,
+    exclude_base: Option<&Path>,
 ) -> IdeResult<Vec<FileEntry>> {
     if let Some((archive, entry)) = split_archive_path(dir) {
         return read_archive_dir(&archive, &entry);
@@ -147,11 +157,12 @@ pub(crate) fn read_dir_with(
     let gitignore = match shared {
         Some(shared) => shared,
         None => {
-            fresh = rules::GitignoreStack::cached(dir);
+            // Nested repositories have their own ignore rules, not their own project exclusion roots.
+            fresh = rules::GitignoreStack::cached(exclude_base.unwrap_or(dir));
             &fresh
         }
     };
-    let base = gitignore.repo_root().unwrap_or(dir).to_path_buf();
+    let base = gitignore.repo_root().or(exclude_base).unwrap_or(dir).to_path_buf();
     let excludes = ExcludeMatcher::new(excludes);
 
     let listed: Vec<fs::DirEntry> = fs::read_dir(dir)?
@@ -188,6 +199,15 @@ pub(crate) fn read_dir_with(
                 (EntryKind::File, lmeta, None)
             };
             let is_dir = meta.is_dir();
+            // A dangling link is sized by its target's length, as `lstat` reports on Unix. A Windows
+            // junction's own size is 0, which the UI reads as a link to a folder (issue #7419).
+            let size = match (kind, target_kind) {
+                (EntryKind::Symlink, None) if meta.len() == 0 => {
+                    fs::read_link(&path).map_or(1, |t| t.as_os_str().len().max(1) as u64)
+                }
+                _ if is_dir => 0,
+                _ => meta.len(),
+            };
             let rel = path.strip_prefix(&base).unwrap_or(&path);
             let excluded = excludes.is_excluded(rel);
             let ignored = excluded || gitignore.is_ignored(&path, is_dir);
@@ -195,7 +215,7 @@ pub(crate) fn read_dir_with(
                 is_dir,
                 FileEntry {
                     hidden: name.starts_with('.'),
-                    size: if is_dir { 0 } else { meta.len() },
+                    size,
                     mtime_ms: mtime_ms(&meta),
                     name,
                     path: path.into(),
@@ -215,17 +235,28 @@ pub(crate) fn read_dir_with(
 #[serde(rename_all = "camelCase")]
 pub struct LoadedText {
     pub text: String,
+    /// Size of the bytes read from disk or the archive entry, before decoding.
+    #[serde(skip)]
+    pub source_bytes: u64,
     /// WHATWG encoding label, e.g. `utf-8`, `gbk`, `utf-16le`.
     pub encoding: String,
     pub has_bom: bool,
     /// File looked binary; `text` is empty and the UI should show a placeholder.
     pub binary: bool,
-    /// File exceeds [`LARGE_FILE_THRESHOLD`]: expensive features are disabled.
+    /// File exceeds the code insight limit for this load.
     #[specta(optional)]
     pub large: bool,
     /// File exceeds [`READ_ONLY_THRESHOLD`]: opened read-only.
     pub too_large: bool,
     pub mtime_ms: f64,
+}
+
+impl LoadedText {
+    /// Classifies this load using the editor's limit, including the hard read-only boundary.
+    pub fn with_code_insight_limit(mut self, max_bytes: u64) -> Self {
+        self.large = self.too_large || self.source_bytes > max_bytes;
+        self
+    }
 }
 
 /// Loads a text file, detecting BOM / encoding (chardetng) and binary content.
@@ -265,12 +296,12 @@ pub fn load_text_as(path: &Path, encoding: &str) -> IdeResult<LoadedText> {
     encoding::load_text_as(path, encoding)
 }
 
-/// Writes atomically (temp file + rename), re-encoding to `encoding`.
-/// Returns the new mtime in ms. Fails with `InvalidInput` when the text has
-/// characters `encoding` cannot represent (rather than corrupting them).
+/// [`save_file`] of `text` encoded in `encoding`. Returns the new mtime in ms. Fails with
+/// `InvalidInput` when the text has characters `encoding` cannot represent (rather than
+/// corrupting them).
 pub fn save_text(path: &Path, text: &str, encoding: &str, has_bom: bool) -> IdeResult<f64> {
     let bytes = encode(text, encoding, has_bom)?;
-    write_atomic(path, &bytes)
+    save_file(path, &bytes)
 }
 
 /// Creates an empty file (and missing parent directories). Fails with
@@ -302,10 +333,21 @@ pub fn rename(from: &Path, to: &Path) -> IdeResult<()> {
 pub fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
     ops::validate_rename(from, to)
 }
+/// Whether two existing paths reach the same file or folder, however they are spelled:
+/// through links, with another case or with a trailing separator.
+pub fn same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    ops::reach_same_file(a, b)
+}
 /// Moves to the OS trash (recoverable), like IDEA's safe delete for files.
-/// Deletes permanently when the trash is unavailable.
+/// When the trash is unavailable (or the system has none, see [`has_trash`]) the item
+/// stays in place and the error is `Unavailable` with `ErrorData::TrashUnavailable`,
+/// its message the reason; [`delete_permanently`] is then the caller's choice.
 pub fn delete(path: &Path) -> IdeResult<()> {
     ops::delete(path, !cfg!(test))
+}
+/// Whether this system has a trash [`delete`] can move items to (none on Android).
+pub fn has_trash() -> bool {
+    ops::has_trash()
 }
 /// Deletes without going through the trash.
 pub fn delete_permanently(path: &Path) -> IdeResult<()> {
@@ -375,8 +417,43 @@ pub struct FsBatch {
     /// below ignored folders. Kept apart from worktree changes (no Local History,
     /// deployment or `fsChanged`): the index tracks their filenames, not contents.
     pub ignored: Vec<PathBuf>,
+    /// The ignored entries language servers follow (files, plus removed paths whose kind
+    /// is no longer known), with the change that produced them. A generated type file
+    /// that appears reloads the server's project; an edited one only updates its snapshot.
+    pub ignored_changes: PathChanges,
     /// Subtrees whose ignore rules changed (including repository-level rules).
     pub ignore_rules: Vec<PathBuf>,
+    /// Files changed, created or removed in generated source folders below excluded or
+    /// ignored build output (see [`is_generated_source`]). Only language servers hear of
+    /// them: a code generator's output reaches a running server without a restart, while
+    /// the rest of the build folder stays out of the project's views and index.
+    pub generated: PathChanges,
+    /// The OS dropped events (FSEvents "must scan subdirs" during a large checkout, inotify
+    /// queue overflow): files in this scope may have changed without being listed above.
+    pub rescan: Option<WatchScope>,
+}
+
+/// Files created, modified or removed in one batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathChanges {
+    pub created: Vec<PathBuf>,
+    pub modified: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+}
+
+impl PathChanges {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.modified.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Whether `rel` (relative to a project folder) is in a folder build tools write generated
+/// sources to: Maven's `generated-sources` / `generated-test-sources` and Gradle's
+/// `build/generated`.
+pub fn is_generated_source(rel: &Path) -> bool {
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
+    parts.iter().any(|p| *p == "generated-sources" || *p == "generated-test-sources")
+        || parts.windows(2).any(|w| w[0] == "build" && w[1] == "generated")
 }
 
 impl FsBatch {
@@ -387,7 +464,10 @@ impl FsBatch {
             && self.vcs.is_empty()
             && self.excluded_dirs.is_empty()
             && self.ignored.is_empty()
+            && self.ignored_changes.is_empty()
             && self.ignore_rules.is_empty()
+            && self.generated.is_empty()
+            && self.rescan.is_none()
     }
 }
 
@@ -467,6 +547,45 @@ mod tests {
         delete(&f).unwrap();
         assert!(!f.exists());
         assert_eq!(delete(&f).unwrap_err().kind, ide_core::error::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_failed_trash_keeps_the_item_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x");
+        fs::write(&f, "1").unwrap();
+        let err = ops::delete_with(&f, true, |_| Err("the volume has no Trash".into())).unwrap_err();
+        assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
+        assert_eq!(err.data, Some(ide_core::error::ErrorData::TrashUnavailable));
+        assert_eq!(err.message, "the volume has no Trash");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "1");
+
+        let dir = tmp.path().join("d");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        ops::delete_with(&dir, true, |_| Err("no".into())).unwrap_err();
+        assert!(dir.join("sub").is_dir());
+
+        let mut trashed = None;
+        ops::delete_with(&f, true, |p| {
+            trashed = Some(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(trashed.as_deref(), Some(f.as_path()));
+    }
+
+    #[test]
+    fn deleting_without_the_trash_is_permanent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x");
+        fs::write(&f, "1").unwrap();
+        ops::delete_with(&f, false, |_| panic!("the trash is not used")).unwrap();
+        assert!(!f.exists());
+        let dir = tmp.path().join("d");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/y"), "2").unwrap();
+        delete_permanently(&dir).unwrap();
+        assert!(!dir.exists());
     }
 }
 

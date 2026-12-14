@@ -155,6 +155,70 @@ describe("join lines", () => {
   });
 });
 
+describe("join lines after an end-of-line comment", async () => {
+  const load = async (name: string) => (await loadSupport(languages.find((l) => l.name === name)!))!;
+  const [ts, python, sql, lua, ruby] = await Promise.all([
+    load("TypeScript"),
+    load("Python"),
+    load("SQL"),
+    load("Lua"),
+    load("Ruby"),
+  ]);
+  // Ruby's block comment comes from its language definition, as in the editor.
+  const rubyDefinition = commentTokens({
+    id: "ruby",
+    name: "Ruby",
+    extensions: ["rb"],
+    uiMode: "Ruby",
+    lineComment: "#",
+    blockComment: ["=begin", "=end"],
+    indent: null,
+  });
+  const joined = (text: string, ext: Extension) => {
+    const v = make(text, ext);
+    joinLines(v);
+    return show(v);
+  };
+
+  it.each([
+    ["Java", java(), "  |int a = 1; // first\n  int b = 2;", "  int a = 1; /* first */| int b = 2;"],
+    ["TypeScript", ts, "|const a = 1; // first\nconst b = 2;", "const a = 1; /* first */| const b = 2;"],
+    ["SQL", sql, "|select 1; -- first\nselect 2;", "select 1; /* first */| select 2;"],
+  ])("%s: the comment becomes a block comment and the joined line stays code", (_name, ext, text, expected) => {
+    expect(joined(text, ext)).toBe(expected);
+  });
+
+  it.each([
+    ["Python", python, "|x = 1  # first\ny = 2", "x = 1| y = 2  # first"],
+    ["Ruby", [ruby, rubyDefinition], "|x = 1 # first\ny = 2", "x = 1| y = 2 # first"],
+    // Its mode's block comment closes with `]]--`, which would start a line comment.
+    ["Lua", lua, "|x = 1 -- first\ny = 2", "x = 1| y = 2 -- first"],
+  ])("%s: without a block comment that fits in a line, the comment moves to the end", (_name, ext, text, expected) => {
+    expect(joined(text, ext)).toBe(expected);
+  });
+
+  it("does the same for a line that is only a comment", () => {
+    expect(joined("  |// note\n  int b = 2;", java())).toBe("  /* note */| int b = 2;");
+    expect(joined("|# note\nx = 1", python)).toBe("|x = 1 # note");
+  });
+
+  it("keeps comment tokens in the text from ending the block comment early", () => {
+    expect(joined("|a(); // x */ y /* z\nb();", ts)).toBe("a(); /* x * / y / * z */| b();");
+  });
+
+  it("still merges a line comment into the comment above it", () => {
+    expect(joined("|a(); // one\n// two", ts)).toBe("a(); // one| two");
+  });
+
+  it("handles every comment of a selection", () => {
+    expect(joined("[a(); // one\nb(); // two\nc();]", ts)).toBe("[a(); /* one */ b(); /* two */ c();]");
+    expect(joined("[b(); // two\n// three\nc();]", ts)).toBe("[b(); /* two */ /* three */ c();]");
+    expect(joined("[x = 1  # one\ny = 2  # two\nz = 3]", python)).toBe("[x = 1 y = 2 z = 3  # one  # two]");
+    // The last line's own comment stays where it is; the moved ones follow it.
+    expect(joined("[x = 1  # one\ny = 2  # two]", python)).toBe("[x = 1 y = 2  # two  # one]");
+  });
+});
+
 describe("duplicate entire lines", () => {
   it("copies the whole lines a selection touches below them and selects the copy", () => {
     const v = make("a[b\nc]d\ne");
@@ -199,16 +263,55 @@ describe("toggle case", () => {
     expect(v.state.doc.toString()).toBe("FOOBAR");
   });
 
+  it("keeps the full selection when case conversion changes its length", () => {
+    const v = make("one [straße] two");
+    toggleCase(v);
+    expect(show(v)).toBe("one [STRASSE] two");
+    toggleCase(v);
+    expect(show(v)).toBe("one [strasse] two");
+  });
+
+  it("preserves a backward selection when the replacement grows", () => {
+    const v = make("straße");
+    v.dispatch({ selection: EditorSelection.range(6, 0) });
+    toggleCase(v);
+    expect(v.state.selection.main.anchor).toBe(7);
+    expect(v.state.selection.main.head).toBe(0);
+  });
+
   it("selects the word at the caret without a selection", () => {
     const v = make("one tw|o three");
     toggleCase(v);
     expect(show(v)).toBe("one [TWO] three");
   });
 
+  it("returns false without changing the editor state when there is no word at the caret", () => {
+    const v = make("one | two");
+    const before = v.state;
+    expect(toggleCase(v)).toBe(false);
+    expect(v.state).toBe(before);
+  });
+
+  it("toggles a word just once for multiple carets and maps the other selections", () => {
+    const v = make("s|tr|aße w|orld", history());
+    toggleCase(v);
+    expect(show(v)).toBe("[STRASSE] [WORLD]");
+    expect(undo(v)).toBe(true);
+    expect(show(v)).toBe("s|tr|aße w|orld");
+  });
+
   it("decides once for all carets", () => {
     const v = make("[abc] [Def]");
     toggleCase(v);
     expect(v.state.doc.toString()).toBe("abc def");
+  });
+
+  it("toggles the union when a caret's word overlaps a selection", () => {
+    const v = make("h|e[llo wo]rld", history());
+    toggleCase(v);
+    expect(show(v)).toBe("[HELLO WO]rld");
+    expect(undo(v)).toBe(true);
+    expect(show(v)).toBe("h|e[llo wo]rld");
   });
 });
 
@@ -219,6 +322,12 @@ describe("cycle case", () => {
     expect(show(v)).toBe("int [MyVarName] = 1;");
     cycleCase(v);
     expect(show(v)).toBe("int [my_var_name] = 1;");
+  });
+
+  it("cycles an identifier with supplementary-plane letters as a whole", () => {
+    const v = make("𠮷my|Var = 1;");
+    cycleCase(v);
+    expect(show(v)).toBe("[𠮷my_var] = 1;");
   });
 
   it("cycles the identifier the caret just left", () => {
@@ -243,6 +352,18 @@ describe("cycle case", () => {
     const v = make("let n = a - b|;");
     cycleCase(v);
     expect(show(v)).toBe("let n = a - [B];");
+  });
+
+  it("cycles an identifier only once when two carets share it", () => {
+    const v = make("f|oo|_bar a|-name");
+    cycleCase(v);
+    expect(show(v)).toBe("[FOO_BAR] [aName]");
+  });
+
+  it("cycles an identifier once when a selection is inside a caret's identifier", () => {
+    const v = make("[fo]o_b|ar");
+    cycleCase(v);
+    expect(show(v)).toBe("[FOO_BAR]");
   });
 
   it("moves each caret to the next style", () => {
@@ -338,6 +459,17 @@ describe("transpose", () => {
     expect(transpose(v)).toBe(true);
     expect(show(v)).toBe("acb|ed|f");
     expect(v.state.selection.ranges.map((r) => r.head)).toEqual([3, 5]);
+  });
+
+  it.each([
+    ["😀|a|b", "ab|😀|", "abx😀x"],
+    ["a|b|𠮷", "b𠮷|a|", "b𠮷xax"],
+  ])("keeps carets on code point boundaries after overlapping swaps in %s", (before, after, typed) => {
+    const v = make(before);
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe(after);
+    v.dispatch(v.state.replaceSelection("x"));
+    expect(v.state.doc.toString()).toBe(typed);
   });
 
   it("rotates selected texts from descending selection end and selects each replacement", () => {
